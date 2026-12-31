@@ -1159,8 +1159,9 @@ struct CloudexRootView: View {
     }
 
     private func pinButton(_ thread: CloudexThread) -> some View {
-        Button {
-            viewModel.togglePinned(thread.id)
+        let host = viewModel.directoryGeneration
+        return Button {
+            viewModel.togglePinned(thread.id, generation: host)
         } label: {
             Label(
                 cloudexLocalized(viewModel.isPinned(thread.id) ? "取消置顶" : "置顶"),

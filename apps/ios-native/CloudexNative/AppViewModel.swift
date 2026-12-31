@@ -164,9 +164,13 @@ final class AppViewModel: ObservableObject {
     private var conversationModel: (id: String, effort: String?, updatedAt: Double) = ("", nil, 0)
     @Published var codexMode: CodexExecutionMode
     @Published var claudeMode: ClaudeExecutionMode
-    @Published private(set) var pinnedThreadIDs: Set<String>
+    @Published private(set) var pinnedThreadIDs: Set<String> = []
+    private var pendingLegacyPins: Set<String> = []
     @Published var projects: [CloudexProject] = [] {
-        didSet { updateSelectedSnapshot() }
+        didSet {
+            updateSelectedSnapshot()
+            migrateLegacyPins()
+        }
     }
     @Published var renderedMessages: [ChatMessage] = []
     @Published private(set) var isPreparingInitialMessages = false
@@ -328,7 +332,9 @@ final class AppViewModel: ObservableObject {
     #endif
     @Published var selectedServerProfileID: String? {
         didSet {
-            if selectedServerProfileID != oldValue { clearModelCatalog() }
+            guard selectedServerProfileID != oldValue else { return }
+            clearModelCatalog()
+            restorePins()
         }
     }
 
@@ -424,7 +430,6 @@ final class AppViewModel: ObservableObject {
         claudeMode = ClaudeExecutionMode(
             rawValue: defaults.string(forKey: "cloudex.claudeMode") ?? ""
         ) ?? .manual
-        pinnedThreadIDs = Set(defaults.stringArray(forKey: "cloudex.pinnedThreadIDs") ?? [])
         notifyApprovals = defaults.object(forKey: "cloudex.notifyApprovals") as? Bool ?? true
         notifyTaskSuccess = defaults.object(forKey: "cloudex.notifyTaskSuccess") as? Bool ?? true
         notifyTaskFailure = defaults.object(forKey: "cloudex.notifyTaskFailure") as? Bool ?? true
@@ -1908,6 +1913,7 @@ final class AppViewModel: ObservableObject {
     private var uiProcessAttempts = 0
     private var uiPageReads = 0
 
+    private static let fixturePinSuite = "cloudex.ui.pins"
     private static let fixtureDraftSuite = "cloudex.ui.composer"
     private static let fixtureDraftDefaults: UserDefaults = {
         let name = fixtureDraftSuite
@@ -2127,6 +2133,54 @@ final class AppViewModel: ObservableObject {
         endEditing(editor)
         await Task.yield()
         precondition(selectedThreadID == nil && deferredNavigation == nil && threadNavigationRequest == nil)
+    }
+
+    private func checkPinIsolation() {
+        precondition(Self.usingLocalFixtures)
+        let defaults = Self.pinDefaults
+        defer { defaults.removePersistentDomain(forName: Self.fixturePinSuite) }
+        let first = ServerProfile(name: "A", lanURL: "https://same.invalid", tailscaleURL: "", token: "one", connectionMode: .lan)
+        let second = ServerProfile(name: "B", lanURL: first.lanURL, tailscaleURL: "", token: "two", connectionMode: .lan)
+        defaults.set(["shared", "second", "child", "later"], forKey: Self.legacyPinKey)
+        defaults.set(["saved"], forKey: "\(Self.legacyPinKey).\(first.id)")
+        func directory(_ ids: [String]) -> [CloudexProject] {
+            let threads = ids.map { id in
+                CloudexThread(id: id, name: id, preview: nil, cwd: nil, status: nil, model: nil,
+                    createdAt: nil, updatedAt: nil, usage: nil, provider: "codex",
+                    parentThreadId: id == "child" ? "shared" : nil)
+            }
+            return [CloudexProject(id: "project", name: "Project", cwd: "/project", threads: threads, updatedAt: nil)]
+        }
+        let app = AppViewModel()
+        app.selectProfile(first)
+        let original = app.directoryGeneration
+        precondition(app.pinnedThreadIDs == ["saved"])
+        app.projects = directory(["shared", "child"])
+        app.togglePinned("child", generation: original)
+        precondition(app.pinnedThreadIDs == ["shared", "saved"])
+        precondition(defaults.stringArray(forKey: Self.legacyPinKey) == ["child", "later", "second"])
+        app.selectProfile(second)
+        precondition(app.pinnedThreadIDs.isEmpty)
+        app.projects = directory(["shared", "second"])
+        app.togglePinned("shared", generation: original)
+        precondition(app.pinnedThreadIDs == ["second"])
+        app.togglePinned("shared", generation: app.directoryGeneration)
+        app.togglePinned("second", generation: app.directoryGeneration)
+        app.projects = directory(["shared", "second", "later"])
+        precondition(app.pinnedThreadIDs == ["shared", "later"])
+        app.selectProfile(first)
+        app.projects = directory(["shared", "child"])
+        app.togglePinned("shared", generation: app.directoryGeneration)
+        app.selectProfile(nil)
+        precondition(app.pinnedThreadIDs.isEmpty)
+        let reopened = AppViewModel()
+        reopened.selectProfile(first)
+        reopened.projects = directory(["shared", "saved"])
+        precondition(reopened.pinnedThreadIDs == ["saved"])
+        reopened.selectProfile(second)
+        reopened.projects = directory(["shared", "second", "later"])
+        precondition(reopened.pinnedThreadIDs == ["shared", "later"])
+        precondition(defaults.stringArray(forKey: Self.legacyPinKey) == ["child"])
     }
 
     private func checkComposerIsolation() {
@@ -2755,6 +2809,7 @@ final class AppViewModel: ObservableObject {
             preconditionFailure("Isolated Keychain migration failed: \(error)")
         }
         await checkConnectionIsolation()
+        checkPinIsolation()
         checkComposerIsolation()
         checkModelSelection()
         checkIncrementalHistory()
@@ -3647,7 +3702,7 @@ final class AppViewModel: ObservableObject {
             }
             let now = Date().timeIntervalSince1970
             let statusFilter = ProcessInfo.processInfo.arguments.contains("--ui-status-filter")
-            if statusFilter { pinnedThreadIDs = ["workspace-2-1"] }
+            if statusFilter, thread == nil { pinnedThreadIDs = ["workspace-2-1"] }
             let workspace = [
                 ("Cloudex", ["断线后恢复对话", "优化长对话的滚动手感", "调整附件预览", "同步桌面端的模型选择"]),
                 ("City Atlas", ["更新离线地图资源", "街区检索支持拼音", "把步行路线导出为 GPX"]),
@@ -6241,17 +6296,60 @@ final class AppViewModel: ObservableObject {
         UserDefaults.standard.set(mode.rawValue, forKey: "cloudex.claudeMode")
     }
 
+    private static let legacyPinKey = "cloudex.pinnedThreadIDs"
+    private static let pinDefaults: UserDefaults = {
+        #if DEBUG
+        if usingLocalFixtures {
+            let defaults = UserDefaults(suiteName: fixturePinSuite)!
+            defaults.removePersistentDomain(forName: fixturePinSuite)
+            return defaults
+        }
+        #endif
+        return .standard
+    }()
+    private var pinStorageKey: String? {
+        selectedServerProfileID.map { "\(Self.legacyPinKey).\($0)" }
+    }
+
+    private func restorePins() {
+        guard !isReadOnlyViewer else { return }
+        pinnedThreadIDs = Set(pinStorageKey.flatMap { Self.pinDefaults.stringArray(forKey: $0) } ?? [])
+        pendingLegacyPins = Set(Self.pinDefaults.stringArray(forKey: Self.legacyPinKey) ?? [])
+    }
+
+    private func storePins(_ ids: Set<String>, key: String) {
+        if ids.isEmpty { Self.pinDefaults.removeObject(forKey: key) }
+        else { Self.pinDefaults.set(ids.sorted(), forKey: key) }
+    }
+
+    // Old pins have no host. Claim each one once, when a directory for the
+    // selected host first supplies that root. Other hosts may still be offline.
+    private func migrateLegacyPins() {
+        guard !pendingLegacyPins.isEmpty, let key = pinStorageKey, !projects.isEmpty else { return }
+        let roots = projects.lazy.flatMap(\.threads).filter { !$0.isSubagent }.map(\.id)
+        let matched = pendingLegacyPins.intersection(roots)
+        guard !matched.isEmpty else { return }
+        pinnedThreadIDs.formUnion(matched)
+        storePins(pinnedThreadIDs, key: key)
+        guard Set(Self.pinDefaults.stringArray(forKey: key) ?? []) == pinnedThreadIDs else { return }
+        pendingLegacyPins.subtract(matched)
+        storePins(pendingLegacyPins, key: Self.legacyPinKey)
+    }
+
     func isPinned(_ threadID: String) -> Bool {
         pinnedThreadIDs.contains(threadID)
     }
 
-    func togglePinned(_ threadID: String) {
+    func togglePinned(_ threadID: String, generation: Int) {
+        guard !isReadOnlyViewer, generation == connectionGeneration,
+              selectedServerProfileID != nil || Self.usingLocalFixtures,
+              projects.lazy.flatMap(\.threads).contains(where: { $0.id == threadID && !$0.isSubagent }) else { return }
         if pinnedThreadIDs.contains(threadID) {
             pinnedThreadIDs.remove(threadID)
         } else {
             pinnedThreadIDs.insert(threadID)
         }
-        UserDefaults.standard.set(Array(pinnedThreadIDs).sorted(), forKey: "cloudex.pinnedThreadIDs")
+        if let key = pinStorageKey { storePins(pinnedThreadIDs, key: key) }
     }
 
     private var codexModePayload: [String: Any] {
