@@ -89,7 +89,9 @@ unset token
 
 目标查询只读取 Codex 索引和目标，既不接管会话也不启动回合。`goal` 包含 `threadId`、`objective`、`status`、`tokensUsed`、`timeUsedSeconds`、`tokenBudget`、`createdAt` 和 `updatedAt`。预算可为 `null`。状态有 `active`、`paused`、`blocked`、`usageLimited`、`budgetLimited` 和 `complete`。单会话事件流会转发 Codex 发出的 `thread/goal/updated` 与 `thread/goal/cleared`。清除事件只含会话 ID。重连或重新打开状态页时可重新查询。
 
-重命名和恢复只适用于 Codex 主会话。仅当 `threadRename` 或 `threadUnarchive` 为真时显示相应操作。重命名和恢复原生归档前会核对 Codex 当前账户的会话索引和实时身份。Windows 使用 CLI 回退时只能恢复 Cloudex 本地归档。
+Codex 主会话的重命名和恢复分别由 `threadRename` 和 `threadUnarchive` 标记支持。重命名和恢复原生归档前会核对 Codex 当前账户的会话索引和实时身份。Windows 使用 CLI 回退时只能恢复 Cloudex 本地归档。
+
+`cliThreadUnarchive` 为真时，可通过同一归档列表和恢复接口管理已启用的 Claude 或 Qwen 主会话。客户端只显示当前 `provider` 的归档。归档及恢复传 `archiveScope=cloudex` 与对应的 `provider`，只改 Cloudex 的本地标记。旧客户端仍可用空请求体归档。
 
 `cli-local` 模式下，手机归档使用 `archiveScope=cloudex`，只在本机隐藏会话。`api-only` 模式下，手机归档使用 `archiveScope=codex`。两种模式都可能列出 Codex 原生归档，恢复这类会话会同步更改 Codex 的归档状态。归档前服务会检查可见的主会话和子任务。若任务仍在运行或等待启动、存在待审批或待输入请求、队列正在发送消息或送达尚未确认，服务会返回 409。归档会暂停队列，恢复后需手动继续。
 

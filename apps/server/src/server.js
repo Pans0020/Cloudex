@@ -27,6 +27,7 @@ import { isPathInside, normalizeAllowedPath } from "./file-roots.js";
 import { listModelsViaStdio } from "./app-server-stdio.js";
 import { QwenProvider } from "./qwen-provider.js";
 import { ClaudeProvider } from "./claude-provider.js";
+import { restoreLocalArchive } from "./cli-thread-archive.js";
 import { collaborationModeParams } from "./collaboration-mode.js";
 import { MessageQueue } from "./message-queue.js";
 import { createInlineMediaCache } from "./inline-media.js";
@@ -267,11 +268,11 @@ function rememberProvider(threadId, provider) {
   threadProviders.set(threadId, previous === undefined || previous === provider ? provider : null);
 }
 
-async function providerForThread(threadId) {
+async function providerForThread(threadId, verifyLocal = false) {
   if (config.providers.length === 1) return config.providers[0];
   // Restored queues and direct links can arrive before the first project list.
   if (!threadProviders.has(threadId)) await pendingThreadLists.get(false)?.read;
-  if (!threadProviders.has(threadId)) {
+  if (!threadProviders.has(threadId) || (verifyLocal && cliProviders[threadProviders.get(threadId)])) {
     const providers = config.providers.filter(name => name !== "codex");
     const found = await Promise.all(providers.map(name => cliProviders[name].hasThread(threadId)));
     const matches = providers.filter((_, index) => found[index]);
@@ -284,6 +285,14 @@ async function providerForThread(threadId) {
   if (known) return known;
   if (hasCodexProvider()) return "codex";
   throw Object.assign(new Error("Thread not found"), { status: 404 });
+}
+
+async function archiveProvider(threadId, expected) {
+  const provider = await providerForThread(threadId, true);
+  if (!config.providers.includes(provider) || (expected !== undefined && expected !== provider)) {
+    throw Object.assign(new Error("Archive provider changed"), { status: 409 });
+  }
+  return provider;
 }
 
 async function codexHasThread(threadId) {
@@ -1153,6 +1162,10 @@ async function listAllThreads(archived = false, { fresh = false } = {}) {
     const threads = threadsWithHierarchy(rows).filter(thread => projectCwdForThread(thread) !== null);
     if (archived) {
       for (const thread of threads) {
+        if (!metadataThreadId.test(thread.id) || (config.providers.length > 1 && threadProviders.get(thread.id) === null)) {
+          delete thread.archiveScope;
+          continue;
+        }
         if ((thread.provider || config.providers[0]) !== "codex" || thread.canAcceptDirectInput === false) continue;
         if (config.historySource !== "cli-local") thread.archiveScope = "codex";
         if (thread.archiveScope === "codex" && !supportsThreadMethod("thread/unarchive")) delete thread.archiveScope;
@@ -2160,6 +2173,7 @@ export async function handle(req, res, url) {
       threadRename: supportsThreadMethod("thread/name/set"),
       threadGoal: supportsThreadMethod("thread/goal/get"),
       threadUnarchive: hasCodexProvider() && (config.historySource === "cli-local" || supportsThreadMethod("thread/unarchive")),
+      cliThreadUnarchive: config.providers.some(name => Object.hasOwn(cliProviders, name)),
       ownedRunningThreadCount: ownedRunningThreads.size,
       pendingApprovalCount: pendingApprovals.size,
       pendingInputCount: pendingInputs.size,
@@ -2436,7 +2450,7 @@ export async function handle(req, res, url) {
     const threadId = decodeURIComponent(threadMatch[1]);
     const action = threadMatch[2];
     const revision = accountRevision;
-    if (["rename", "unarchive", "goal"].includes(action) && !metadataThreadId.test(threadId)) {
+    if (["rename", "archive", "unarchive", "goal"].includes(action) && !metadataThreadId.test(threadId)) {
       throw Object.assign(new Error("Invalid thread ID"), { status: 422 });
     }
     if (req.method === "GET" && action === "goal") {
@@ -2456,24 +2470,27 @@ export async function handle(req, res, url) {
       return json(res, 200, { threadId, name });
     }
     if (req.method === "POST" && action === "unarchive") {
-      const { archiveScope } = await body(req);
+      const { archiveScope, provider: expected } = await body(req);
       if (!["cloudex", "codex"].includes(archiveScope)) throw Object.assign(new Error("Invalid archiveScope"), { status: 422 });
-      if (await providerForThread(threadId) !== "codex") throw Object.assign(new Error("Only Codex supports restoring"), { status: 501 });
-      if (config.historySource === "cli-local") {
+      const provider = await archiveProvider(threadId, expected);
+      if (provider !== "codex" || config.historySource === "cli-local") {
         const archived = (await listAllThreads(true, { fresh: true })).find(thread => thread.id === threadId);
-        if (revision !== accountRevision || archived?.archiveScope !== archiveScope) {
+        if (revision !== accountRevision || archived?.archiveScope !== archiveScope
+            || (archived.provider || config.providers[0]) !== provider) {
           throw Object.assign(new Error("Archive changed. Refresh and try again."), { status: 409 });
         }
         assertWritableThread(archived);
       } else if (archiveScope !== "codex") {
         throw Object.assign(new Error("Archive scope changed"), { status: 409 });
       }
-      if (archiveScope === "codex") {
+      if (provider !== "codex") {
+        await restoreLocalArchive(cliProviders[provider], provider, threadId);
+      } else if (archiveScope === "codex") {
         const result = await writeThreadMetadata("thread/unarchive", threadId, revision);
         if (result?.thread?.id !== threadId) throw new CodexError("Invalid restored thread ID", { sendUnconfirmed: true });
       }
       // A native archive can also have an older Cloudex-only marker.
-      if (config.historySource === "cli-local") await archiveCliThread(threadId, false);
+      if (provider === "codex" && config.historySource === "cli-local") await archiveCliThread(threadId, false);
       invalidateThreadList();
       scheduleThreadSync("thread-unarchived");
       return json(res, 200, { threadId, archived: false });
@@ -2640,11 +2657,13 @@ export async function handle(req, res, url) {
       return json(res, 200, { stopped: true, threadId, turnId, source, result });
     }
     if (req.method === "POST" && action === "archive") {
-      const { archiveScope } = await body(req);
-      const provider = await providerForThread(threadId);
+      const { archiveScope, provider: expected } = await body(req);
+      const provider = archiveScope === undefined && expected === undefined
+        ? await providerForThread(threadId) : await archiveProvider(threadId, expected);
       if (archiveScope !== undefined) {
         if (!["cloudex", "codex"].includes(archiveScope)) throw Object.assign(new Error("Invalid archiveScope"), { status: 422 });
-        if (provider !== "codex" || archiveScope !== (config.historySource === "cli-local" ? "cloudex" : "codex")) {
+        const local = provider !== "codex" || config.historySource === "cli-local";
+        if (archiveScope !== (local ? "cloudex" : "codex")) {
           throw Object.assign(new Error("Archive scope changed"), { status: 409 });
         }
       }
@@ -2657,12 +2676,17 @@ export async function handle(req, res, url) {
         if (!root || source?.id !== threadId) throw Object.assign(new Error("Thread identity changed"), { status: 409 });
         assertWritableThread(root);
         tree = [source, ...flattenThreads([root])];
-        assertCanArchive(tree, await messageQueue.list(threadId), revision);
+      } else {
+        const { thread } = await cliProviders[provider].readThread(threadId);
+        assertWritableThread(thread);
+        if (archiveScope && thread.archiveScope) throw Object.assign(new Error("Thread is already archived"), { status: 409 });
+        tree = [thread];
       }
+      assertCanArchive(tree, await messageQueue.list(threadId), revision);
       const paused = await messageQueue.update(threadId, { action: "pause" });
       let result;
       try {
-        if (tree) assertCanArchive(tree, paused, revision);
+        assertCanArchive(tree, paused, revision);
         result = provider !== "codex" ? await cliProviders[provider].archiveThread(threadId)
           : config.historySource === "cli-local" ? await archiveCliThread(threadId)
           : await submitWrite(threadId, null, () => client.request("thread/archive", { threadId }));

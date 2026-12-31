@@ -13,6 +13,7 @@ await Promise.all([sessions, archived].map(dir => fs.mkdir(dir)));
 after(() => fs.rm(home, { recursive: true, force: true }));
 Object.assign(process.env, { CODEX_HOME: home, CODEX_SESSIONS_DIR: sessions, CODEX_ARCHIVED_SESSIONS_DIR: archived,
   CLOUDEX_STATE_DIR: path.join(home, "state"), AUTH_TOKEN: "actions-only", CLOUDEX_AGENT_PROVIDER: "codex",
+  QWEN_SESSIONS_DIR: path.join(home, "qwen"), CLAUDE_SESSIONS_DIR: path.join(home, "claude"),
   CLOUDEX_HISTORY_SOURCE: "cli-local", CODEX_BIN: "/not-a-real-codex" });
 const { config } = await import("../src/config.js");
 const { CodexClient, CodexError } = await import("../src/codex-client.js");
@@ -348,7 +349,7 @@ test("native archive wins over a local marker and is cleared only after confirme
   assert.deepEqual(writes, Array(2).fill(["thread/unarchive", { threadId: id(4) }]));
 });
 
-test("recovery and rename refuse children, internal tasks and non-Codex providers", async t => {
+test("recovery and rename refuse children, internal tasks and Codex IDs on a Claude-only host", async t => {
   const rpc = t.mock.method(CodexClient.prototype, "request", async () => { throw new Error("Unexpected RPC"); });
   await create(8, {}, archived);
   await create(5, { parent_thread_id: id(8) }, archived);
@@ -364,8 +365,9 @@ test("recovery and rename refuse children, internal tasks and non-Codex provider
   const health = await request("health");
   assert.equal(health.threadRename, false);
   assert.equal(health.threadUnarchive, false);
+  assert.equal(health.cliThreadUnarchive, true);
   await request(route(8, "rename"), { name: "no" }, 501);
-  await request(route(8, "unarchive"), { archiveScope: "cloudex" }, 501);
+  await request(route(8, "unarchive"), { archiveScope: "cloudex" }, 409);
   assert.equal(rpc.mock.callCount(), 0);
 });
 
