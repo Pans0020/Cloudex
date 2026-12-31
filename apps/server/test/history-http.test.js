@@ -307,6 +307,107 @@ test('explicit approval choices are authoritative and request keys protect reuse
   assert.deepEqual(accepted, { decision: 'cancel' });
 });
 
+async function approvalPeer(t) {
+  let peer;
+  const replies = [];
+  t.mock.method(CodexClient.prototype, 'listModels', async function() { peer = this; return { data: [] }; });
+  t.mock.method(CodexClient.prototype, 'request', async method => method === 'thread/read'
+    ? { thread: { id: 'review', turns: [{ id: 'turn', items: [] }] } } : { data: [] });
+  t.mock.method(CodexClient.prototype, 'respondServerRequest', (id, result) => replies.push({ id, result }));
+  await handle(req, response(), new URL('http://localhost/api/models'));
+  async function get(route) {
+    const res = response();
+    await handle(req, res, new URL('http://localhost/api/' + route));
+    return JSON.parse(res.chunks.join(''));
+  }
+  return {
+    get, replies,
+    async ask(params, method = 'commandExecution') {
+      peer.emit('serverRequest', { id: 71, method: 'item/' + method + '/requestApproval',
+        params: { threadId: 'review', turnId: 'turn', itemId: 'tool', ...params } });
+      return (await get('approvals')).data.find(record => record.id === '71');
+    },
+    answer: (decision, requestKey) => postChunks('approvals/71/respond', [JSON.stringify({ decision, requestKey })]),
+  };
+}
+
+test('human checkpoints require the exact request and reject any session-wide grant', async t => {
+  const { ask, answer, replies } = await approvalPeer(t);
+  for (const availableDecisions of [undefined, ['accept', 'acceptForSession', 'decline', 'cancel']]) {
+    const approval = await ask({ kind: 'humanCommand', command: 'npm test', availableDecisions });
+    assert.equal(approval.kind, 'humanCommand');
+    assert.deepEqual(approval.availableDecisions, ['accept', 'decline', 'cancel']);
+    assert.equal((await answer('accept')).status, 409);
+    await assert.rejects(answer('acceptForSession', approval.requestKey), { status: 422 });
+    assert.equal((await answer('accept', approval.requestKey)).status, 200);
+  }
+  assert.deepEqual(replies, Array(2).fill({ id: 71, result: { decision: 'accept' } }));
+});
+
+test('approval previews include the exact extra scope and unknown permissions never grant access', async t => {
+  const { ask, answer, replies } = await approvalPeer(t);
+  const permissions = { network: { enabled: true }, fileSystem: {
+    read: ['/older scope'], write: ['/build'], globScanMaxDepth: 2,
+    entries: [
+      { access: 'write', path: { type: 'path', path: '/build' } },
+      { access: 'read', path: { type: 'special', value: { kind: 'project_roots', subpath: 'src' } } },
+      { access: 'deny', path: { type: 'glob_pattern', pattern: '**/.env' } },
+    ],
+  } };
+  const action = await ask({ kind: 'writeStdin', command: 'yes', additionalPermissions: permissions });
+  assert.equal(action.kind, 'writeStdin');
+  assert.deepEqual(action.permissionDetails.map(scope => scope.access), ['network', 'read', 'write', 'deny', 'depth']);
+  for (const name of ['/older scope', '/build', '[project_roots]/src', '**/.env']) assert.ok(action.permissionSummary.includes(name));
+  const request = await ask({ permissions }, 'permissions');
+  assert.deepEqual(request.permissionDetails, action.permissionDetails);
+  assert.equal((await answer('acceptForSession', request.requestKey)).status, 200);
+  assert.deepEqual(replies[0], { id: 71, result: { permissions, scope: 'session' } });
+  const denial = await ask({ permissions, availableDecisions: ['decline', 'cancel'] }, 'permissions');
+  await assert.rejects(answer('cancel', denial.requestKey), { status: 422 });
+  assert.equal((await answer('decline', denial.requestKey)).status, 200);
+  assert.deepEqual(replies[1], { id: 71, result: { permissions: {}, scope: 'turn' } });
+  for (const unknown of [{ futureScope: true }, { fileSystem: { entries: [{ access: 'other' }] } }]) {
+    const unsupported = await ask({ permissions: unknown }, 'permissions');
+    assert.deepEqual(unsupported.availableDecisions, ['decline']);
+    await assert.rejects(answer('accept', unsupported.requestKey), { status: 422 });
+    assert.equal((await answer('decline', unsupported.requestKey)).status, 200);
+  }
+  assert.equal(replies.length, 4);
+});
+
+test('reused approval IDs keep distinct masked receipts, even after a journal failure', async t => {
+  const { get, ask, answer } = await approvalPeer(t);
+  const journal = path.join(root, 'approval-history.json');
+  const failures = [];
+  t.mock.method(console, 'error', (...args) => failures.push(args));
+  const write = fs.writeFile;
+  let failed = false;
+  t.mock.method(fs, 'writeFile', (name, ...args) => {
+    if (!failed && name.startsWith(journal)) {
+      failed = true;
+      return Promise.reject(new Error('test journal failure'));
+    }
+    return write(name, ...args);
+  });
+  const ids = [];
+  for (const name of ['first', 'second']) {
+    const command = 'AUTH_TOKEN="fake value" npm run ' + name;
+    const pending = await ask({ command });
+    assert.equal(pending.command, command);
+    assert.doesNotMatch(pending.redactedCommand, /fake value/);
+    ids.push(pending.receiptId);
+    assert.equal((await answer('accept', pending.requestKey)).status, 200);
+  }
+  assert.equal(failures.length, 1);
+  assert.notEqual(ids[0], ids[1]);
+  const { turns } = await get('threads/review');
+  assert.deepEqual(turns[0].items.filter(item => ids.includes(item.id)).map(item => item.id), ids);
+  const stored = await fs.readFile(journal, 'utf8');
+  assert.doesNotMatch(stored, /fake value/);
+  for (const id of ids) assert.ok(stored.includes(id));
+  if (process.platform !== 'win32') assert.equal((await fs.stat(journal)).mode & 0o077, 0);
+});
+
 test('split UTF-8 request bytes survive and oversized or malformed bodies never reach Codex', async t => {
   let peer, accepted;
   t.mock.method(CodexClient.prototype, 'listModels', async function() { peer = this; return { data: [] }; });

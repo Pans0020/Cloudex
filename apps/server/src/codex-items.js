@@ -3,8 +3,8 @@ import { mediaAttachments } from "./media-attachments.js";
 
 export function redactCommand(command) {
   return String(command || "")
-    .replace(/(Authorization:\s*Bearer\s+)[^'"\s]+/gi, "$1[REDACTED]")
-    .replace(/\b(OPENAI_API_KEY|AUTH_TOKEN|CODEX_API_KEY)=(["'])?(?!\$\()[^\s"']+\2/gi, "$1=[REDACTED]");
+    .replace(/(Authorization:\s*(?:Bearer|Basic)\s+)[^'"\s]+/gi, "$1[REDACTED]")
+    .replace(/\b(OPENAI_API_KEY|AUTH_TOKEN|CODEX_API_KEY|GITHUB_TOKEN|GH_TOKEN)=(?!\$\()(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"';&|]+)/gi, "$1=[REDACTED]");
 }
 
 export function commandActivity(command) {

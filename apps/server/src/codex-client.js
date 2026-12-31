@@ -293,10 +293,15 @@ export class CodexClient extends EventEmitter {
         if (attempt === 1) await bootstrapManagedAppServer();
         if (this.stopped) throw new CodexError("Controller shutting down");
         await this.connectProxy();
-        await this.sendRequest("initialize", {
-          clientInfo: { name: "cloudex-codex-control", title: "Cloudex local controller", version: "0.2.0" },
-          capabilities: { experimentalApi: true },
-        });
+        const clientInfo = { name: "cloudex-codex-control", title: "Cloudex local controller", version: "0.2.0" };
+        try {
+          await this.sendRequest("initialize", { clientInfo, capabilities: { experimentalApi: true, requiredHumanApproval: true } });
+        } catch (error) {
+          // Older peers may reject an unknown initialize capability. Never
+          // repeat a request on a timeout or an ambiguous transport failure.
+          if (error.code !== -32602) throw error;
+          await this.sendRequest("initialize", { clientInfo, capabilities: { experimentalApi: true } });
+        }
         this.notify("initialized", {});
         this.emit("ready");
         return;

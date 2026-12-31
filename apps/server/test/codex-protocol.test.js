@@ -80,11 +80,34 @@ test("concurrent RPC waits for initialize and initialized on the same connection
   const models = client.request("model/list");
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(sent.map((message) => message.method), ["initialize"]);
+  assert.deepEqual(sent[0].params.capabilities, { experimentalApi: true, requiredHumanApproval: true });
   client.onMessage(JSON.stringify({ id: sent[0].id, result: {} }));
   await Promise.all([starting, models]);
   assert.deepEqual(sent.map((message) => message.method), ["initialize", "initialized", "model/list"]);
   await client.stop();
   await assert.rejects(client.request("turn/start"), /shutting down/);
+});
+
+test("older controllers can reject the human-checkpoint capability without starting a second proxy", async () => {
+  const client = new CodexClient({ requestTimeoutMs: 1000 });
+  let connections = 0;
+  const sent = [];
+  client.connectProxy = async () => {
+    connections++;
+    client.socket = { closed: false, close() {}, send(raw) {
+      const rpc = JSON.parse(raw);
+      sent.push(rpc);
+      if (rpc.method !== "initialize") return;
+      const reply = rpc.params.capabilities.requiredHumanApproval
+        ? { error: { code: -32602, message: "Unknown field" } } : { result: {} };
+      client.onMessage(JSON.stringify({ id: rpc.id, ...reply }));
+    } };
+  };
+  await client.start();
+  assert.equal(connections, 1);
+  assert.deepEqual(sent.map(rpc => rpc.method), ["initialize", "initialize", "initialized"]);
+  assert.deepEqual(sent[1].params.capabilities, { experimentalApi: true });
+  await client.stop();
 });
 
 test("RPC timeout leaves the write unconfirmed without replay and preserves structured errors", async () => {

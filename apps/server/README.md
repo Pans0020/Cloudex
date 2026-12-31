@@ -72,6 +72,12 @@ unset token
 | `GET /approvals`、`GET /inputs` | 读取挂起请求。在对应的 `/:id/respond` 请求中回传匹配的 `requestKey`。审批仅使用服务允许的选项 |
 | `GET /files`、`GET /file`、`GET /review`、`POST /uploads/image` | 目录、预览、Git 变更与图片上传。浏览范围包含项目目录、已配置的额外文件根和托管附件 |
 
+### 审批
+
+控制通道在初始化时声明支持 `requiredHumanApproval`。旧版对端明确返回参数不兼容时，使用原能力列表重试初始化。只有收到本人明确操作后才发送审批决定。`kind=humanCommand` 要求匹配本次 `requestKey`，仅可选择对端提供的单次允许、禁止或取消，不能整场会话放行。`kind=writeStdin` 表示向已有终端输入。
+
+命令附加权限与独立权限请求都通过 `permissionDetails` 展示网络、路径、匹配规则、排除项和扫描深度。遇到无法解释的权限时不提供允许选项。审批卡保留请求中的原始命令，核对时注意隐私。回执按独立 `receiptId` 合并，常见凭据赋值和授权头会被遮盖，不能保证识别任意命令中的全部敏感内容。回执存储失败会记录警告，已经提交的决定不会因此重发。
+
 ### 增量历史
 
 请求最新页时使用 `?view=compact&sync=1`，保留返回页和 `syncToken`。下次带上 `&base=<syncToken>`。若返回 `retained`，先确认 `baseToken` 与本机保留的同一会话原始页匹配。对每个回合按 ID 取原始页中前 `retained[turnId]` 项，再拼接当前响应中的 `items`。没有计数的回合使用当前响应。顺序、元数据及已删除回合以新页为准。缺少原始页或计数无效时去掉 `base` 重新取完整页。不要拿已合并实时事件的界面内容做基准。

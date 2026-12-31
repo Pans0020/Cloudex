@@ -10,6 +10,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { config, validateProviderCommands } from "./config.js";
 import { CodexClient, CodexError } from "./codex-client.js";
+import { approvalFromRequest } from "./codex-approvals.js";
 import { clearIndexedHistory, turnWindow } from "./codex-history-index.js";
 import { codexPages, loadNativeItems, readNativeThread } from "./codex-pages.js";
 import { imageArtifact, isHiddenAgentMessage, nativeItem } from "./codex-items.js";
@@ -112,7 +113,8 @@ function approvalResolutionText(approval, decision) {
     details.push(`网络：${scheme}${context.host}${port}`);
   }
   if (approval.permissionSummary) details.push(`权限：${approval.permissionSummary}`);
-  if (approval.command) details.push(`命令：${approval.command}`);
+  if (approval.permissionSummary) details.push(`权限：${approval.permissionSummary}`);
+  if (approval.command) details.push(`命令：${approval.redactedCommand ?? approval.command}`);
   const targetPath = approval.grantRoot || approval.cwd;
   if (targetPath) details.push(`路径：${targetPath}`);
   return details.length > 0 ? `${title}\n${details.join("\n")}` : title;
@@ -121,7 +123,7 @@ function approvalResolutionText(approval, decision) {
 async function recordApprovalResolution(approval, decision) {
   if (!approval?.threadId || !approval?.turnId || typeof decision !== "string") return;
   const history = await loadApprovalHistory();
-  const id = `approval-${approval.id}-${decision}`;
+  const id = approval.receiptId;
   const record = {
     id,
     threadId: approval.threadId,
@@ -141,9 +143,15 @@ async function recordApprovalResolution(approval, decision) {
   if (existingIndex >= 0) history[existingIndex] = record;
   else history.push(record);
   if (history.length > 2000) history.splice(0, history.length - 2000);
-  approvalHistoryWrite = approvalHistoryWrite.then(async () => {
-    await fs.mkdir(path.dirname(APPROVAL_HISTORY_FILE), { recursive: true });
-    await fs.writeFile(APPROVAL_HISTORY_FILE, JSON.stringify(history), "utf8");
+  approvalHistoryWrite = approvalHistoryWrite.catch(() => {}).then(async () => {
+    await fs.mkdir(path.dirname(APPROVAL_HISTORY_FILE), { recursive: true, mode: 0o700 });
+    const temporary = APPROVAL_HISTORY_FILE + "." + crypto.randomUUID();
+    try {
+      await fs.writeFile(temporary, JSON.stringify(history), { mode: 0o600, flag: "wx" });
+      await fs.rename(temporary, APPROVAL_HISTORY_FILE);
+    } finally {
+      await fs.rm(temporary, { force: true });
+    }
   });
   await approvalHistoryWrite;
 }
@@ -713,41 +721,6 @@ function publish(message) {
 
 client.on("notification", publish);
 
-function approvalFromRequest(message) {
-  if (![
-    "item/commandExecution/requestApproval",
-    "item/fileChange/requestApproval",
-    "item/permissions/requestApproval",
-  ].includes(message.method)) return null;
-  const params = message.params || {};
-  const command = Array.isArray(params.command) ? params.command.join(" ") : params.command;
-  const availableDecisions = Array.isArray(params.availableDecisions)
-    ? [...new Set(params.availableDecisions.filter(value => ["accept", "acceptForSession", "decline", "cancel"].includes(value)))]
-    : ["accept", "acceptForSession", "decline"];
-  const permissionSummary = [];
-  if (params.permissions?.network?.enabled) permissionSummary.push("访问网络");
-  const fileSystem = params.permissions?.fileSystem;
-  if (fileSystem?.write?.length || fileSystem?.entries?.some((entry) => entry?.access === "write")) permissionSummary.push("写入额外文件路径");
-  if (fileSystem?.read?.length || fileSystem?.entries?.some((entry) => entry?.access === "read")) permissionSummary.push("读取额外文件路径");
-  return {
-    id: String(message.id),
-    method: message.method,
-    threadId: params.threadId || null,
-    turnId: params.turnId || null,
-    itemId: params.itemId || null,
-    reason: params.reason || null,
-    command: command || null,
-    cwd: params.cwd || null,
-    grantRoot: params.grantRoot || null,
-    commandActions: params.commandActions || null,
-    networkApprovalContext: params.networkApprovalContext || null,
-    availableDecisions,
-    permissionSummary: permissionSummary.join("、") || null,
-    requestedAt: Date.now(),
-    requestKey: crypto.randomUUID(),
-  };
-}
-
 client.on("serverRequest", (message) => {
   // The peer can reuse an RPC ID after reconnecting, including for a different method.
   resolveServerRequest(String(message.id));
@@ -798,7 +771,7 @@ function resolveServerRequest(id, params = {}) {
   }
   pendingApprovals.delete(id);
   const decision = params.decision || params.response?.decision || params.result?.decision || null;
-  void recordApprovalResolution(approval, decision).catch((error) => {
+  const recorded = recordApprovalResolution(approval, decision).catch((error) => {
     console.error("Failed to persist approval history:", error.message);
   });
   broadcastGlobal("approval/resolved", {
@@ -806,8 +779,9 @@ function resolveServerRequest(id, params = {}) {
     requestKey: approval.requestKey,
     threadId: params.threadId || approval.threadId || null,
     decision,
-    approval,
+    approval: approval.redactedCommand ? { ...approval, command: approval.redactedCommand, commandActions: null } : approval,
   });
+  return recorded;
 }
 
 client.on("disconnected", () => {
@@ -2146,7 +2120,8 @@ export async function handle(req, res, url) {
     }
     const data = await body(req);
     const decision = String(data.decision || "");
-    if (pendingApprovals.get(id) !== pendingApproval || (data.requestKey != null && data.requestKey !== pendingApproval.approval.requestKey)) {
+    if (pendingApprovals.get(id) !== pendingApproval || ((data.requestKey != null || pendingApproval.approval.kind === "humanCommand")
+        && data.requestKey !== pendingApproval.approval.requestKey)) {
       return json(res, 409, { error: "Approval request has changed" });
     }
     if (!pendingApproval.approval.availableDecisions.includes(decision)) {
@@ -2155,21 +2130,13 @@ export async function handle(req, res, url) {
       throw error;
     }
     if (pendingApproval.approval.method === "item/permissions/requestApproval") {
-      const permissions = decision === "decline" ? {} : (pendingApproval.requestParams.permissions || {});
+      const permissions = ["accept", "acceptForSession"].includes(decision) ? (pendingApproval.requestParams.permissions || {}) : {};
       const scope = decision === "acceptForSession" ? "session" : "turn";
       client.respondServerRequest(pendingApproval.rpcId, { permissions, scope });
     } else {
       client.respondServerRequest(pendingApproval.rpcId, { decision });
     }
-    pendingApprovals.delete(id);
-    await recordApprovalResolution(pendingApproval.approval, decision);
-    broadcastGlobal("approval/resolved", {
-      id,
-      requestKey: pendingApproval.approval.requestKey,
-      threadId: pendingApproval.approval.threadId,
-      decision,
-      approval: pendingApproval.approval,
-    });
+    await resolveServerRequest(id, { decision });
     scheduleThreadSync("approval-resolved", 100);
     return json(res, 200, { ok: true, id, decision });
   }
