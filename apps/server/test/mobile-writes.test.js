@@ -527,13 +527,16 @@ test("input request keys guard reused IDs during upload, preserve numeric RPC ID
 
   const delayedBody = new Readable({ read() {
     ask("second");
-    this.push(JSON.stringify(response));
+    this.push(JSON.stringify({ ...response, requestKey: first.requestKey }));
     this.push(null);
   } });
   await request(route, delayedBody, 409);
   const [second] = (await request("/api/inputs")).data;
+  assert.equal(second.threadId, "second");
   assert.notEqual(second.requestKey, first.requestKey);
-  await request(route, { ...response, requestKey: first.requestKey }, 409);
+  for (const requestKey of [undefined, null, "", first.requestKey]) {
+    await request(route, { ...response, requestKey }, 409);
+  }
   assert.deepEqual(sent, []);
   peer.emit("notification", { method: "serverRequest/resolved", params: { requestId: 17, threadId: "first" } });
   assert.deepEqual((await request("/api/inputs")).data, [second]);
@@ -541,8 +544,12 @@ test("input request keys guard reused IDs during upload, preserve numeric RPC ID
   assert.deepEqual(sent, [{ id: 17, result: response }]);
   assert.deepEqual((await request("/api/inputs")).data, []);
   await request(route, response, 409);
-  ask("legacy");
-  await request(route, response);
+  ask("second");
+  const [next] = (await request("/api/inputs")).data;
+  assert.notEqual(next.requestKey, second.requestKey);
+  await request(route, { ...response, requestKey: second.requestKey }, 409);
+  assert.equal(sent.length, 1);
+  await request(route, { ...response, requestKey: next.requestKey });
   assert.equal(sent.length, 2);
   ask("resolved");
   peer.emit("notification", { method: "serverRequest/resolved", params: { requestId: 17, threadId: "resolved" } });
@@ -564,6 +571,7 @@ test("an approval ID reused for an elicitation cannot receive the previous appro
   await request("/api/approvals/43/respond", { decision: "accept", requestKey: approval.requestKey }, 409);
   const [input] = (await request("/api/inputs")).data;
   assert.notEqual(approval.requestKey, input.requestKey);
+  await request("/api/inputs/43/respond", { action: "decline" }, 409);
   await request("/api/inputs/43/respond", { action: "decline", requestKey: approval.requestKey }, 409);
   await request("/api/inputs/43/respond", { action: "decline", requestKey: input.requestKey });
   assert.deepEqual(sent, [{ id: "43", result: { action: "decline" } }]);

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Combine
 import gitdiff
 import QuickLook
@@ -8,100 +9,37 @@ import WebKit
 struct WorkspaceFilesView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     let rootPath: String
+    let onSelect: ((RemoteFileEntry) -> Void)?
 
     @State private var currentPath: String
     @State private var history: [String] = []
     @State private var entries: [RemoteFileEntry] = []
     @State private var isLoading = false
-    @State private var previewLoadingPath: String?
+    @State private var loadGeneration = 0
     @State private var previewItem: FilePreviewRequest?
     @State private var errorText: String?
 
-    init(rootPath: String) {
+    init(rootPath: String, onSelect: ((RemoteFileEntry) -> Void)? = nil) {
         self.rootPath = rootPath
+        self.onSelect = onSelect
         _currentPath = State(initialValue: rootPath)
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            Group {
-                if rootPath.isEmpty {
-                    ContentUnavailableView("没有工作区", systemImage: "folder.badge.questionmark", description: Text("请先选择一个项目或打开带工作目录的对话。"))
-                } else if isLoading && entries.isEmpty {
-                    ProgressView("读取工作区…")
-                } else if let errorText, entries.isEmpty {
-                    ContentUnavailableView("无法读取目录", systemImage: "exclamationmark.triangle", description: Text(errorText))
-                } else {
-                    List(entries) { entry in
-                        Button {
-                            open(entry)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: iconName(for: entry))
-                                    .foregroundStyle(entry.isDirectory ? CloudexTheme.accent : .secondary)
-                                    .frame(width: 36, height: 36)
-                                    .background(CloudexTheme.accent.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(entry.name)
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                    if !entry.isDirectory, let size = entry.size {
-                                        Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer(minLength: 8)
-                                if previewLoadingPath == entry.path {
-                                    ProgressView().controlSize(.small)
-                                } else if entry.isDirectory {
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                } else {
-                                    Image(systemName: "eye")
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(previewLoadingPath != nil)
-                    }
-                    .listStyle(.insetGrouped)
-                    .scrollContentBackground(.hidden)
-                    .background(CloudexTheme.canvas)
-                    .refreshable { await load() }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !rootPath.isEmpty {
-                    Color.clear
-                        .frame(height: max(0, 78 - geometry.safeAreaInsets.bottom))
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if !rootPath.isEmpty {
-                    workspacePathBar
-                        .padding(.horizontal, 30)
-                        .padding(.bottom, 30)
-                        .offset(y: geometry.safeAreaInsets.bottom)
-                }
+        Group {
+            if rootPath.isEmpty {
+                ContentUnavailableView("没有工作区", systemImage: "folder.badge.questionmark", description: Text("请先选择一个项目或打开带工作目录的对话。"))
+            } else {
+                WorkspaceFileList(entries: entries, isLoading: isLoading, errorText: errorText,
+                                  picksAttachment: onSelect != nil, open: open, reload: load)
+                    .safeAreaInset(edge: .bottom, spacing: 0) { workspacePathBar }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(CloudexTheme.homeCanvas)
         .task(id: currentPath) { await load() }
         .sheet(item: $previewItem) { item in
             FilePreviewSheet(request: item)
-        }
-        .alert("无法预览文件", isPresented: Binding(
-            get: { errorText != nil && !entries.isEmpty },
-            set: { if !$0 { errorText = nil } }
-        )) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(errorText ?? cloudexLocalized("未知错误"))
         }
     }
 
@@ -110,6 +48,7 @@ struct WorkspaceFilesView: View {
             rootPath: rootPath,
             currentPath: currentPath,
             canGoBack: !history.isEmpty,
+            isLoading: isLoading && !entries.isEmpty,
             onBack: {
                 if let previous = history.popLast() { currentPath = previous }
             },
@@ -129,32 +68,132 @@ struct WorkspaceFilesView: View {
             currentPath = entry.path
             return
         }
-        previewItem = FilePreviewRequest(path: entry.path, client: viewModel.client, root: rootPath)
+        if let onSelect { onSelect(entry) }
+        else { previewItem = FilePreviewRequest(path: entry.path, client: viewModel.client, root: rootPath) }
     }
 
     private func load() async {
         guard !currentPath.isEmpty else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        defer { if loadGeneration == generation { isLoading = false } }
         let requestedPath = currentPath
         let scope = viewModel.client.cacheScope
         isLoading = true
         errorText = nil
         do {
             let result = try await viewModel.listFiles(path: requestedPath)
-            guard !Task.isCancelled, currentPath == requestedPath, viewModel.client.cacheScope == scope else { return }
+            guard !Task.isCancelled, generation == loadGeneration, currentPath == requestedPath,
+                  viewModel.client.cacheScope == scope else { return }
             currentPath = result.path
             entries = result.entries
         } catch {
-            guard !Task.isCancelled, currentPath == requestedPath, viewModel.client.cacheScope == scope else { return }
+            guard !Task.isCancelled, generation == loadGeneration, currentPath == requestedPath,
+                  viewModel.client.cacheScope == scope else { return }
             entries = []
             errorText = error.localizedDescription
         }
-        isLoading = false
+    }
+}
+
+/// The workspace and the attachment picker present the same remote directory.
+private struct WorkspaceFileList: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let entries: [RemoteFileEntry]
+    let isLoading: Bool
+    let errorText: String?
+    let picksAttachment: Bool
+    let open: (RemoteFileEntry) -> Void
+    let reload: () async -> Void
+
+    var body: some View {
+        Group {
+            if entries.isEmpty && isLoading {
+                ProgressView {
+                    if picksAttachment { Text("读取电脑文件…") } else { Text("读取工作区…") }
+                }
+            } else if let errorText, entries.isEmpty {
+                ContentUnavailableView {
+                    Label("无法读取目录", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorText)
+                } actions: {
+                    Button("重新读取") { Task { await reload() } }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                }
+            } else {
+                List(entries) { entry in
+                    Button { open(entry) } label: {
+                        fileLabel(entry)
+                    }
+                    .buttonStyle(CloudexPressStyle())
+                    .disabled(isLoading)
+                    .listRowInsets(EdgeInsets(top: 6, leading: CloudexTheme.inset,
+                                              bottom: 6, trailing: CloudexTheme.inset))
+                    .listRowBackground(CloudexTheme.surface)
+                }
+                .listStyle(.insetGrouped)
+                .contentMargins(.top, 8, for: .scrollContent)
+                .scrollContentBackground(.hidden)
+                .refreshable { await reload() }
+                .overlay {
+                    if entries.isEmpty {
+                        ContentUnavailableView {
+                            Label(cloudexLocalized("%lld 个文件", Int64(0)), systemImage: "folder")
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .tint(CloudexTheme.accent)
+    }
+
+    private func fileLabel(_ entry: RemoteFileEntry) -> some View {
+        let color = entry.isDirectory ? CloudexTheme.accent : CloudexTheme.secondary
+        return HStack(spacing: 12) {
+            Image(systemName: iconName(for: entry))
+                .font(.body)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .foregroundStyle(color)
+                .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
+                .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(!entry.isDirectory)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.name)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .truncationMode(.middle)
+                if !entry.isDirectory, let size = entry.size, let bytes = Int64(exactly: size) {
+                    Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                        .font(.caption)
+                        .foregroundStyle(CloudexTheme.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if entry.isDirectory {
+                Image(systemName: "chevron.forward")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: picksAttachment ? "paperclip" : "eye")
+                    .font(.subheadline)
+                    .foregroundStyle(CloudexTheme.accent)
+                    .accessibilityLabel(cloudexLocalized(picksAttachment ? "添加附件" : "预览"))
+            }
+        }
+        .frame(minHeight: CloudexTheme.actionSize)
+        .contentShape(Rectangle())
     }
 
     private func iconName(for entry: RemoteFileEntry) -> String {
         if entry.isDirectory { return "folder.fill" }
         switch (entry.name as NSString).pathExtension.lowercased() {
-        case "png", "jpg", "jpeg", "gif", "webp", "svg": return "photo"
+        case "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "heif": return "photo"
         case "pdf": return "doc.richtext"
         case "swift", "js", "ts", "json", "html", "css", "py", "sh": return "chevron.left.forwardslash.chevron.right"
         default: return "doc"
@@ -165,19 +204,81 @@ struct WorkspaceFilesView: View {
 private struct ProjectReviewDisplayItem: Identifiable {
     let id: String
     let line: ProjectReviewLine?
-    let hiddenLineCount: Int?
     let hiddenLineRange: ClosedRange<Int>?
+}
+
+// Keep one offset per page, not one String per line of a potentially large file.
+private struct ReviewSource: Sendable {
+    static let pageSize = 48
+    let path: String
+    private let text: String
+    private let starts: [String.Index]
+    private let count: Int
+
+    enum Failure: LocalizedError {
+        case unreadable, changed
+        var errorDescription: String? {
+            cloudexLocalized(self == .changed ? "文件已变化，请刷新审阅后重试。" : "无法读取隐藏行内容")
+        }
+    }
+
+    init(data: Data, file: ProjectReviewFile) throws {
+        if let expected = file.newContentSHA256 {
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard digest == expected else { throw Failure.changed }
+        }
+        guard let source = CodePreviewFile.decode(data) else { throw Failure.unreadable }
+        let text = source.replacingOccurrences(of: "\r\n", with: "\n")
+        let bytes = text.utf8
+        var start = bytes.startIndex
+        var offsets = [String.Index]()
+        var number = 0
+        // The diff and the working file are separate reads. Verify the new-side lines we know.
+        var expected = file.lines.lazy.filter { $0.kind != "deletion" }.makeIterator()
+        var next = expected.next()
+        while start < bytes.endIndex {
+            if number.isMultiple(of: Self.pageSize) { offsets.append(start) }
+            let end = bytes[start...].firstIndex(of: 10) ?? bytes.endIndex
+            number += 1
+            if let line = next, line.lineNumber == number {
+                let value = line.text.dropLast(line.text.hasSuffix("\r") ? 1 : 0)
+                guard bytes[start..<end].elementsEqual(value.utf8) else { throw Failure.changed }
+                next = expected.next()
+            }
+            if end == bytes.endIndex { break }
+            start = bytes.index(after: end)
+        }
+        guard next == nil, file.newLineCount == nil || file.newLineCount == number else { throw Failure.changed }
+        self.path = file.path
+        self.text = text
+        self.starts = offsets
+        self.count = number
+    }
+
+    func lines(_ range: ClosedRange<Int>) throws -> [ProjectReviewLine] {
+        guard range.lowerBound > 0, range.upperBound <= count else { throw Failure.changed }
+        let firstPage = (range.lowerBound - 1) / Self.pageSize
+        let endPage = (range.upperBound - 1) / Self.pageSize + 1
+        let end = endPage < starts.count ? starts[endPage] : text.endIndex
+        let lines = text.utf8[starts[firstPage]..<end].split(separator: 10, omittingEmptySubsequences: false)
+        return range.map { number in
+            let line = lines[number - firstPage * Self.pageSize - 1]
+            return ProjectReviewLine(kind: "context", text: String(decoding: line, as: UTF8.self), lineNumber: number)
+        }
+    }
 }
 
 struct ProjectReviewView: View {
     @EnvironmentObject private var viewModel: AppViewModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let rootPath: String
 
     @State private var review: ProjectReviewResponse?
     @State private var isLoading = false
     @State private var errorText: String?
     @State private var collapsedFileIDs = Set<String>()
-    @State private var expandedHiddenSegmentIDs = Set<String>()
+    @State private var cachedSource: ReviewSource?
     @State private var hiddenLineContents: [String: [ProjectReviewLine]] = [:]
     @State private var loadingHiddenSegmentIDs = Set<String>()
     @State private var reviewLoadGeneration = 0
@@ -188,46 +289,52 @@ struct ProjectReviewView: View {
                 ContentUnavailableView("没有工作区", systemImage: "folder.badge.questionmark", description: Text("请先选择一个项目或打开带工作目录的对话。"))
             } else if isLoading && review == nil {
                 ProgressView("读取改动…")
-            } else if let errorText, review == nil {
-                ContentUnavailableView {
-                    Label("无法读取审阅内容", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(errorText)
-                } actions: {
-                    Button("重新读取") { Task { await load() } }.buttonStyle(.bordered)
-                }
             } else if let review, review.displayableFiles.isEmpty {
-                ContentUnavailableView("没有可显示的文本改动", systemImage: "checkmark.circle", description: Text("二进制文件不会显示，当前没有可展开的文本差异。"))
+                ContentUnavailableView {
+                    Label("没有可显示的文本改动", systemImage: "checkmark.circle")
+                } description: {
+                    Text("二进制文件不会显示，当前没有可展开的文本差异。")
+                } actions: {
+                    reloadButton
+                }
             } else if review == nil {
-                VStack(spacing: 10) {
-                    Image(systemName: "arrow.clockwise.circle")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text("审阅暂时不可用")
-                        .font(.headline)
-                    Text("请下拉刷新，或检查服务器连接。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("重新读取") {
-                        Task { await load() }
+                ContentUnavailableView {
+                    if errorText != nil {
+                        Label("无法读取审阅内容", systemImage: "exclamationmark.triangle")
+                    } else {
+                        Label("审阅暂时不可用", systemImage: "arrow.clockwise.circle")
                     }
-                    .buttonStyle(.bordered)
+                } description: {
+                    if let errorText { Text(errorText) }
+                    else { Text("请下拉刷新，或检查服务器连接。") }
+                } actions: {
+                    reloadButton
                 }
             } else {
                 reviewContent
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(CloudexTheme.homeCanvas)
+        .tint(CloudexTheme.accent)
         .task(id: rootPath) { await load() }
         .refreshable { await load() }
         .alert("无法读取审阅内容", isPresented: Binding(
             get: { errorText != nil && review != nil },
             set: { if !$0 { errorText = nil } }
         )) {
+            Button("刷新") { Task { await load() } }
             Button("好", role: .cancel) {}
         } message: {
             Text(errorText ?? cloudexLocalized("未知错误"))
         }
+    }
+
+    private var reloadButton: some View {
+        Button("重新读取") { Task { await load() } }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .disabled(isLoading)
     }
 
     @ViewBuilder
@@ -238,54 +345,81 @@ struct ProjectReviewView: View {
             let totalDeletions = files.reduce(0) { $0 + $1.deletions }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .foregroundStyle(.secondary)
-                        Text(cloudexLocalized("相对 %@", review.base))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(cloudexLocalized("%lld 个文件", Int64(files.count)))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                        Text("+\(totalAdditions)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.green)
-                        Text("-\(totalDeletions)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.red)
+                    let base = Label(cloudexLocalized("相对 %@", review.base), systemImage: "arrow.triangle.branch")
+                        .font(.subheadline.weight(.semibold))
+                    let count = Text(cloudexLocalized("%lld 个文件", Int64(files.count)))
+                        .font(.footnote)
+                    let changes = changeCounts(totalAdditions, totalDeletions)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            base
+                            Spacer(minLength: 0)
+                            count
+                            changes
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            base
+                            ViewThatFits(in: .horizontal) {
+                                HStack {
+                                    count
+                                    Spacer()
+                                    changes
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    count
+                                    changes
+                                }
+                            }
+                        }
                     }
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .accessibilityElement(children: .combine)
 
                     ForEach(Array(files.enumerated()), id: \.offset) { index, file in
                         reviewFile(file, identity: "\(index)-\(file.path)")
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .padding(.horizontal, CloudexTheme.edge)
+                .padding(.vertical, 12)
             }
             .scrollDismissesKeyboard(.interactively)
         }
+    }
+
+    private func changeCounts(_ additions: Int, _ deletions: Int) -> some View {
+        HStack(spacing: 8) {
+            Text("+\(additions)").foregroundStyle(CloudexTheme.accent)
+            Text("-\(deletions)").foregroundStyle(CloudexTheme.failure)
+        }
+        .font(.caption.weight(.semibold).monospacedDigit())
+        .layoutPriority(1)
     }
 
     private func reviewFile(_ file: ProjectReviewFile, identity: String) -> some View {
         let isCollapsed = collapsedFileIDs.contains(identity)
 
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: statusIcon(file.status))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(statusColor(file.status))
-                Text(file.path)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(2)
-                    .textSelection(.enabled)
-                Spacer(minLength: 4)
-                Text("+\(file.additions)")
-                    .foregroundStyle(.green)
-                Text("-\(file.deletions)")
-                    .foregroundStyle(.red)
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(spacing: 8))
+            HStack(spacing: 4) {
+                layout {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: statusIcon(file.status))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(statusColor(file.status))
+                            .accessibilityLabel(statusTitle(file.status))
+                        Text(file.path)
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    changeCounts(file.additions, file.deletions)
+                }
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                         if isCollapsed {
                             collapsedFileIDs.remove(identity)
                         } else {
@@ -293,77 +427,40 @@ struct ProjectReviewView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 28, height: 28)
+                    Image(systemName: isCollapsed ? "chevron.forward" : "chevron.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(CloudexTheme.accent)
+                        .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .buttonStyle(CloudexPressStyle())
                 .accessibilityLabel(cloudexLocalized(isCollapsed ? "展开文件差异" : "收起文件差异"))
+                .accessibilityValue(file.path)
             }
-            .font(.caption2.monospacedDigit())
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(Color(.tertiarySystemBackground))
+            .padding(.leading, CloudexTheme.inset)
+            .padding(.trailing, 4)
+            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 12 : 4)
 
             if !isCollapsed {
                 if file.lines.isEmpty {
                     Text(statusTitle(file.status))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(12)
+                        .foregroundStyle(CloudexTheme.secondary)
+                        .padding(.horizontal, CloudexTheme.inset)
+                        .padding(.bottom, 12)
                 } else {
                     ForEach(displayItems(for: file, identity: identity)) { item in
                         if let line = item.line {
                             CodexDiffLineRow(line: makeDiffLine(line))
-                        } else if let hiddenLineCount = item.hiddenLineCount,
-                                  let hiddenLineRange = item.hiddenLineRange {
-                            if expandedHiddenSegmentIDs.contains(item.id),
-                               let expandedLines = hiddenLineContents[item.id] {
-                                ForEach(expandedLines) { line in
-                                    CodexDiffLineRow(line: makeDiffLine(line))
-                                }
-                            } else {
-                                Button {
-                                    expandHiddenSegment(
-                                        item,
-                                        file: file,
-                                        range: hiddenLineRange
-                                    )
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        if loadingHiddenSegmentIDs.contains(item.id) {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                        } else {
-                                            Image(systemName: "ellipsis")
-                                        }
-                                        Text(loadingHiddenSegmentIDs.contains(item.id)
-                                             ? cloudexLocalized("正在读取 %lld 行", Int64(hiddenLineCount))
-                                             : cloudexLocalized("%lld 行隐藏，点击展开", Int64(hiddenLineCount)))
-                                    }
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.leading, 54)
-                                    .padding(.vertical, 6)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(loadingHiddenSegmentIDs.contains(item.id))
-                                .background(Color(.secondarySystemBackground).opacity(0.7))
-                                .accessibilityLabel(cloudexLocalized("展开隐藏的 %lld 行", Int64(hiddenLineCount)))
-                            }
+                        } else if let range = item.hiddenLineRange {
+                            hiddenSegment(item.id, file: file, range: range)
                         }
                     }
                 }
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color(.separator).opacity(0.45), lineWidth: 0.6)
-        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .cloudexSurface(radius: 16)
     }
 
     private func displayItems(for file: ProjectReviewFile, identity: String) -> [ProjectReviewDisplayItem] {
@@ -388,7 +485,6 @@ struct ProjectReviewView: View {
                 ProjectReviewDisplayItem(
                     id: "\(identity)-line-\(index)",
                     line: lines[index],
-                    hiddenLineCount: nil,
                     hiddenLineRange: nil
                 )
             }
@@ -396,7 +492,6 @@ struct ProjectReviewView: View {
                 items.append(ProjectReviewDisplayItem(
                     id: "\(identity)-hidden-0",
                     line: nil,
-                    hiddenLineCount: hiddenRange.count,
                     hiddenLineRange: hiddenRange
                 ))
             }
@@ -422,7 +517,6 @@ struct ProjectReviewView: View {
                 items.append(ProjectReviewDisplayItem(
                     id: "\(identity)-hidden-\(hiddenIndex)",
                     line: nil,
-                    hiddenLineCount: hiddenRange.count,
                     hiddenLineRange: hiddenRange
                 ))
                 hiddenIndex += 1
@@ -432,7 +526,6 @@ struct ProjectReviewView: View {
                 items.append(ProjectReviewDisplayItem(
                     id: "\(identity)-line-\(index)",
                     line: lines[index],
-                    hiddenLineCount: nil,
                     hiddenLineRange: nil
                 ))
             }
@@ -444,7 +537,6 @@ struct ProjectReviewView: View {
                 items.append(ProjectReviewDisplayItem(
                     id: "\(identity)-hidden-\(hiddenIndex)",
                     line: nil,
-                    hiddenLineCount: hiddenRange.count,
                     hiddenLineRange: hiddenRange
                 ))
             }
@@ -466,55 +558,78 @@ struct ProjectReviewView: View {
         return start...totalLineCount
     }
 
-    private func expandHiddenSegment(
-        _ item: ProjectReviewDisplayItem,
-        file: ProjectReviewFile,
-        range: ClosedRange<Int>
-    ) {
-        guard !loadingHiddenSegmentIDs.contains(item.id) else { return }
-        if hiddenLineContents[item.id] != nil {
-            _ = withAnimation(.easeInOut(duration: 0.2)) {
-                expandedHiddenSegmentIDs.insert(item.id)
+    @ViewBuilder
+    private func hiddenSegment(_ id: String, file: ProjectReviewFile, range: ClosedRange<Int>) -> some View {
+        let lines = hiddenLineContents[id] ?? []
+        let remaining = range.count - lines.count
+        let amount = min(ReviewSource.pageSize, remaining)
+        let loading = loadingHiddenSegmentIDs.contains(id)
+        let leading = range.lowerBound == 1
+        let partial = amount < remaining
+        let title = loading ? cloudexLocalized("正在读取 %lld 行", Int64(amount))
+            : partial ? cloudexLocalized("展开 %lld 行（共隐藏 %lld 行）", Int64(amount), Int64(remaining))
+            : cloudexLocalized("%lld 行隐藏，点击展开", Int64(amount))
+        let more = Button {
+            guard amount > 0, (hiddenLineContents[id]?.count ?? 0) == lines.count else { return }
+            let first = leading ? range.upperBound - lines.count - (amount - 1) : range.lowerBound + lines.count
+            expandHiddenSegment(id, file: file, range: first...(first + (amount - 1)), prepend: leading)
+        } label: {
+            HStack(spacing: 8) {
+                if loading { ProgressView().controlSize(.small) }
+                else { Image(systemName: "arrow.up.and.down") }
+                Text(title)
             }
-            return
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(CloudexTheme.accent)
+            .padding(.horizontal, CloudexTheme.inset)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(CloudexPressStyle())
+        .disabled(isLoading || loading)
+        .background(CloudexTheme.selectedFill)
+        .accessibilityLabel(loading || partial ? title : cloudexLocalized("展开隐藏的 %lld 行", Int64(amount)))
 
-        loadingHiddenSegmentIDs.insert(item.id)
+        if leading && remaining > 0 { more }
+        ForEach(lines, id: \.lineNumber) { line in
+            CodexDiffLineRow(line: makeDiffLine(line))
+        }
+        if !leading && remaining > 0 { more }
+    }
+
+    private func expandHiddenSegment(_ id: String, file: ProjectReviewFile, range: ClosedRange<Int>, prepend: Bool) {
+        guard !isLoading, loadingHiddenSegmentIDs.insert(id).inserted else { return }
+        let generation = reviewLoadGeneration
+        let scope = viewModel.client.cacheScope
         Task { @MainActor in
+            defer { if generation == reviewLoadGeneration { loadingHiddenSegmentIDs.remove(id) } }
             do {
-                let filePath = (rootPath as NSString).appendingPathComponent(file.path)
-                let data = try await viewModel.previewFile(path: filePath)
-                guard let source = CodePreviewFile.decode(data) else {
-                    throw NSError(
-                        domain: "CloudexReview",
-                        code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: cloudexLocalized("无法读取隐藏行内容")]
-                    )
+                guard generation == reviewLoadGeneration, scope == viewModel.client.cacheScope else { return }
+                let source: ReviewSource
+                if let cachedSource, cachedSource.path == file.path {
+                    source = cachedSource
+                } else {
+                    let filePath = (rootPath as NSString).appendingPathComponent(file.path)
+                    let data = try await viewModel.previewFile(path: filePath)
+                    guard generation == reviewLoadGeneration, scope == viewModel.client.cacheScope else { return }
+                    source = try await Task.detached(priority: .userInitiated) {
+                        try ReviewSource(data: data, file: file)
+                    }.value
                 }
-                let normalized = source
-                    .replacingOccurrences(of: "\r\n", with: "\n")
-                    .replacingOccurrences(of: "\r", with: "\n")
-                var sourceLines = normalized.components(separatedBy: "\n")
-                if sourceLines.last == "" { sourceLines.removeLast() }
-                let expandedLines = range.compactMap { lineNumber -> ProjectReviewLine? in
-                    guard lineNumber >= 1,
-                          lineNumber <= sourceLines.count else { return nil }
-                    return ProjectReviewLine(
-                        kind: "context",
-                        text: sourceLines[lineNumber - 1],
-                        lineNumber: lineNumber
-                    )
-                }
-                hiddenLineContents[item.id] = expandedLines
-                _ = withAnimation(.easeInOut(duration: 0.2)) {
-                    expandedHiddenSegmentIDs.insert(item.id)
+                let page = try await Task.detached(priority: .userInitiated) { try source.lines(range) }.value
+                guard generation == reviewLoadGeneration, scope == viewModel.client.cacheScope, !Task.isCancelled else { return }
+                cachedSource = source
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    if prepend { hiddenLineContents[id, default: []].insert(contentsOf: page, at: 0) }
+                    else { hiddenLineContents[id, default: []].append(contentsOf: page) }
                 }
             } catch {
-                if !Task.isCancelled && !isCancellationError(error) {
+                if generation == reviewLoadGeneration, scope == viewModel.client.cacheScope,
+                   !Task.isCancelled, !isCancellationError(error) {
                     errorText = error.localizedDescription
                 }
             }
-            loadingHiddenSegmentIDs.remove(item.id)
         }
     }
 
@@ -549,10 +664,10 @@ struct ProjectReviewView: View {
 
     private func statusColor(_ status: String) -> Color {
         switch status {
-        case "added": return .green
-        case "deleted": return .red
-        case "renamed": return .orange
-        default: return .blue
+        case "added": return CloudexTheme.accent
+        case "deleted": return CloudexTheme.failure
+        case "renamed": return CloudexTheme.attention
+        default: return CloudexTheme.secondary
         }
     }
 
@@ -560,25 +675,20 @@ struct ProjectReviewView: View {
         guard !rootPath.isEmpty else { return }
         reviewLoadGeneration += 1
         let generation = reviewLoadGeneration
+        defer { if generation == reviewLoadGeneration { isLoading = false } }
         isLoading = true
         errorText = nil
-        expandedHiddenSegmentIDs.removeAll()
-        hiddenLineContents.removeAll()
         loadingHiddenSegmentIDs.removeAll()
         do {
             let result = try await viewModel.loadProjectReview(path: rootPath)
             guard generation == reviewLoadGeneration, !Task.isCancelled else { return }
+            cachedSource = nil
+            hiddenLineContents.removeAll()
             review = result
         } catch {
-            guard generation == reviewLoadGeneration else { return }
-            if Task.isCancelled || isCancellationError(error) {
-                isLoading = false
-                return
-            }
+            guard generation == reviewLoadGeneration, !Task.isCancelled, !isCancellationError(error) else { return }
             errorText = error.localizedDescription
         }
-        guard generation == reviewLoadGeneration else { return }
-        isLoading = false
     }
 
     private func isCancellationError(_ error: Error) -> Bool {
@@ -592,21 +702,28 @@ struct WorkspacePathBar: View {
     let rootPath: String
     let currentPath: String
     let canGoBack: Bool
+    let isLoading: Bool
     let onBack: () -> Void
     let onSelectPath: (String) -> Void
 
     @State private var overflows = false
     @State private var scrollGeneration = 0
+    @ScaledMetric(relativeTo: .subheadline) private var labelHeight: CGFloat = 26
 
     var body: some View {
+        let items = pathItems
+        let height = max(CloudexTheme.actionSize, labelHeight + 8)
         HStack(spacing: 0) {
             Button(action: onBack) {
-                Image(systemName: "chevron.left")
+                Image(systemName: "chevron.backward")
                     .font(.subheadline.weight(.semibold))
-                    .frame(width: 38, height: 38)
+                    .foregroundStyle(canGoBack ? CloudexTheme.accent : CloudexTheme.secondary)
+                    .frame(width: height, height: height)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CloudexPressStyle())
+            .accessibilityLabel("返回")
+            .accessibilityIdentifier("workspace-folder-back")
             .disabled(!canGoBack)
 
             Divider()
@@ -615,36 +732,46 @@ struct WorkspacePathBar: View {
             GeometryReader { geometry in
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal) {
-                        HStack(spacing: 5) {
-                            ForEach(Array(pathItems.enumerated()), id: \.element.path) { index, item in
-                                let isCurrent = index == pathItems.count - 1
+                        HStack(spacing: 4) {
+                            ForEach(Array(items.enumerated()), id: \.element.path) { index, item in
+                                let isCurrent = index == items.count - 1
                                 if index > 0 {
-                                    Image(systemName: "chevron.right")
+                                    Image(systemName: "chevron.forward")
                                         .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
+                                        .foregroundStyle(CloudexTheme.secondary)
+                                        .accessibilityHidden(true)
                                 }
 
-                                Button {
-                                    onSelectPath(item.path)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: isCurrent ? "folder.fill" : "folder")
-                                            .font(.caption)
-                                            .foregroundStyle(isCurrent ? CloudexTheme.accent : .secondary)
-                                        Text(item.name)
-                                            .font(.caption.weight(isCurrent ? .semibold : .regular))
-                                            .lineLimit(1)
+                                if isCurrent {
+                                    HStack(spacing: 8) {
+                                        if isLoading {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "folder.fill")
+                                                .foregroundStyle(CloudexTheme.accent)
+                                        }
+                                        Text(item.name).fontWeight(.semibold)
                                     }
-                                    .foregroundStyle(isCurrent ? .primary : .secondary)
-                                    .padding(.horizontal, 6)
-                                    .frame(height: 30)
-                                    .contentShape(Rectangle())
+                                    .padding(.horizontal, 8)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(cloudexLocalized("当前文件夹，%@", item.name))
+                                    .accessibilityValue(isLoading ? cloudexLocalized("正在加载") : "")
+                                    .accessibilityAddTraits(.isSelected)
+                                } else {
+                                    Button { onSelectPath(item.path) } label: {
+                                        Text(item.name)
+                                            .foregroundStyle(CloudexTheme.accent)
+                                            .padding(.horizontal, 8)
+                                            .frame(minWidth: CloudexTheme.actionSize, minHeight: height)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(CloudexPressStyle())
+                                    .accessibilityLabel(cloudexLocalized("返回文件夹，%@", item.name))
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(cloudexLocalized(isCurrent ? "当前文件夹，%@" : "返回文件夹，%@", item.name))
-                                .id(item.path)
                             }
                         }
+                        .font(.subheadline)
+                        .lineLimit(1)
                         .padding(.horizontal, 8)
                         .fixedSize(horizontal: true, vertical: false)
                         .frame(height: geometry.size.height, alignment: .center)
@@ -678,8 +805,10 @@ struct WorkspacePathBar: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .frame(height: 42)
-        .modifier(WorkspacePathBarSurface())
+        .frame(height: height)
+        .liquidGlass(in: Capsule())
+        .padding(.horizontal, CloudexTheme.edge)
+        .padding(.vertical, 8)
     }
 
     private var pathItems: [WorkspacePathItem] {
@@ -785,24 +914,6 @@ private struct WorkspacePathDescriptor {
         isWindows ? value.lowercased() : value
     }
 }
-
-private struct WorkspacePathBarSurface: ViewModifier {
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        let shape = Capsule()
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.regular.interactive(), in: shape)
-                .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: shape)
-                .overlay(shape.stroke(Color.white.opacity(0.28), lineWidth: 0.6))
-                .shadow(color: .black.opacity(0.10), radius: 10, y: 3)
-        }
-    }
-}
-
 
 struct WorkspaceBrowserView: View {
     @StateObject private var model = WorkspaceBrowserModel()

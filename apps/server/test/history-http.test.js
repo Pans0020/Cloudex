@@ -637,7 +637,9 @@ test('explicit approval choices are authoritative and request keys protect reuse
   const post = (decision, requestKey) => postChunks('approvals/4/respond', [JSON.stringify({ decision, requestKey })]);
   await assert.rejects(post('accept', first.requestKey), { status: 422 });
   const second = await approval(['accept', 'cancel']);
-  assert.equal((await post('accept', first.requestKey)).status, 409);
+  for (const key of [undefined, null, '', first.requestKey]) {
+    assert.equal((await post('accept', key)).status, 409);
+  }
   await assert.rejects(post('acceptForSession', second.requestKey), { status: 422 });
   assert.equal(accepted, undefined);
   assert.equal((await post('cancel', second.requestKey)).status, 200);
@@ -757,8 +759,11 @@ test('split UTF-8 request bytes survive and oversized or malformed bodies never 
   await assert.rejects(postChunks(path, ['中'.repeat(400000)]), { status: 413 });
   await assert.rejects(postChunks(path, [Buffer.from([255])]), { status: 400 });
   assert.equal(accepted, undefined);
+  const pending = response();
+  await handle(req, pending, new URL('http://localhost/api/inputs'));
+  const { requestKey } = JSON.parse(pending.chunks.join('')).data.find(input => input.id === '17');
   const body = { answers: { a: { answers: ['你好🙂'] } } };
-  const bytes = Buffer.from(JSON.stringify(body));
+  const bytes = Buffer.from(JSON.stringify({ ...body, requestKey }));
   const cut = bytes.indexOf(Buffer.from('好')) + 1;
   await postChunks(path, [bytes.subarray(0, cut), bytes.subarray(cut)]);
   assert.deepEqual(accepted, body);

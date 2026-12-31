@@ -75,6 +75,7 @@ struct AttachmentThumbnail: View {
 private struct ComposerTextInput: UIViewRepresentable {
     @Binding var text: String
     @Binding var focused: Bool
+    @Binding var composing: Bool
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -101,10 +102,17 @@ private struct ComposerTextInput: UIViewRepresentable {
             view.text = text
             view.invalidateIntrinsicContentSize()
         }
-        if context.coordinator.requestedFocus != focused {
-            context.coordinator.requestedFocus = focused
-            if focused && !view.isFirstResponder { view.becomeFirstResponder() }
-            if !focused && view.isFirstResponder { view.resignFirstResponder() }
+        let coordinator = context.coordinator
+        let requested = focused
+        guard coordinator.requestedFocus != requested else { return }
+        coordinator.requestedFocus = requested
+        guard view.isFirstResponder != requested else { return }
+        // UIKit asks SwiftUI for the next responder. Defer until this graph update ends.
+        DispatchQueue.main.async { [weak view, weak coordinator] in
+            guard let view, view.window != nil, let coordinator,
+                  coordinator.parent.focused == requested, view.isFirstResponder != requested else { return }
+            if requested { view.becomeFirstResponder() }
+            else { view.resignFirstResponder() }
         }
     }
 
@@ -120,7 +128,16 @@ private struct ComposerTextInput: UIViewRepresentable {
         var parent: ComposerTextInput
         var requestedFocus = false
         init(_ parent: ComposerTextInput) { self.parent = parent }
+        func textViewDidChangeSelection(_ view: UITextView) {
+            guard view.isFirstResponder else { return }
+            syncComposition(view)
+        }
+        private func syncComposition(_ view: UITextView) {
+            let marked = view.markedTextRange != nil
+            if marked != parent.composing { parent.composing = marked }
+        }
         func textViewDidChange(_ view: UITextView) {
+            syncComposition(view)
             parent.text = view.text
             view.invalidateIntrinsicContentSize()
         }
@@ -128,6 +145,7 @@ private struct ComposerTextInput: UIViewRepresentable {
             if !parent.focused { parent.focused = true }
         }
         func textViewDidEndEditing(_ view: UITextView) {
+            if parent.composing { parent.composing = false }
             if parent.focused { parent.focused = false }
         }
     }
@@ -155,14 +173,19 @@ struct ContentView: View {
     @State private var collapseProcessRequest = 0
     @State private var floatingCollapseVisible = false
     @State private var showingConversationInfo = false
+    @State private var showingConnectionSettings = false
+    @State private var approvalNoLongerPending = false
     @State private var showingMessageDirectory = false
     @State private var taskTimerTurnID: String?
     @State private var taskTimerStartedAt: Double?
     @State private var taskTimerCompletedAt: Double?
     @State private var taskTimerHidden = true
     @State private var composerFocused = false
+    @State private var composing = false
+    @State private var stopAvailableAt: ContinuousClock.Instant?
     @State private var showingSubagents = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var editingUserMessage: SentMessageEditContext?
 
@@ -178,102 +201,63 @@ struct ContentView: View {
         self.onClose = onClose
     }
 
+    private var composerCovered: Bool {
+        showingSubagents || showingConversationInfo || showingMessageDirectory || showingConnectionSettings
+            || showingFilePicker || showingPhotosPicker || filePreview != nil || editingUserMessage != nil
+            || editingQueueItem != nil || viewModel.presentedInput != nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-        if let origin = viewModel.sourceConversation, expectedThreadID == viewModel.selectedThreadID {
-            Button {
-                composerFocused = false
-                Task { await viewModel.openSourceConversation(origin.id, from: expectedThreadID) }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.triangle.branch").accessibilityHidden(true)
-                    Text("原对话").fontWeight(.semibold).fixedSize()
-                    Text(origin.title).foregroundStyle(CloudexTheme.secondary)
-                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: "chevron.right").font(.caption.weight(.medium)).accessibilityHidden(true)
+            if let origin = viewModel.sourceConversation, expectedThreadID == viewModel.selectedThreadID {
+                Button {
+                    composerFocused = false
+                    Task { await viewModel.openSourceConversation(origin.id, from: expectedThreadID) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.branch").accessibilityHidden(true)
+                        Text("原对话").fontWeight(.semibold).fixedSize()
+                        Text(origin.title).foregroundStyle(CloudexTheme.secondary)
+                            .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.right").font(.caption.weight(.medium)).accessibilityHidden(true)
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(CloudexTheme.accent)
+                    .padding(.horizontal, CloudexTheme.edge)
+                    .frame(minHeight: 44)
+                    .background(CloudexTheme.selectedFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .contentShape(Rectangle())
                 }
-                .font(.subheadline)
-                .foregroundStyle(CloudexTheme.accent)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-                .background(CloudexTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
-                .contentShape(Rectangle())
+                .buttonStyle(CloudexPressStyle())
+                .accessibilityIdentifier("open-source-conversation")
+                .accessibilityLabel(cloudexLocalized("返回原对话，%@", origin.title))
+                .disabled(viewModel.isBusy)
+                .padding(.horizontal, CloudexTheme.edge)
+                .padding(.top, 6)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("open-source-conversation")
-            .accessibilityLabel(cloudexLocalized("返回原对话，%@", origin.title))
-            .disabled(viewModel.isBusy)
-            .padding(.horizontal, 14)
-            .padding(.top, 6)
-        }
-        if !viewModel.selectedSubagents.isEmpty {
-            Button { showingSubagents = true } label: {
-                SubagentSummary(agents: viewModel.selectedSubagents).equatable()
+            if !viewModel.selectedSubagents.isEmpty {
+                Button {
+                    composerFocused = false
+                    showingSubagents = true
+                } label: {
+                    SubagentSummary(agents: viewModel.selectedSubagents).equatable()
+                }
+                .buttonStyle(CloudexPressStyle())
+                .accessibilityIdentifier("subagent-summary")
+                .padding(.horizontal, CloudexTheme.edge)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("subagent-summary")
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
-        }
-        ZStack {
-            liquidBackground
             chat
-            if floatingCollapseVisible {
-                VStack {
-                    HStack {
-                        Button {
-                            collapseProcessRequest += 1
-                            floatingCollapseVisible = false
-                        } label: {
-                            Image(systemName: "chevron.up")
-                                .font(.caption.weight(.bold))
-                                .frame(width: 34, height: 34)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .liquidGlass(in: Circle(), interactive: true)
-                        .accessibilityLabel(cloudexLocalized("收起查看过程"))
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, 14)
-                    .padding(.top, 14)
-                    Spacer(minLength: 0)
-                }
-                .transition(.scale.combined(with: .opacity))
-                .zIndex(10)
+                .clipped()
+            if floatingCollapseVisible || !latestVisible || viewModel.isViewingSearchWindow {
+                historyActions
             }
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                if !latestVisible || viewModel.isViewingSearchWindow {
-                    HStack {
-                        Spacer(minLength: 0)
-                        Button {
-                            showLatestChatContent()
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 42, height: 42)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .liquidGlass(in: Circle(), interactive: true)
-                        .shadow(color: .black.opacity(0.1), radius: 10, y: 4)
-                        .accessibilityLabel("滚动到最新消息")
-                        .transition(.scale.combined(with: .opacity))
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.bottom, 6)
+            if !viewModel.isReadOnlyConversation {
+                ComposerDraftScope(draft: viewModel.composerDraft) {
+                    composer
                 }
             }
-            .animation(.easeInOut(duration: 0.18), value: latestVisible)
-        }
-        .clipped()
-        if !viewModel.isReadOnlyConversation {
-            ComposerDraftScope(draft: viewModel.composerDraft) {
-                composer
-            }
-        }
         }
         .background(CloudexTheme.canvas)
         .environment(\.previewClient, viewModel.client)
@@ -300,8 +284,6 @@ struct ContentView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: onClose) {
                         Image(systemName: "xmark")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(cloudexLocalized("关闭"))
                     .accessibilityIdentifier("subagents-close")
@@ -336,7 +318,7 @@ struct ContentView: View {
             ToolbarItem(placement: .principal) {
                 if viewModel.selectedThread != nil {
                     Button { showingConversationInfo = true } label: { conversationTitle }
-                        .buttonStyle(.plain)
+                        .buttonStyle(CloudexPressStyle())
                         .accessibilityIdentifier("conversation-info")
                         .accessibilityHint("查看对话信息")
                 } else {
@@ -344,26 +326,15 @@ struct ContentView: View {
                 }
             }
             if showsDirectoryButton {
-                if let onToggleDirectory {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(action: onToggleDirectory) {
-                            Image(systemName: "list.bullet")
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("打开侧边面板")
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        composerFocused = false
+                        if let onToggleDirectory { onToggleDirectory() }
+                        else { showingMessageDirectory = true }
+                    } label: {
+                        Image(systemName: "list.bullet")
                     }
-                } else {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            showingMessageDirectory = true
-                        } label: {
-                            Image(systemName: "list.bullet")
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("打开侧边面板")
-                    }
+                    .accessibilityLabel("打开侧边面板")
                 }
             }
         }
@@ -373,8 +344,17 @@ struct ContentView: View {
             prepareNewChatRouteIfNeeded()
         }
         .onDisappear { speechInput.stop() }
+        .onChange(of: composerCovered) { _, covered in
+            if covered {
+                speechInput.stop()
+                composerFocused = false
+            }
+        }
         .onChange(of: viewModel.conversationGeneration) { _, _ in
             showingConversationInfo = false
+            approvalNoLongerPending = false
+            composing = false
+            stopAvailableAt = nil
             messageTextHighlight = nil
             loadingJump = nil
             editingQueueItem = nil
@@ -394,6 +374,11 @@ struct ContentView: View {
         .sheet(item: $editingQueueItem) { edit in
             QueuedMessageEditor(viewModel: viewModel, edit: edit)
         }
+        .alert("这项请求已不在待审批列表中", isPresented: $approvalNoLongerPending) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("没有再次提交。请在电脑端核对执行结果。")
+        }
         .alert("语音输入", isPresented: Binding(
             get: { speechInput.errorMessage != nil },
             set: { if !$0 { speechInput.errorMessage = nil } }
@@ -405,7 +390,7 @@ struct ContentView: View {
         .sheet(isPresented: $showingFilePicker) {
             RemoteFilePickerView(
                 isPresented: $showingFilePicker,
-                initialPath: viewModel.selectedProjectCWD ?? viewModel.selectedThread?.cwd ?? viewModel.projects.first?.cwd ?? ""
+                initialPath: viewModel.selectedProjectCWD ?? viewModel.selectedThread?.cwd ?? ""
             ) { file in
                 if attachmentGeneration == viewModel.conversationGeneration { viewModel.attach(file) }
             }
@@ -434,9 +419,14 @@ struct ContentView: View {
             }
         }
         .sheet(item: $viewModel.presentedInput) { input in
-            InputRequestSheet(input: input)
+            InputRequestSheet(input: input, draft: viewModel.questionDraft(for: input))
+                .id(input.requestKey ?? input.id)
                 .environmentObject(viewModel)
                 .protectEdits(viewModel)
+        }
+        .sheet(isPresented: $showingConnectionSettings) {
+            SettingsView(isPresented: $showingConnectionSettings)
+                .environmentObject(viewModel)
         }
         .sheet(isPresented: $showingConversationInfo) {
             ConversationInfoSheet()
@@ -461,8 +451,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .interactiveDismissDisabled(true)
-            .presentationDragIndicator(.hidden)
+            .presentationDragIndicator(.visible)
         }
         .onChange(of: viewModel.detail, initial: true) { _, _ in syncTaskTimerState() }
         .onChange(of: viewModel.liveRunning, initial: true) { _, _ in syncTaskTimerState() }
@@ -477,9 +466,35 @@ struct ContentView: View {
         }
     }
 
-    private var liquidBackground: some View {
-        CloudexTheme.canvas
-        .ignoresSafeArea()
+    private var historyActions: some View {
+        HStack(spacing: 12) {
+            if floatingCollapseVisible {
+                Button {
+                    collapseProcessRequest += 1
+                    floatingCollapseVisible = false
+                } label: {
+                    Label("收起查看过程", systemImage: "chevron.up")
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: CloudexTheme.actionSize)
+                        .contentShape(Rectangle())
+                }
+            }
+            if !latestVisible || viewModel.isViewingSearchWindow {
+                Button(action: showLatestChatContent) {
+                    Label("回到最新", systemImage: "arrow.down")
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: CloudexTheme.actionSize)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("滚动到最新消息")
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(CloudexTheme.accent)
+        .buttonStyle(CloudexPressStyle())
+        .padding(.horizontal, CloudexTheme.edge)
+        .frame(maxWidth: .infinity)
+        .background(CloudexTheme.canvas)
     }
 
     private var conversationTitle: some View {
@@ -509,7 +524,8 @@ struct ContentView: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel(navigationActivity)
         }
-        .frame(maxWidth: 220, minHeight: 44)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+        .frame(minHeight: CloudexTheme.actionSize)
         .contentShape(Rectangle())
     }
 
@@ -528,7 +544,10 @@ struct ContentView: View {
         if viewModel.isReadOnlyConversation {
             return (viewModel.selectedThreadSnapshot ?? viewModel.selectedThread)?.agentActivityTitle ?? cloudexLocalized("状态未知")
         }
-        if viewModel.awaitingAction { return cloudexLocalized("待处理") }
+        if viewModel.awaitingAction {
+            return viewModel.visibleApprovals.isEmpty && viewModel.visibleInput?.blocksTask != true
+                ? cloudexLocalized("请核对任务状态") : cloudexLocalized("待处理")
+        }
         if viewModel.isReceivingReply { return cloudexLocalized("正在回复") }
         if viewModel.active { return cloudexLocalized("运行中") }
         if let project = viewModel.selectedProject { return project.displayName }
@@ -557,8 +576,23 @@ struct ContentView: View {
         ) { message in
             if message.id == footerID {
                 ChatFooter(viewModel: viewModel, onQuickFill: fillComposer,
+                           onCheckConnection: {
+                               composerFocused = false
+                               showingConnectionSettings = true
+                           },
+                           onRecheck: { request in
+                               let generation = viewModel.conversationGeneration
+                               await viewModel.recheckApproval(request)
+                               if generation == viewModel.conversationGeneration,
+                                  !viewModel.pendingApprovals.contains(where: { $0.id == request.id && $0.requestKey == request.requestKey }) {
+                                   approvalNoLongerPending = true
+                               }
+                           },
                            onSendPendingSteer: { submit { await $0.sendPendingSteer() } },
                            editingQueueItem: $editingQueueItem)
+                    // Otherwise UIHostingConfiguration extends the first action across the entire cell.
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("chat-actions")
             } else {
                 MessageBubble(
                     viewModel: viewModel, client: viewModel.client, isActive: viewModel.active,
@@ -641,7 +675,8 @@ struct ContentView: View {
     }
 
     private var composer: some View {
-        VStack(spacing: 1) {
+        let panel = RoundedRectangle(cornerRadius: 26, style: .continuous)
+        return VStack(spacing: 0) {
             if let review = viewModel.composerDraft.queueReview {
                 HStack(spacing: 8) {
                     if review.received {
@@ -666,13 +701,13 @@ struct ContentView: View {
                 .font(.footnote)
                 .foregroundStyle(CloudexTheme.attention)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, CloudexTheme.inset)
                 .padding(.top, 5)
                 .accessibilityIdentifier("queue-review")
             }
             if !viewModel.attachedFiles.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         ForEach(viewModel.attachedFiles) { file in
                             HStack(spacing: 5) {
                                 if file.isImage {
@@ -689,57 +724,83 @@ struct ContentView: View {
                                         .frame(width: 44, height: 44)
                                         .contentShape(Rectangle())
                                 }
+                                .buttonStyle(CloudexPressStyle())
                                 .accessibilityLabel("移除\(file.name)")
                             }
                             .font(.footnote)
-                            .padding(.leading, 7)
+                            .padding(.leading, 8)
                             .padding(.vertical, 4)
                             .background(CloudexTheme.accent.opacity(0.075),
                                         in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                 }
             }
 
             if typeSize.isAccessibilitySize {
-                HStack(spacing: 3) {
-                    attachmentAndVoiceControls
-                    Spacer(minLength: 0)
-                    executionModeMenu
-                }
-                .padding(.horizontal, 8)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 3) { modelMenu; usageControls }
-                        .padding(.horizontal, 8)
-                }
+                stackedComposerTools
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 3) {
-                        attachmentAndVoiceControls
-                        modelMenu
-                        executionModeMenu
-                        usageControls
-                    }
-                    .padding(.horizontal, 8)
+                ViewThatFits(in: .horizontal) {
+                    composerTools
+                    stackedComposerTools
                 }
             }
 
             composerControlStack
         }
-        .padding(.top, viewModel.attachedFiles.isEmpty ? 3 : 10)
-        .padding(.bottom, 6)
-        .background(CloudexTheme.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .task(id: viewModel.serverURL) { await viewModel.loadModelsIfNeeded() }
+        .padding(.top, viewModel.attachedFiles.isEmpty ? 4 : 12)
+        .padding(.bottom, 8)
+        .background(CloudexTheme.surface, in: panel)
         .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(composerFocused ? CloudexTheme.accent.opacity(0.65) : CloudexTheme.line.opacity(0.68),
-                              lineWidth: composerFocused ? 1.2 : 0.8)
+            panel.strokeBorder(composerFocused ? CloudexTheme.accent : CloudexTheme.line,
+                               lineWidth: contrast == .increased ? 2 : composerFocused ? 1.35 : 0.8)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: composerFocused)
                 .allowsHitTesting(false)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 5)
-        .padding(.bottom, 6)
+        .padding(.horizontal, CloudexTheme.edge)
+        .padding(.vertical, 6)
         .background(CloudexTheme.canvas)
+    }
+
+    // Leave the permission mode and the usage button visible even for a long model name.
+    private var stackedComposerTools: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                attachmentAndVoiceControls
+                Spacer(minLength: 4)
+                executionModeMenu
+            }
+            .padding(.horizontal, 8)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    modelMenu
+                    Spacer(minLength: 0)
+                    usageControls
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    ScrollView(.horizontal, showsIndicators: false) { modelMenu }
+                        .scrollBounceBehavior(.basedOnSize)
+                    if viewModel.chatDetails.statistics {
+                        HStack(spacing: 4) { usageControls }
+                    }
+                }
+            }
+            .padding(.horizontal, CloudexTheme.inset)
+        }
+    }
+
+    private var composerTools: some View {
+        HStack(spacing: 0) {
+            attachmentAndVoiceControls
+            Spacer(minLength: 4)
+            modelMenu
+            Spacer(minLength: 4)
+            executionModeMenu
+            usageControls
+        }
+        .padding(.horizontal, 8)
     }
 
     private var modelMenu: some View {
@@ -799,7 +860,7 @@ struct ContentView: View {
             }
             if !viewModel.availableServiceTiers.isEmpty { speedMenu }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: viewModel.chatDetails.statistics ? 3 : 5) {
                 Text(viewModel.compactModelTitle)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -815,72 +876,78 @@ struct ContentView: View {
                         .lineLimit(1)
                         .foregroundStyle(CloudexTheme.accent)
                 }
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+                    .accessibilityHidden(true)
             }
-            .font(.caption.weight(.medium))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            // Keep the capsule intrinsic to the model/effort labels.
-            // A maxWidth frame makes SwiftUI consume the remaining
-            // toolbar width, which appears as an empty tail.
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(CloudexTheme.accent)
+            .padding(.horizontal, viewModel.chatDetails.statistics ? 8 : 12)
+            .padding(.vertical, 7)
             .fixedSize(horizontal: true, vertical: false)
-            .contentShape(Capsule())
+            .background(CloudexTheme.selectedFill, in: Capsule())
+            .frame(minHeight: CloudexTheme.actionSize)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .background(CloudexTheme.accent.opacity(0.085), in: Capsule())
-        .foregroundStyle(CloudexTheme.accent)
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
+        .buttonStyle(CloudexPressStyle())
         .accessibilityLabel("切换模型和推理强度")
         .accessibilityValue(modelAccessibilityValue)
-        .task(id: viewModel.serverURL) { await viewModel.loadModelsIfNeeded() }
     }
 
     private var executionModeMenu: some View {
-        Group {
+        let mode = viewModel.codexMode
+        return Group {
             if viewModel.selectedAgentProvider == .claude {
                 Menu {
+                    Text("执行模式（下轮生效）")
                     Picker("模式", selection: Binding(
                         get: { viewModel.claudeMode },
                         set: { viewModel.selectClaudeMode($0) }
                     )) {
                         ForEach(ClaudeExecutionMode.allCases) { mode in
-                            Label(mode.title, systemImage: mode.systemImage).tag(mode)
+                            Text(mode.title).tag(mode)
                         }
                     }
+                    .pickerStyle(.inline)
                 } label: {
                     Label(viewModel.claudeMode.title, systemImage: viewModel.claudeMode.systemImage)
-                        .font(.caption.weight(.medium))
+                        .labelStyle(.titleAndIcon)
                         .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .contentShape(Capsule())
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: CloudexTheme.actionSize)
+                        .contentShape(Rectangle())
                 }
             } else {
                 Menu {
+                    Text("执行模式（下轮生效）")
                     Picker("模式", selection: Binding(
                         get: { viewModel.codexMode },
                         set: { viewModel.selectCodexMode($0) }
                     )) {
                         ForEach(CodexExecutionMode.allCases) { mode in
-                            Label(mode.title, systemImage: mode.systemImage).tag(mode)
+                            Text(mode == .requestApproval ? cloudexLocalized("手动审批") : mode.title).tag(mode)
                         }
                     }
+                    .pickerStyle(.inline)
                 } label: {
-                    Label(viewModel.codexMode.title, systemImage: viewModel.codexMode.systemImage)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .contentShape(Capsule())
+                    HStack(spacing: viewModel.chatDetails.statistics ? 3 : 5) {
+                        Image(systemName: mode.systemImage)
+                        Text(mode == .requestApproval ? cloudexLocalized("手动审批") : mode.title)
+                        Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+                    }
+                    .lineLimit(2)
+                    .padding(.horizontal, viewModel.chatDetails.statistics ? 4 : 8)
+                    .frame(minHeight: CloudexTheme.actionSize)
+                    .contentShape(Rectangle())
                 }
             }
         }
-        .buttonStyle(.plain)
+        .menuOrder(.fixed)
+        .font(.footnote.weight(.medium))
+        .buttonStyle(CloudexPressStyle())
         .foregroundStyle(CloudexTheme.secondary)
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-        .layoutPriority(0)
         .accessibilityLabel("切换执行模式")
+        .accessibilityValue(viewModel.selectedAgentProvider == .claude ? viewModel.claudeMode.title : mode.title)
     }
 
     @ViewBuilder
@@ -892,16 +959,18 @@ struct ContentView: View {
                 showingConversationInfo = true
             } label: {
                 Text(contextRemainingLabel)
-                    .font(.caption2.weight(.semibold))
+                    .font(.footnote.weight(.semibold).monospacedDigit())
                     .lineLimit(1)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 4)
+                    .frame(minWidth: CloudexTheme.actionSize, minHeight: CloudexTheme.actionSize)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .liquidGlass(in: Capsule(), interactive: true)
+            .buttonStyle(CloudexPressStyle())
+            .foregroundStyle(CloudexTheme.accent)
             .fixedSize(horizontal: true, vertical: false)
             .layoutPriority(1)
             .accessibilityLabel("查看本轮 Token 使用量")
+            .accessibilityValue(contextRemainingLabel)
         }
     }
 
@@ -932,6 +1001,7 @@ struct ContentView: View {
     }
 
     private var slashSuggestions: [AgentBuiltInCommand] {
+        guard viewModel.selectedAgentProvider != .codex else { return [] }
         let input = viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard input.hasPrefix("/"), !input.contains("\n") else { return [] }
         let parts = input.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
@@ -998,21 +1068,21 @@ struct ContentView: View {
                 }
             } label: {
                 Image(systemName: "paperclip")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 44, height: 44)
+                    .font(.body.weight(.medium))
+                    .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CloudexPressStyle())
             .accessibilityLabel("添加附件")
 
             Button(action: toggleDictation) {
                 Image(systemName: speechInput.isRecording ? "stop.circle.fill" : "mic")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(speechInput.isRecording ? Color.red : Color.primary)
-                    .frame(width: 44, height: 44)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(speechInput.isRecording ? CloudexTheme.failure : Color.primary)
+                    .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CloudexPressStyle())
             .accessibilityLabel(cloudexLocalized(speechInput.isRecording ? "停止语音输入" : "开始语音输入"))
 
             if !agentBuiltInCommands.isEmpty {
@@ -1036,142 +1106,191 @@ struct ContentView: View {
                 } label: {
                     Text("/")
                         .font(.system(size: 22, weight: .medium, design: .rounded))
-                        .frame(width: 38, height: 34)
+                        .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .liquidGlass(in: Capsule(), interactive: true)
+                .buttonStyle(CloudexPressStyle())
                 .accessibilityLabel("打开内置命令")
             }
             if speechInput.isRecording {
                 Text("正在听写")
-                    .font(.caption2)
-                    .foregroundStyle(.red)
+                    .font(.footnote)
+                    .foregroundStyle(CloudexTheme.failure)
             }
         }
     }
 
     private var composerControlStack: some View {
-            HStack(alignment: .bottom, spacing: 4) {
-                ComposerTextInput(text: Binding(get: { viewModel.draft }, set: {
-                                      speechInput.stop()
-                                      viewModel.draft = $0
-                                  }),
-                                  focused: Binding(get: { composerFocused }, set: { composerFocused = $0 }))
-                    .overlay(alignment: .topLeading) {
-                        if viewModel.draft.isEmpty {
-                            Text(cloudexLocalized(viewModel.selectedThreadID == nil ? "向 Codex 发送新指令…" : "继续发送指令…"))
-                                .foregroundStyle(CloudexTheme.secondary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 10)
-                                .allowsHitTesting(false)
-                        }
+        let hasContent = !viewModel.attachedFiles.isEmpty
+            || viewModel.draft.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil
+        let reviewing = viewModel.composerDraft.queueReview != nil
+        let suggestions = composing ? [] : slashSuggestions
+        return HStack(alignment: .bottom, spacing: 4) {
+            ComposerTextInput(text: Binding(get: { viewModel.draft }, set: {
+                                  speechInput.stop()
+                                  viewModel.draft = $0
+                              }),
+                              focused: $composerFocused, composing: $composing)
+                .overlay(alignment: .topLeading) {
+                    if viewModel.draft.isEmpty {
+                        Text(cloudexLocalized(viewModel.selectedThreadID == nil ? "向 Codex 发送新指令…" : "继续发送指令…"))
+                            .foregroundStyle(CloudexTheme.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 10)
+                            .allowsHitTesting(false)
                     }
+                }
 
-                if viewModel.active || (!viewModel.queueItems.isEmpty && (!viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.attachedFiles.isEmpty)) {
-                    if viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && viewModel.attachedFiles.isEmpty {
-                        Button { Task { await viewModel.stop() } } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(CloudexTheme.onAction)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .background(Color.primary, in: Circle())
-                        .disabled(viewModel.isBusy)
-                        .accessibilityLabel("停止任务")
+            if viewModel.active && !hasContent {
+                Button {
+                    // The stop control takes the queue button's place on the next frame.
+                    if let stopAvailableAt, ContinuousClock.now < stopAvailableAt { return }
+                    Task { await viewModel.stop() }
+                } label: {
+                    if viewModel.awaitingAction {
+                        Label("停止本轮", systemImage: "stop.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(CloudexTheme.secondary)
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: CloudexTheme.actionSize)
+                            .background(CloudexTheme.quietFill, in: Capsule())
+                            .contentShape(Capsule())
+                            .fixedSize()
                     } else {
+                        composerSymbol("stop.fill", color: .primary)
+                    }
+                }
+                .buttonStyle(CloudexPressStyle())
+                .disabled(viewModel.isBusy)
+                .accessibilityLabel(cloudexLocalized(viewModel.awaitingAction ? "停止本轮" : "停止任务"))
+            } else if hasContent && (viewModel.active || !viewModel.queueItems.isEmpty) {
+                queueSendControl.disabled(reviewing || composing)
+            } else {
+                Button { submit { await $0.send() } } label: {
+                    composerSymbol("arrow.up", color: CloudexTheme.accent)
+                }
+                .buttonStyle(CloudexPressStyle())
+                .disabled(viewModel.isBusy || reviewing || composing || !hasContent)
+                .accessibilityLabel("发送消息")
+            }
+        }
+        .padding(.horizontal, 8)
+        .overlay(alignment: .bottomLeading) {
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(suggestions.prefix(8)) { item in
                         Button {
+                            guard slashSuggestions.contains(where: { $0.command == item.command }) else { return }
                             speechInput.stop()
-                            viewModel.queueSteerDraft()
+                            if item.argumentHint != nil {
+                                viewModel.draft = "\(item.command) "
+                                composerFocused = true
+                            } else {
+                                if !viewModel.isBusy && !viewModel.active { viewModel.draft = "" }
+                                submit { await $0.sendBuiltInCommand(item.command) }
+                            }
                         } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.body.bold())
-                                .foregroundStyle(CloudexTheme.onAction)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .background(CloudexTheme.accent, in: Circle())
-                        .accessibilityLabel(cloudexLocalized("等待发送"))
-                        .contextMenu {
-                            if viewModel.active && viewModel.selectedAgentProvider == .codex {
-                                Button("立即补充当前任务") { submit { await $0.sendDraftAsSteer() } }
-                            }
-                        }
-                        .opacity(viewModel.composerDraft.queueReview == nil ? 1 : 0.45)
-                        .disabled(viewModel.composerDraft.queueReview != nil)
-                    }
-                } else {
-                    Button { submit { await $0.send() } } label: {
-                        Group {
-                            Image(systemName: "arrow.up")
-                                .font(.body.bold())
-                                .foregroundStyle(CloudexTheme.onAction)
-                        }
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .background(CloudexTheme.accent, in: Circle())
-                    .opacity(isSendButtonDisabled ? 0.45 : 1)
-                    .disabled(isSendButtonDisabled)
-                    .accessibilityLabel("发送消息")
-                }
-            }
-            .padding(.trailing, 7)
-            .padding(.leading, 10)
-            .overlay(alignment: .bottomLeading) {
-                if !slashSuggestions.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(slashSuggestions.prefix(8)) { item in
-                            Button {
-                                guard slashSuggestions.contains(where: { $0.command == item.command }) else { return }
-                                speechInput.stop()
-                                if item.argumentHint != nil {
-                                    viewModel.draft = "\(item.command) "
-                                    composerFocused = true
-                                } else {
-                                    if !viewModel.isBusy && !viewModel.active { viewModel.draft = "" }
-                                    submit { await $0.sendBuiltInCommand(item.command) }
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(item.command)
-                                        .font(.callout.weight(.semibold))
-                                    if let hint = item.argumentHint {
-                                        Text(hint)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer(minLength: 0)
-                                    Text(cloudexLocalized(item.detail))
-                                        .font(.caption2)
+                            HStack(spacing: 8) {
+                                Text(item.command)
+                                    .font(.callout.weight(.semibold))
+                                if let hint = item.argumentHint {
+                                    Text(hint)
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
-                                        .lineLimit(1)
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Spacer(minLength: 0)
+                                Text(cloudexLocalized(item.detail))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(CloudexPressStyle())
                     }
-                    .frame(maxWidth: 340, alignment: .leading)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
-                    .offset(y: -52)
                 }
+                .frame(maxWidth: 340, alignment: .leading)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+                .offset(y: -52)
             }
+        }
     }
 
-    private var isSendButtonDisabled: Bool {
-        viewModel.isBusy || viewModel.composerDraft.queueReview != nil
-            || (viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && viewModel.attachedFiles.isEmpty)
+    private var queueSendControl: some View {
+        let generation = viewModel.conversationGeneration
+        let turnID = viewModel.currentTurnID
+        func steer() {
+            guard generation == viewModel.conversationGeneration, !composing else { return }
+            submit { await $0.sendDraftAsSteer(expectedTurnID: turnID) }
+        }
+        func enqueue() {
+            guard generation == viewModel.conversationGeneration, !composing else { return }
+            speechInput.stop()
+            viewModel.queueSteerDraft()
+            if viewModel.draft.isEmpty && viewModel.attachedFiles.isEmpty {
+                stopAvailableAt = .now.advanced(by: .milliseconds(380))
+            }
+        }
+        return HStack(spacing: 0) {
+            if viewModel.active && viewModel.selectedAgentProvider == .codex {
+                Menu {
+                    Button(action: steer) {
+                        Label("立即补充当前任务", systemImage: "arrow.turn.down.right")
+                    }
+                    .disabled(viewModel.isBusy || turnID == nil)
+                    Button(action: enqueue) {
+                        Label("排队", systemImage: "clock")
+                    }
+                    .accessibilityIdentifier("queue-send-next")
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(CloudexTheme.accent)
+                        .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(CloudexPressStyle())
+                .accessibilityLabel("发送方式")
+            }
+            Button(action: enqueue) {
+                Text("排队")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(CloudexTheme.onAction)
+                    .padding(.horizontal, 14)
+                    .frame(minWidth: CloudexTheme.actionSize, minHeight: CloudexTheme.actionSize)
+                    .background(CloudexTheme.accent, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(CloudexPressStyle())
+            .accessibilityLabel("排队")
+            .accessibilityIdentifier("queue-draft")
+            .contextMenu {
+                if viewModel.active && viewModel.selectedAgentProvider == .codex {
+                    Button(action: steer) {
+                        Label("立即补充当前任务", systemImage: "arrow.turn.down.right")
+                    }
+                    .disabled(viewModel.isBusy || turnID == nil)
+                }
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .fixedSize()
+    }
+
+    private func composerSymbol(_ name: String, color: Color) -> some View {
+        Image(systemName: name)
+            .font(name == "stop.fill" ? .caption.weight(.bold) : .body.bold())
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(CloudexTheme.onAction)
+            .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+            .background(color, in: Circle())
+            .contentShape(Circle())
     }
 
     private var isExpectedChatReady: Bool {
@@ -1198,7 +1317,7 @@ struct ContentView: View {
     private var hasChatFooter: Bool {
         if viewModel.isBusy || (viewModel.active && !viewModel.awaitingAction && !viewModel.isReceivingReply) { return true }
         guard !viewModel.isReadOnlyConversation else { return false }
-        return viewModel.awaitingAction || !viewModel.queueItems.isEmpty
+        return viewModel.awaitingAction || viewModel.visibleInput != nil || !viewModel.queueItems.isEmpty
             || !viewModel.pendingSteerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || (!viewModel.active && viewModel.collaborationMode == "plan" && viewModel.selectedThreadID != nil)
     }
@@ -1283,17 +1402,18 @@ struct ContentView: View {
             HStack(spacing: 5) {
                 if completed {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+                        .foregroundStyle(CloudexTheme.accent)
                 }
                 Text(duration)
                     .lineLimit(1)
             }
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
+            .font(.footnote.weight(.medium).monospacedDigit())
+            .padding(.horizontal, 8)
+            .frame(minWidth: CloudexTheme.actionSize, minHeight: CloudexTheme.actionSize)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .liquidGlass(in: Capsule(), interactive: true)
+        .buttonStyle(CloudexPressStyle())
+        .foregroundStyle(CloudexTheme.secondary)
         .fixedSize(horizontal: true, vertical: false)
         .layoutPriority(1)
         .accessibilityLabel(completed
@@ -1355,19 +1475,26 @@ struct ContentView: View {
 private struct QueuedMessageEdit: Identifiable {
     let id: String
     let generation: Int
-    var text: String
+    let text: String
 }
 
 private struct QueuedMessageEditor: View {
     let viewModel: AppViewModel
-    @State var edit: QueuedMessageEdit
+    let edit: QueuedMessageEdit
+    @State private var text: String
     @State private var saving = false
     @State private var saveError: String?
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
 
-    private var tooLong: Bool { edit.text.utf16.count > 100_000 }
-    private var canSave: Bool { !saving && !tooLong && edit.text.contains { !$0.isWhitespace } }
+    init(viewModel: AppViewModel, edit: QueuedMessageEdit) {
+        self.viewModel = viewModel
+        self.edit = edit
+        _text = State(initialValue: edit.text)
+    }
+
+    private var tooLong: Bool { text.utf16.count > 100_000 }
+    private var canSave: Bool { !saving && !tooLong && text.contains { !$0.isWhitespace } }
 
     var body: some View {
         NavigationStack {
@@ -1379,7 +1506,9 @@ private struct QueuedMessageEditor: View {
                             .foregroundStyle(CloudexTheme.attention)
                             .accessibilityIdentifier("queue-edit-error")
                     }
-                    TextEditor(text: $edit.text)
+                    TextEditor(text: $text)
+                        .font(.body)
+                        .lineSpacing(3)
                         .frame(minHeight: 160)
                         .focused($focused)
                         .disabled(saving)
@@ -1388,6 +1517,7 @@ private struct QueuedMessageEditor: View {
                 }
                 .listRowBackground(CloudexTheme.surface)
             }
+            .contentMargins(.top, 16, for: .scrollContent)
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
             .background(CloudexTheme.homeCanvas)
@@ -1405,13 +1535,14 @@ private struct QueuedMessageEditor: View {
                         if saving { ProgressView().controlSize(.small).accessibilityLabel("正在保存…") }
                         else { Text(cloudexLocalized(saveError == nil ? "保存" : "重试")) }
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(!canSave)
                     .accessibilityIdentifier("queue-edit-save")
                 }
             }
             .task { focused = true }
         }
-        .interactiveDismissDisabled(saving)
+        .interactiveDismissDisabled(saving || text != edit.text)
         .protectEdits(viewModel)
     }
 
@@ -1420,9 +1551,9 @@ private struct QueuedMessageEditor: View {
         saving = true
         focused = false
         saveError = nil
-        Task { [edit] in
+        Task { [edit, text] in
             guard edit.generation == viewModel.conversationGeneration else { return }
-            let result = await viewModel.changeQueue("edit", id: edit.id, message: edit.text)
+            let result = await viewModel.changeQueue("edit", id: edit.id, message: text)
             guard edit.generation == viewModel.conversationGeneration else { return }
             switch result {
             case .success:
@@ -1442,30 +1573,67 @@ private struct QueuedMessageEditor: View {
 private struct ChatFooter: View {
     @ObservedObject var viewModel: AppViewModel
     let onQuickFill: (String) -> Void
+    let onCheckConnection: () -> Void
+    let onRecheck: (ApprovalRequest) async -> Void
     let onSendPendingSteer: () -> Void
     @Binding var editingQueueItem: QueuedMessageEdit?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func inputButton(_ request: InputRequest, stacked: Bool) -> some View {
+        let tint = request.blocksTask ? CloudexTheme.attention : CloudexTheme.accent
+        return Button {
+            guard viewModel.visibleInputs.contains(request) else { return }
+            viewModel.presentedInput = request
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "questionmark.bubble")
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: stacked ? 2 : 4) {
+                    let title = cloudexLocalized(request.blocksTask ? "回答 Codex 问题" : "可稍后回答")
+                    let agent = viewModel.requestAgent(for: request.threadId)
+                    Text(title + (agent.map { " · " + $0.agentTitle } ?? ""))
+                        .font(.footnote.weight(.semibold)).foregroundStyle(tint)
+                    if let summary = request.summary, !summary.isEmpty {
+                        Text(summary).font(.subheadline).lineLimit(2).foregroundStyle(.primary)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, CloudexTheme.inset)
+            .padding(.vertical, stacked ? 8 : 12)
+            .frame(minHeight: CloudexTheme.actionSize)
+            .background(tint.opacity(0.075), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CloudexPressStyle())
+        .accessibilityIdentifier("answer-request-\(request.id)")
+    }
 
     var body: some View {
         VStack(spacing: 12) {
             if !viewModel.isReadOnlyConversation {
                 ForEach(viewModel.visibleApprovals) { approval in
-                    ApprovalBubble(approval: approval).environmentObject(viewModel)
+                    ApprovalBubble(approval: approval, onCheckConnection: onCheckConnection, onRecheck: onRecheck)
+                        .environmentObject(viewModel)
                 }
-                if viewModel.awaitingAction && viewModel.visibleApprovals.isEmpty {
-                    if let input = viewModel.visibleInput {
-                        Button {
-                            viewModel.presentedInput = input
-                        } label: {
-                            Label("回答 Codex 问题", systemImage: "questionmark.bubble")
-                                .frame(maxWidth: .infinity, minHeight: 44)
+                let inputs = viewModel.visibleInputs
+                if !inputs.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(inputs) { request in
+                            inputButton(request, stacked: inputs.count > 1)
                         }
-                        .buttonStyle(.bordered).tint(CloudexTheme.accent)
-                    } else {
-                        Label("请在电脑端查看待处理请求。", systemImage: "desktopcomputer")
-                            .font(.subheadline).foregroundStyle(CloudexTheme.attention)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                }
+                if viewModel.awaitingAction && viewModel.visibleApprovals.isEmpty && !inputs.contains(where: \.blocksTask) {
+                    Label("请在电脑端核对任务状态。", systemImage: "desktopcomputer")
+                        .font(.subheadline).foregroundStyle(CloudexTheme.attention)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if !viewModel.pendingSteerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     PendingSteerBubble(text: viewModel.pendingSteerDraft, isSending: viewModel.isBusy,
@@ -1475,48 +1643,75 @@ private struct ChatFooter: View {
                 }
                 if !viewModel.queueItems.isEmpty {
                     HStack {
-                        Text("待处理消息 · \(viewModel.queueItems.count)").font(.caption.weight(.medium))
+                        Text("待处理消息 · \(viewModel.queueItems.count)").font(.subheadline.weight(.semibold).monospacedDigit())
                         Spacer()
-                        Button(cloudexLocalized(viewModel.queuePaused ? "继续队列" : "暂停队列")) {
-                            Task { await viewModel.changeQueue(viewModel.queuePaused ? "resume" : "pause") }
-                        }.font(.caption)
+                        Button {
+                            let action = viewModel.queuePaused ? "resume" : "pause"
+                            Task { await viewModel.changeQueue(action) }
+                        } label: {
+                            Label(cloudexLocalized(viewModel.queuePaused ? "继续队列" : "暂停队列"),
+                                  systemImage: viewModel.queuePaused ? "play.fill" : "pause.fill")
+                                .font(.footnote.weight(.medium))
+                                .frame(minHeight: CloudexTheme.actionSize)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(CloudexPressStyle())
+                        .foregroundStyle(CloudexTheme.accent)
                     }
                     ForEach(viewModel.queueItems) { item in
-                        VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
                             HStack {
-                                Text(cloudexLocalized(item.statusTitle)).font(.caption).foregroundStyle(CloudexTheme.accent)
+                                Text(cloudexLocalized(item.statusTitle))
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(item.status == "failed" ? CloudexTheme.failure
+                                        : ["blocked", "unconfirmed", "uploading"].contains(item.status)
+                                        ? CloudexTheme.attention : CloudexTheme.accent)
                                 if item.body.collaborationMode == "plan" { Text("计划").font(.caption) }
                                 Spacer()
-                                Menu {
-                                    if item.status == "uploading" {
-                                        Button("重试入队") { Task { await viewModel.uploadQueueDraft(id: item.id) } }
-                                        Button("恢复到输入框核对") { viewModel.recoverLocalQueueDraft(id: item.id) }
-                                        Button("取消入队", role: .destructive) { Task { await viewModel.cancelLocalQueueDraft(id: item.id) } }
-                                    } else if !["running", "dispatching"].contains(item.status) {
-                                        if !["unconfirmed", "failed"].contains(item.status) {
-                                            Button("修改") {
-                                                editingQueueItem = QueuedMessageEdit(id: item.id,
-                                                    generation: viewModel.conversationGeneration, text: item.body.message)
+                                if !["running", "dispatching"].contains(item.status) {
+                                    Menu {
+                                        if item.status == "uploading" {
+                                            Button("重试入队") { Task { await viewModel.uploadQueueDraft(id: item.id) } }
+                                            Button("恢复到输入框核对") { viewModel.recoverLocalQueueDraft(id: item.id) }
+                                            Button("取消入队", role: .destructive) { Task { await viewModel.cancelLocalQueueDraft(id: item.id) } }
+                                        } else {
+                                            if !["unconfirmed", "failed"].contains(item.status) {
+                                                Button("修改") {
+                                                    editingQueueItem = QueuedMessageEdit(id: item.id,
+                                                        generation: viewModel.conversationGeneration, text: item.body.message)
+                                                }
+                                                Button("上移") { Task { await viewModel.changeQueue("up", id: item.id) } }
                                             }
-                                            Button("上移") { Task { await viewModel.changeQueue("up", id: item.id) } }
+                                            Button(cloudexLocalized(item.status == "unconfirmed" ? "已核对，停止追踪此消息" : "删除"), role: .destructive) {
+                                                Task { await viewModel.changeQueue("cancel", id: item.id) }
+                                            }
                                         }
-                                        Button(cloudexLocalized(item.status == "unconfirmed" ? "已核对，停止追踪此消息" : "删除"), role: .destructive) {
-                                            Task { await viewModel.changeQueue("cancel", id: item.id) }
-                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis")
+                                            .font(.body.weight(.medium))
+                                            .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+                                            .contentShape(Rectangle())
                                     }
-                                } label: { Image(systemName: "ellipsis").frame(width: 44, height: 32) }
-                                .accessibilityIdentifier("queue-actions-\(item.id)")
+                                    .buttonStyle(CloudexPressStyle())
+                                    .foregroundStyle(CloudexTheme.accent)
+                                    .accessibilityLabel("管理排队消息")
+                                    .accessibilityIdentifier("queue-actions-\(item.id)")
+                                }
                             }
-                            Text(item.body.message).font(.body).frame(maxWidth: .infinity, alignment: .leading)
+                            Text(item.body.message).font(.body).lineSpacing(3).frame(maxWidth: .infinity, alignment: .leading)
                             if let files = item.body.files, !files.isEmpty {
                                 Text("附件 · \(files.count)").font(.caption).foregroundStyle(.secondary)
                             }
-                            if let error = item.error { Text(error).font(.caption).foregroundStyle(.red) }
-                        }.padding(12).cloudexSurface(radius: 16)
+                            if let error = item.error { Text(error).font(.footnote).foregroundStyle(CloudexTheme.failure) }
+                        }
+                        .padding(.horizontal, CloudexTheme.inset)
+                        .padding(.top, 4)
+                        .padding(.bottom, CloudexTheme.inset)
+                        .background(CloudexTheme.quietFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     }
                 }
                 if let error = viewModel.queueError, !viewModel.queueItems.isEmpty {
-                    Text(error).font(.caption).foregroundStyle(.red)
+                    Text(error).font(.footnote).foregroundStyle(CloudexTheme.failure)
                 }
                 if !viewModel.active && viewModel.collaborationMode == "plan" && viewModel.selectedThreadID != nil {
                     Button("按此计划执行") {
@@ -1579,9 +1774,9 @@ private struct PendingSteerBubble: View {
                         onEdit()
                     } label: {
                         Image(systemName: "pencil")
-                            .frame(width: 28, height: 24)
+                            .footerHitTarget()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CloudexPressStyle())
                     .foregroundStyle(.secondary)
                     .disabled(isSending)
                     .accessibilityLabel("编辑待发送内容")
@@ -1590,9 +1785,9 @@ private struct PendingSteerBubble: View {
                         onDelete()
                     } label: {
                         Image(systemName: "trash")
-                            .frame(width: 28, height: 24)
+                            .footerHitTarget()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CloudexPressStyle())
                     .foregroundStyle(.secondary)
                     .disabled(isSending)
                     .accessibilityLabel("删除待发送内容")
@@ -1601,14 +1796,14 @@ private struct PendingSteerBubble: View {
                         if isSending {
                             ProgressView()
                                 .controlSize(.mini)
-                                .frame(width: 28, height: 24)
+                                .footerHitTarget()
                         } else {
                             Image(systemName: "arrow.up")
-                                .frame(width: 28, height: 24)
+                                .footerHitTarget()
                         }
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.blue)
+                    .buttonStyle(CloudexPressStyle())
+                    .foregroundStyle(CloudexTheme.accent)
                     .disabled(isSending)
                     .accessibilityLabel("发送为引导对话")
                 }
@@ -1621,8 +1816,10 @@ private struct PendingSteerBubble: View {
 }
 
 private extension CloudexThread {
-    var activityTint: Color {
-        switch agentActivity {
+    var activityTint: Color { Self.activityTint(for: agentActivity) }
+
+    static func activityTint(for status: String) -> Color {
+        switch status {
         case "active": return CloudexTheme.accent
         case "waiting", "pending": return CloudexTheme.attention
         case "failed": return CloudexTheme.failure
@@ -1630,8 +1827,10 @@ private extension CloudexThread {
         }
     }
 
-    var activitySymbol: String {
-        switch agentActivity {
+    var activitySymbol: String { Self.activitySymbol(for: agentActivity) }
+
+    static func activitySymbol(for status: String) -> String {
+        switch status {
         case "active": return "waveform"
         case "completed": return "checkmark"
         case "waiting": return "ellipsis.bubble"
@@ -1646,50 +1845,62 @@ private extension CloudexThread {
 
 private struct SubagentSummary: View, Equatable {
     let agents: [CloudexThread]
-    var isButton = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.agents == rhs.agents }
+
+    private func statusLine(_ counts: [String: Int]) -> AttributedString {
+        var line = AttributedString()
+        for status in CloudexThread.activityOrder {
+            guard let count = counts[status] else { continue }
+            if !line.characters.isEmpty { line += AttributedString("  ·  ") }
+            var part = AttributedString(cloudexLocalized("%lld %@", Int64(count), CloudexThread.activityTitle(for: status)))
+            part.foregroundColor = CloudexThread.activityTint(for: status)
+            line += part
+        }
+        return line
+    }
 
     var body: some View {
-        let all = agents.flatMap { [$0] + $0.descendants }
-        let groups = Dictionary(grouping: all, by: \.agentActivity)
-        let summary = CloudexThread.activityOrder.compactMap { key -> String? in
-            guard let group = groups[key], let first = group.first else { return nil }
-            return cloudexLocalized("%lld %@", Int64(group.count), first.agentActivityTitle)
-        }.joined(separator: " · ")
-        let title = cloudexLocalized("子智能体") + " · \(all.count)"
-        let completed = groups["completed"]?.count ?? 0
-        return HStack(spacing: 11) {
+        let directory = SubagentDirectory(agents)
+        let summary = statusLine(directory.counts)
+        let total = directory.entries.count
+        let title = cloudexLocalized("子智能体") + " · \(total)"
+        let progress = CGFloat(directory.counts["completed", default: 0]) / CGFloat(max(1, total))
+        return HStack(spacing: 12) {
             ZStack {
                 Circle().stroke(CloudexTheme.accent.opacity(0.15), lineWidth: 3)
-                Circle().trim(from: 0, to: CGFloat(completed) / CGFloat(max(1, all.count)))
+                Circle().trim(from: 0, to: progress)
                     .stroke(CloudexTheme.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
                     .rotationEffect(.degrees(-90))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: progress)
                 Image(systemName: "person.2.fill")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(CloudexTheme.accent)
             }
-            .frame(width: 34, height: 34)
+            .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.subheadline.weight(.semibold))
+                Text(title).font(.subheadline.weight(.semibold).monospacedDigit())
                 Text(summary)
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(CloudexTheme.secondary)
                     .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if isButton {
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(CloudexTheme.secondary)
-            }
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(CloudexTheme.secondary)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-        .background(CloudexTheme.accent.opacity(isButton ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, CloudexTheme.inset)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CloudexTheme.selectedFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title + " · " + summary)
-        .accessibilityHint(isButton ? cloudexLocalized("查看子智能体的状态与活动过程") : "")
+        .accessibilityLabel(title + " · " + String(summary.characters))
+        .accessibilityHint(cloudexLocalized("查看子智能体的状态与活动过程"))
     }
 }
 
@@ -1702,8 +1913,8 @@ private struct SubagentRow: View, Equatable {
             Image(systemName: agent.activitySymbol)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(agent.activityTint)
-                .frame(width: 34, height: 34)
-                .background(agent.activityTint.opacity(0.10), in: Circle())
+                .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
+                .background(agent.activityTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
                 ViewThatFits(in: .horizontal) {
@@ -1719,7 +1930,7 @@ private struct SubagentRow: View, Equatable {
                 }
                 if let preview = agent.preview?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !preview.isEmpty && preview != agent.agentTitle {
-                    Text(preview).font(.subheadline).foregroundStyle(CloudexTheme.secondary).lineLimit(2)
+                    Text(preview).font(.subheadline).foregroundStyle(CloudexTheme.secondary).lineSpacing(2).lineLimit(2)
                 }
                 if let path {
                     Label {
@@ -1749,7 +1960,7 @@ private struct SubagentRow: View, Equatable {
 
     private var activity: some View {
         Text(agent.agentActivityTitle)
-            .font(.footnote.weight(.semibold))
+            .font(.footnote.weight(.semibold).monospacedDigit())
             .foregroundStyle(agent.activityTint)
             .accessibilityIdentifier("subagent-status-\(agent.id)")
     }
@@ -1758,6 +1969,8 @@ private struct SubagentRow: View, Equatable {
     private var nestedCount: some View {
         if let children = agent.subagents, !children.isEmpty {
             Label(cloudexLocalized("子智能体") + " · \(agent.descendants.count)", systemImage: "arrow.triangle.branch")
+                .labelStyle(.titleAndIcon)
+                .foregroundStyle(CloudexTheme.accent)
         }
     }
 }
@@ -1770,15 +1983,12 @@ private struct SubagentDirectoryView: View {
         NavigationStack {
             SubagentBrowser(agents: parent.selectedSubagents)
                 .equatable()
-                .navigationTitle(cloudexLocalized("子智能体"))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar(.visible, for: .navigationBar)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { dismiss() } label: {
                             Image(systemName: "xmark")
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel(cloudexLocalized("关闭"))
                         .accessibilityIdentifier("subagents-close")
@@ -1799,6 +2009,8 @@ private struct SubagentDirectoryView: View {
 
 private struct SubagentBrowser: View, Equatable {
     let agents: [CloudexThread]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var query = ""
     @State private var filter = SubagentDirectory.Filter.direct
 
@@ -1810,35 +2022,39 @@ private struct SubagentBrowser: View, Equatable {
         let narrowed = filter != .direct || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         List {
             if agents.isEmpty {
-                Text("暂无子智能体").foregroundStyle(.secondary)
+                CloudexEmptyState(symbol: "person.2", title: "暂无子智能体", detail: "")
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
             } else {
-                Section {
-                    VStack(spacing: 8) {
-                        SubagentSummary(agents: agents, isButton: false).equatable()
-                        if directory.entries.count > 1 || narrowed {
-                            HStack(spacing: 10) {
+                if directory.entries.count > 1 || narrowed {
+                    Section {
+                        VStack(spacing: 12) {
+                            statusShortcuts(directory)
+                            HStack(spacing: 8) {
                                 DirectorySearchField(text: $query, visible: true, identifier: "subagent-search",
                                                      placeholder: "搜索各层子智能体")
-                                    .frame(minHeight: 44)
+                                    .frame(minHeight: CloudexTheme.actionSize)
                                     .fixedSize(horizontal: false, vertical: true)
                                 filterMenu(directory)
                             }
                         }
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
                     }
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
                 }
                 Section {
                     if rows.isEmpty {
-                        ContentUnavailableView("没有匹配的子智能体", systemImage: "line.3.horizontal.decrease")
+                        CloudexEmptyState(symbol: "line.3.horizontal.decrease", title: "没有匹配的子智能体", detail: "")
+                            .frame(maxWidth: .infinity)
                             .listRowBackground(Color.clear)
                     }
                     ForEach(rows) { row in
                         NavigationLink(value: row.id) {
                             SubagentRow(agent: row.agent, path: row.path).equatable()
-                                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 46 }
+                                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + CloudexTheme.iconSize + 12 }
                         }
                         .accessibilityIdentifier("subagent-row-\(row.id)")
+                        .listRowInsets(EdgeInsets(top: 10, leading: CloudexTheme.inset, bottom: 10, trailing: CloudexTheme.inset))
                         .listRowBackground(CloudexTheme.surface)
                     }
                 } header: {
@@ -1855,7 +2071,7 @@ private struct SubagentBrowser: View, Equatable {
                                     .frame(minWidth: 44, minHeight: 44)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(CloudexPressStyle())
                             .foregroundStyle(CloudexTheme.accent)
                             .accessibilityLabel(cloudexLocalized("清除筛选"))
                             .accessibilityValue(resetTitle)
@@ -1869,9 +2085,57 @@ private struct SubagentBrowser: View, Equatable {
         }
         .scrollDismissesKeyboard(.interactively)
         .listSectionSpacing(12)
+        .navigationTitle(cloudexLocalized("子智能体") + " · \(directory.entries.count)")
         .contentMargins(.top, 10, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .background(CloudexTheme.homeCanvas)
+    }
+
+    @ViewBuilder
+    private func statusShortcuts(_ directory: SubagentDirectory) -> some View {
+        // An active filter stays visible at zero while a task finishes or restarts.
+        let keys = CloudexThread.activityOrder.filter { directory.counts[$0] != nil || filter == .status($0) }
+        let columns = typeSize.isAccessibilitySize ? 2 : keys.count > 4 ? (keys.count + 1) / 2 : keys.count
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: max(1, columns)), spacing: 4) {
+            ForEach(keys, id: \.self) { key in
+                let selected = filter == .status(key)
+                let count = directory.counts[key, default: 0]
+                let tint = CloudexThread.activityTint(for: key)
+                let title = CloudexThread.activityTitle(for: key)
+                Button {
+                    filter = selected ? .direct : .status(key)
+                } label: {
+                    VStack(spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: CloudexThread.activitySymbol(for: key))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(tint)
+                            Text(count, format: .number)
+                                .font(.title3.weight(.semibold).monospacedDigit())
+                                .contentTransition(reduceMotion ? .identity : .numericText())
+                        }
+                        Text(title)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(tint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize)
+                    .background(selected ? CloudexTheme.selectedFill : .clear,
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(CloudexPressStyle())
+                .accessibilityIdentifier("subagent-shortcut-\(key)")
+                .accessibilityLabel(cloudexLocalized("%lld %@", Int64(count), title))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityHint(cloudexLocalized(selected ? "取消状态筛选" : "筛选子智能体"))
+            }
+        }
+        .padding(6)
+        .background(CloudexTheme.surface, in: RoundedRectangle(cornerRadius: CloudexTheme.panelRadius, style: .continuous))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: filter)
+        .sensoryFeedback(.selection, trigger: filter)
     }
 
     private var resetTitle: String {
@@ -1911,7 +2175,7 @@ private struct SubagentBrowser: View, Equatable {
                 .background(filter == .direct ? CloudexTheme.surface : CloudexTheme.accent, in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CloudexPressStyle())
         .accessibilityIdentifier("subagent-filter")
         .accessibilityLabel(cloudexLocalized("筛选子智能体"))
     }
@@ -1974,6 +2238,8 @@ private struct SentMessageEditor: View {
             Form {
                 Section {
                     TextEditor(text: $text)
+                        .font(.body)
+                        .lineSpacing(3)
                         .frame(minHeight: 160)
                         .focused($focused)
                         .disabled(isSubmitting || unconfirmed)
@@ -2004,7 +2270,7 @@ private struct SentMessageEditor: View {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(CloudexTheme.secondary)
                                         .frame(width: 44, height: 44).contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(CloudexPressStyle())
                                 .disabled(isSubmitting || unconfirmed)
                                 .accessibilityLabel(cloudexLocalized("移除附件：%@", attachment.name))
                                 .accessibilityIdentifier("sent-message-edit-remove-attachment")
@@ -2015,7 +2281,7 @@ private struct SentMessageEditor: View {
                 }
                 if let error {
                     Section {
-                        Text(error).foregroundStyle(.red)
+                        Text(error).foregroundStyle(CloudexTheme.failure)
                             .accessibilityIdentifier("sent-message-edit-error")
                         if unconfirmed {
                             Text(cloudexLocalized("请先核对分支中的消息，避免重复发送。"))
@@ -2032,7 +2298,8 @@ private struct SentMessageEditor: View {
                     }
                 }
             }
-            .listSectionSpacing(18)
+            .listSectionSpacing(12)
+            .contentMargins(.top, 16, for: .scrollContent)
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
             .background(CloudexTheme.homeCanvas)
@@ -2068,11 +2335,12 @@ private struct SentMessageEditor: View {
                         if isSubmitting { ProgressView().controlSize(.small) }
                         else { Text(cloudexLocalized("重新发送")) }
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(!canSend)
                     .accessibilityIdentifier("sent-message-edit-send")
                 }
             }
-            .interactiveDismissDisabled(isSubmitting)
+            .interactiveDismissDisabled(isSubmitting || text != context.message.text || attachments != context.message.attachments)
             .task { focused = true }
         }
     }
@@ -2080,6 +2348,7 @@ private struct SentMessageEditor: View {
 
 private struct MessageBubble: View, Equatable {
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     // Used for user actions only; unrelated model publications must not invalidate every row.
     let viewModel: AppViewModel
     let client: APIClient
@@ -2098,7 +2367,6 @@ private struct MessageBubble: View, Equatable {
     let onFloatingStateChange: (Bool) -> Void
     @State private var isPerformingAction = false
     @State private var isErrorExpanded = false
-    @State private var copied = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.viewModel === rhs.viewModel && lhs.client.serverURL == rhs.client.serverURL
@@ -2122,37 +2390,27 @@ private struct MessageBubble: View, Equatable {
                 onFloatingCollapse: onFloatingProcessCollapse,
                 onFloatingStateChange: onFloatingStateChange
             )
-            .padding(.bottom, -4)
         } else if message.role == .taskSummary || message.role == .compressed || message.role == .system {
             SystemTimelineBubble(message: message)
-        } else if message.role == .assistant {
-            messageContent
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else if message.role == .error {
-            // Errors are status messages like assistant responses: give the
-            // bubble the row's proposed width instead of letting its text
-            // intrinsic size determine the red outline's width.
-            messageContent
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            HStack {
-                if message.role == .user { Spacer(minLength: typeSize.isAccessibilitySize ? 4 : 42) }
-                AdaptiveConversationLayout(maximumFraction: typeSize.isAccessibilitySize ? 1 : 0.82) {
+        } else if message.role == .user {
+            VStack(alignment: .trailing, spacing: 0) {
+                AdaptiveConversationLayout(maximumFraction: typeSize.isAccessibilitySize ? 0.97 : 0.82) {
                     messageContent
                 }
-                if message.role != .user && message.role != .assistant {
-                    Spacer(minLength: 42)
-                }
+                messageFooter
             }
-            .frame(maxWidth: .infinity, alignment: message.role == .user ? .trailing : .leading)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+            messageContent
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private var messageContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             if message.role == .error {
                 Label(cloudexLocalized("错误"), systemImage: "exclamationmark.triangle.fill")
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(.red)
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(CloudexTheme.failure)
             } else if message.role == .assistant && message.phase == "commentary" {
                 Label(cloudexLocalized("中间消息"), systemImage: "waveform")
                     .font(.footnote.weight(.medium)).foregroundStyle(CloudexTheme.accent)
@@ -2162,7 +2420,7 @@ private struct MessageBubble: View, Equatable {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(message.text)
                         .font(.body)
-                        .foregroundStyle(Color.red)
+                        .foregroundStyle(CloudexTheme.failure)
                         .multilineTextAlignment(.leading)
                         .textSelection(.enabled)
                         .lineLimit(isErrorExpanded || !canExpandError ? nil : 2)
@@ -2203,7 +2461,8 @@ private struct MessageBubble: View, Equatable {
                         highlightQuery: highlightQuery
                     )
                         .font(.body)
-                        .foregroundStyle(message.role == .error ? Color.red : Color.primary)
+                        .foregroundStyle(Color.primary)
+                        .lineSpacing(typeSize.isAccessibilitySize ? 1 : 3)
                         .multilineTextAlignment(.leading)
                         .textSelection(.enabled)
                 }
@@ -2216,18 +2475,17 @@ private struct MessageBubble: View, Equatable {
                     .padding(.top, 5)
             }
 
-            messageFooter
+            if message.role != .user { messageFooter }
         }
-        .padding(.horizontal, message.role == .assistant ? 3 : (typeSize.isAccessibilitySize ? 11 : 15))
-        .padding(.top, message.role == .assistant ? 3 : 13)
-        .padding(.bottom, message.role == .assistant ? 0 : 4)
+        .padding(.horizontal, message.role == .assistant ? 0 : (typeSize.isAccessibilitySize ? 12 : CloudexTheme.inset))
+        .padding(.vertical, message.role == .assistant ? 0 : 12)
         .frame(maxWidth: message.role == .assistant || message.role == .error ? .infinity : nil,
                alignment: .leading)
         .background {
             if message.role == .user {
                 RoundedRectangle(cornerRadius: 20, style: .continuous).fill(CloudexTheme.userBubble)
             } else if message.role == .error {
-                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.red.opacity(0.06))
+                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(CloudexTheme.failure.opacity(0.06))
             }
         }
     }
@@ -2247,8 +2505,9 @@ private struct MessageBubble: View, Equatable {
         return HStack(spacing: 0) {
             if preferences.statistics, !needsReview, !messageTime.isEmpty {
                 Text(messageTime)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .padding(.trailing, 6)
             }
             if needsReview {
                 Text(cloudexLocalized(message.executionStatus == "failed" ? "未发送" : "发送结果待确认"))
@@ -2256,44 +2515,30 @@ private struct MessageBubble: View, Equatable {
                     .foregroundStyle(CloudexTheme.attention)
             } else if outgoing {
                 Text(cloudexLocalized(message.executionStatus == "sent" ? "已发送" : "发送中…"))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .padding(.trailing, 6)
             }
 
-            if message.role != .assistant { Spacer(minLength: 4) }
+            if message.role == .error { Spacer(minLength: 4) }
 
             if message.role == .error && canExpandError {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                         isErrorExpanded.toggle()
                     }
                 } label: {
                     Image(systemName: isErrorExpanded ? "chevron.up" : "chevron.down")
                         .footerHitTarget()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .foregroundStyle(.secondary)
                 .accessibilityLabel(cloudexLocalized(isErrorExpanded ? "收起" : "展开"))
             }
 
             if message.role == .user || message.role == .assistant {
                 if !message.text.isEmpty {
-                    Button {
-                        UIPasteboard.general.string = message.text
-                        copied = true
-                    } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .footerHitTarget()
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(copied ? CloudexTheme.accent : CloudexTheme.secondary)
-                    .accessibilityLabel(cloudexLocalized(copied ? "已复制" : "复制消息"))
-                    .sensoryFeedback(.success, trigger: copied) { _, new in new }
-                    .task(id: copied) {
-                        guard copied else { return }
-                        try? await Task.sleep(for: .seconds(1.25))
-                        if !Task.isCancelled { copied = false }
-                    }
+                    CopyTextButton(value: message.text, label: "复制消息")
                 }
 
                 if allowsConversationActions, message.role == .user {
@@ -2301,7 +2546,7 @@ private struct MessageBubble: View, Equatable {
                         Button(action: onEdit) {
                             Image(systemName: "square.and.pencil").fontWeight(.medium).footerHitTarget()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(CloudexPressStyle())
                         .foregroundStyle(CloudexTheme.accent)
                         .accessibilityLabel(cloudexLocalized("修改并重新发送"))
                         .accessibilityIdentifier("edit-message-\(message.id)")
@@ -2328,7 +2573,7 @@ private struct MessageBubble: View, Equatable {
                             Image(systemName: "text.badge.plus")
                                 .footerHitTarget()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(CloudexPressStyle())
                         .foregroundStyle(CloudexTheme.secondary)
                         .disabled(isPerformingAction)
                         .accessibilityLabel("填充到输入框")
@@ -2349,20 +2594,22 @@ private struct MessageBubble: View, Equatable {
                                 .footerHitTarget()
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CloudexPressStyle())
                     .foregroundStyle(CloudexTheme.secondary)
                     .disabled(message.sourceTurnID == nil || isPerformingAction)
                     .accessibilityLabel("从这里分叉对话")
                 }
             }
         }
-        .font(.subheadline)
+        .font(.subheadline.weight(.medium))
     }
 }
 
 private extension View {
     func footerHitTarget() -> some View {
-        frame(width: 44, height: 44).contentShape(Rectangle())
+        dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+            .contentShape(Rectangle())
     }
 }
 
@@ -2410,102 +2657,101 @@ private struct ProcessSummaryBubble: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-                Button {
-                    toggleProcess()
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(CloudexTheme.accent)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                        Text(viewModel.chatDetails.statistics ? message.text : cloudexLocalized("查看过程"))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(CloudexTheme.secondary)
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+            Button {
+                toggleProcess()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.footnote)
+                        .foregroundStyle(expanded ? CloudexTheme.accent : CloudexTheme.secondary)
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
+                    Text(viewModel.chatDetails.statistics ? message.text : cloudexLocalized("查看过程"))
+                        .font(.footnote.weight(.medium))
+                        .multilineTextAlignment(.leading)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.medium))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("process-toggle-\(message.sourceTurnID ?? message.id)")
-                .modifier(ScrollVisibilityModifier { visible in
-                    collapseButtonVisible = visible
-                    updateFloatingState()
-                })
+                .foregroundStyle(CloudexTheme.secondary)
+                .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(CloudexPressStyle())
+            .accessibilityHint(cloudexLocalized(expanded ? "收起" : "展开"))
+            .accessibilityIdentifier("process-toggle-\(message.sourceTurnID ?? message.id)")
+            .modifier(ScrollVisibilityModifier { visible in
+                collapseButtonVisible = visible
+                updateFloatingState()
+            })
 
-                ForEach(message.attachments) { attachment in
-                    if attachment.kind == .image, let path = attachment.path {
-                        MarkdownImage(destination: path, label: attachment.name)
-                    } else if let path = attachment.path, let url = URL(string: path) {
-                        Link(destination: url) { Label(attachment.name, systemImage: attachment.systemImage) }
-                    } else {
-                        Label(attachment.name, systemImage: attachment.systemImage)
-                    }
-                }
-                if expanded {
-                    VStack(alignment: .leading, spacing: 8) {
-                        let items = (message.processItems ?? []).filter(viewModel.chatDetails.inspectingActivity.includes)
-                        if message.processDetailsLoaded && (message.processItems ?? []).isEmpty {
-                            Text("暂无过程详情").foregroundStyle(CloudexTheme.secondary)
-                        } else if message.processDetailsLoaded && items.isEmpty {
-                            Text("过程细节已在设置中隐藏").foregroundStyle(.secondary)
-                        }
-                        ForEach(items) { item in
-                            if item.role == .execution {
-                                ExecutionStepRow(message: item, showStatistics: viewModel.chatDetails.statistics)
-                                    .id("\(item.id)-\(expansionGeneration)")
-                            } else {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    if item.role != .assistant {
-                                        Text(processItemTitle(item))
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    MarkdownText(document: item.markdown, fallbackText: item.text)
-                                        .font(.body)
-                                        .foregroundStyle(.primary)
-                                        .textSelection(.enabled)
-                                    let time = DateFormatting.messageTime(from: item.createdAt)
-                                    if viewModel.chatDetails.statistics, !time.isEmpty {
-                                        Text(time)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .padding(.vertical, 2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .transition(.opacity.combined(with: .offset(y: -10)))
-                    .background {
-                        GeometryReader { geometry in
-                            Color.clear.preference(key: ProcessContentHeightKey.self, value: geometry.size.height)
-                        }
-                    }
-                }
-                if loadingDetails { ProgressView("正在读取过程…") }
-                if let detailsError {
-                    Button { Task { await readActivity() } } label: {
-                        Text(detailsError).font(.footnote).foregroundStyle(CloudexTheme.failure)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("retry-process-details")
+            ForEach(message.attachments) { attachment in
+                if attachment.kind == .image, let path = attachment.path {
+                    MarkdownImage(destination: path, label: attachment.name)
+                } else if let path = attachment.path, let url = URL(string: path) {
+                    Link(destination: url) { Label(attachment.name, systemImage: attachment.systemImage) }
+                } else {
+                    Label(attachment.name, systemImage: attachment.systemImage)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, expanded || loadingDetails || !message.attachments.isEmpty ? 10 : 0)
-            .cloudexSurface(radius: 16)
-            // Keep the expanded process content constrained to the same
-            // bubble width as its header. Without an explicit finite width,
-            // long shell commands and diff rows can make the VStack choose
-            // an intrinsic width larger than the rounded rectangle.
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    let items = (message.processItems ?? []).filter(viewModel.chatDetails.inspectingActivity.includes)
+                    if message.processDetailsLoaded && (message.processItems ?? []).isEmpty {
+                        Text("暂无过程详情").foregroundStyle(CloudexTheme.secondary)
+                    } else if message.processDetailsLoaded && items.isEmpty {
+                        Text("过程细节已在设置中隐藏").foregroundStyle(.secondary)
+                    }
+                    ForEach(items) { item in
+                        if item.role == .execution {
+                            ExecutionStepRow(message: item, showStatistics: viewModel.chatDetails.statistics)
+                                .id("\(item.id)-\(expansionGeneration)")
+                        } else {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if item.role != .assistant {
+                                    Text(processItemTitle(item))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                MarkdownText(document: item.markdown, fallbackText: item.text)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                let time = DateFormatting.messageTime(from: item.createdAt)
+                                if viewModel.chatDetails.statistics, !time.isEmpty {
+                                    Text(time)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, CloudexTheme.inset)
+                .padding(.vertical, 12)
+                .background(CloudexTheme.quietFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -6)))
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: ProcessContentHeightKey.self, value: geometry.size.height)
+                    }
+                }
+            }
+            if loadingDetails { ProgressView("正在读取过程…") }
+            if let detailsError {
+                Button { Task { await readActivity() } } label: {
+                    Text(detailsError).font(.footnote).foregroundStyle(CloudexTheme.failure)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("retry-process-details")
+            }
+        }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: expanded && !message.processDetailsLoaded) {
             if expanded && !message.processDetailsLoaded { await readActivity() }
@@ -2531,7 +2777,7 @@ private struct ProcessSummaryBubble: View {
         .onChange(of: collapseRequest) { _, _ in
             guard expanded else { return }
             onFloatingCollapse()
-            withAnimation(.easeInOut(duration: 0.3)) {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                 expanded = false
                 expansionGeneration += 1
             }
@@ -2601,8 +2847,8 @@ private struct EditSummaryCard: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 HStack(spacing: 6) {
-                    Text("+\(additions)").foregroundStyle(.green)
-                    Text("-\(deletions)").foregroundStyle(.red)
+                    Text("+\(additions)").foregroundStyle(CloudexTheme.accent)
+                    Text("-\(deletions)").foregroundStyle(CloudexTheme.failure)
                 }
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -2664,9 +2910,9 @@ private struct TurnReviewSheet: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Text("+\(totalAdditions)")
-                            .foregroundStyle(.green)
+                            .foregroundStyle(CloudexTheme.accent)
                         Text("-\(totalDeletions)")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(CloudexTheme.failure)
                     }
                     .font(.caption2.monospacedDigit())
                     .padding(.horizontal, 10)
@@ -2826,10 +3072,39 @@ private struct AdaptiveConversationLayout: Layout {
 }
 
 
+private struct CopyTextButton: View {
+    let value: String
+    let label: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = value
+            copied = true
+        } label: {
+            Group {
+                if copied {
+                    Image(systemName: "checkmark")
+                        .task {
+                            try? await Task.sleep(for: .seconds(1.25))
+                            if !Task.isCancelled { copied = false }
+                        }
+                } else {
+                    Image(systemName: "doc.on.doc")
+                }
+            }
+            .footerHitTarget()
+        }
+        .buttonStyle(CloudexPressStyle())
+        .foregroundStyle(copied ? CloudexTheme.accent : CloudexTheme.secondary)
+        .accessibilityLabel(cloudexLocalized(copied ? "已复制" : label))
+        .sensoryFeedback(.success, trigger: copied) { _, new in new }
+    }
+}
+
 private struct MarkdownCodeBlock: View {
     let source: String
     let language: String
-    @State private var didCopy = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2842,28 +3117,11 @@ private struct MarkdownCodeBlock: View {
 
                 Spacer(minLength: 8)
 
-                Button {
-                    UIPasteboard.general.string = source
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        didCopy = true
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            didCopy = false
-                        }
-                    }
-                } label: {
-                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 28, height: 24)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel(cloudexLocalized(didCopy ? "已复制" : "复制代码"))
+                CopyTextButton(value: source, label: "复制代码")
+                    .font(.subheadline.weight(.medium))
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 6)
-            .padding(.bottom, 2)
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(source.isEmpty ? " " : source)
@@ -2872,11 +3130,11 @@ private struct MarkdownCodeBlock: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: true)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.bottom, 12)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(CloudexTheme.quietFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 
@@ -2928,10 +3186,14 @@ private struct ExecutionStepRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let title = hasEditDiff ? editTitle : message.text
-        let command: String? = message.executionCommand.flatMap { $0.isEmpty || $0 == title ? nil : $0 }
+        // Keep the recorded decision visible. Reveal only the details supplied by the host.
+        let receipt = message.executionKind == "approval"
+            ? message.text.split(maxSplits: 1, whereSeparator: \.isNewline) : []
+        let title = receipt.first.map(String.init) ?? (hasEditDiff ? editTitle : message.text)
+        let details = receipt.count == 2 ? String(receipt[1])
+            : message.executionCommand.flatMap { $0.isEmpty || $0 == title ? nil : $0 }
         let showDiff = hasEditDiff && editPayloads.contains { $0.lines?.isEmpty == false }
-        let canExpand = showDiff || command != nil || title.prefix(101).count > 100 || title.filter(\.isNewline).count > 2
+        let canExpand = showDiff || details != nil || title.prefix(101).count > 100 || title.prefix(101).filter(\.isNewline).count > 2
         VStack(alignment: .leading, spacing: 0) {
             if canExpand {
                 Button {
@@ -2941,7 +3203,7 @@ private struct ExecutionStepRow: View {
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .accessibilityIdentifier("execution-toggle-\(message.id)")
                 .accessibilityHint(cloudexLocalized(expanded ? "收起" : "展开"))
             } else {
@@ -2949,14 +3211,14 @@ private struct ExecutionStepRow: View {
             }
 
             // Outside the button so selecting or copying a command won't collapse the row.
-            if expanded, let command {
-                Text(verbatim: command)
+            if expanded, let details {
+                Text(verbatim: details)
                     .font(.system(.footnote, design: .monospaced))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(CloudexTheme.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .background(CloudexTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .padding(.bottom, 8)
             }
             if expanded && showDiff {
@@ -2978,14 +3240,15 @@ private struct ExecutionStepRow: View {
                     ProgressView().controlSize(.small)
                 }
             }
-            .frame(width: 18, height: 20)
+            .frame(width: 20, height: 20)
             .accessibilityLabel(cloudexLocalized(status.title))
             .accessibilityHidden(status.showTitle)
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(verbatim: title)
-                    .font(.system(.subheadline, design: .monospaced).weight(.medium))
-                    .foregroundStyle(CloudexTheme.secondary)
+                    .font(message.executionKind == "approval" ? .subheadline.weight(.medium)
+                          : .system(.subheadline, design: .monospaced).weight(.medium))
+                    .foregroundStyle(Color.primary)
                     .lineLimit(expandable && !expanded ? 3 : nil)
                     .multilineTextAlignment(.leading)
                     .textSelection(.enabled)
@@ -3003,15 +3266,15 @@ private struct ExecutionStepRow: View {
                     .monospacedDigit()
             }
             if expandable {
-                Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                    .font(.caption2.weight(.semibold))
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
                     .foregroundStyle(CloudexTheme.secondary)
                     .padding(.top, 3)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
     }
 
     private var indicator: (symbol: String?, tint: Color, title: String, showTitle: Bool) {
@@ -3019,7 +3282,7 @@ private struct ExecutionStepRow: View {
         case .running: return (nil, CloudexTheme.secondary, "运行中", true)
         case .completed: return ("checkmark.circle.fill", CloudexTheme.accent, "已完成", false)
         case .failed: return ("xmark.circle.fill", CloudexTheme.failure, "失败", true)
-        case .declined: return ("hand.raised.fill", CloudexTheme.attention, "已禁止操作", true)
+        case .declined: return ("hand.raised.fill", CloudexTheme.attention, "已禁止操作", message.executionKind != "approval")
         case .interrupted: return ("pause.circle", CloudexTheme.secondary, "已中断", true)
         case .unknown: return ("questionmark.circle", CloudexTheme.secondary, "状态未知", false)
         }
@@ -3256,28 +3519,30 @@ private struct CodexStyleDiffRenderer: View {
 
 struct CodexDiffLineRow: View {
     let line: DiffLine
+    @ScaledMetric(relativeTo: .footnote) private var gutter: CGFloat = 47
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             Text(lineNumber)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .frame(width: 42, alignment: .trailing)
+                .foregroundStyle(CloudexTheme.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(width: gutter, alignment: .trailing)
                 .padding(.trailing, 8)
 
             Text(prefix)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(prefixColor)
+                .fontWeight(.semibold)
+                .foregroundStyle(textColor)
                 .frame(width: 14, alignment: .leading)
 
             Text(displayContent)
-                .font(.system(size: 12, design: .monospaced))
                 .foregroundStyle(textColor)
                 .lineLimit(nil)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 2)
+        .font(.system(.footnote, design: .monospaced))
+        .padding(.vertical, 3)
         .padding(.trailing, 8)
         .background(backgroundColor)
     }
@@ -3306,28 +3571,20 @@ struct CodexDiffLineRow: View {
         return line.type == .header ? "⋮" : text
     }
 
-    private var prefixColor: Color {
-        switch line.type {
-        case .added: return .green
-        case .removed: return .red
-        case .context, .header: return .secondary
-        }
-    }
-
     private var textColor: Color {
         switch line.type {
-        case .added: return .green
-        case .removed: return .red
+        case .added: return CloudexTheme.accent
+        case .removed: return CloudexTheme.failure
         case .context: return .primary
-        case .header: return .secondary
+        case .header: return CloudexTheme.secondary
         }
     }
 
     private var backgroundColor: Color {
         switch line.type {
-        case .added: return Color.green.opacity(0.10)
-        case .removed: return Color.red.opacity(0.10)
-        case .context, .header: return Color(.secondarySystemBackground).opacity(0.55)
+        case .added: return CloudexTheme.selectedFill
+        case .removed: return CloudexTheme.failure.opacity(0.07)
+        case .context, .header: return CloudexTheme.surface
         }
     }
 }
@@ -3336,18 +3593,36 @@ private struct InputRequestSheet: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
     let input: InputRequest
-    @State private var values: [String: String] = [:]
+    @State private var values: [String: String]
+    @State private var selectedOptions: [String: String]
+    @FocusState private var focusedQuestion: String?
     @State private var rawContent = "{}"
     @State private var error: String?
     @State private var sending = false
 
-    private var isQuestion: Bool { input.method == "item/tool/requestUserInput" || input.method == "tool/requestUserInput" }
+    init(input: InputRequest, draft: AppViewModel.QuestionDraft) {
+        self.input = input
+        _values = State(initialValue: draft.values)
+        _selectedOptions = State(initialValue: draft.options)
+    }
+
+    private var isQuestion: Bool { input.isQuestion }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let agent = viewModel.requestAgent(for: input.threadId) {
-                    Label(cloudexLocalized("子智能体") + " · " + agent.agentTitle, systemImage: "person.2.fill")
+                if !input.blocksTask || viewModel.requestAgent(for: input.threadId) != nil {
+                    HStack(spacing: 12) {
+                        if let agent = viewModel.requestAgent(for: input.threadId) {
+                            Label(agent.agentTitle, systemImage: "person.2.fill")
+                        }
+                        if !input.blocksTask {
+                            Spacer(minLength: 0)
+                            Label("可稍后回答", systemImage: "clock")
+                        }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(CloudexTheme.accent)
                 }
                 if let message = input.message, !message.isEmpty {
                     Section { Text(message) }
@@ -3362,28 +3637,12 @@ private struct InputRequestSheet: View {
                    destination.scheme == "https" || destination.scheme == "http" {
                     Section { Link("打开验证页面", destination: destination) }
                 }
-                if isQuestion {
+                if !input.canRespond {
+                    Label("请在电脑端回答此问题。", systemImage: "desktopcomputer")
+                        .foregroundStyle(CloudexTheme.attention)
+                } else if isQuestion {
                     ForEach(input.questions ?? []) { question in
-                        Section(question.header) {
-                            Text(question.question)
-                            if let options = question.options, !options.isEmpty {
-                                Picker("选择回答", selection: value(for: question.id)) {
-                                    Text("请选择").tag("")
-                                    ForEach(options, id: \.label) { option in
-                                        Text(option.label).tag(option.label)
-                                    }
-                                }
-                                ForEach(options, id: \.label) { option in
-                                    Text("\(option.label)：\(option.description)")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            if question.isSecret == true {
-                                SecureField("回答", text: value(for: question.id))
-                            } else {
-                                TextField(optionsLabel(question), text: value(for: question.id))
-                            }
-                        }
+                        questionSection(question)
                     }
                 } else if let fields = input.fields, !fields.isEmpty {
                     ForEach(fields) { field in
@@ -3415,8 +3674,10 @@ private struct InputRequestSheet: View {
                         TextEditor(text: $rawContent).frame(minHeight: 120)
                     }
                 }
-                if let error { Text(error).foregroundStyle(.red) }
+                if let error { Text(error).foregroundStyle(CloudexTheme.failure) }
             }
+            .disabled(sending)
+            .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
             .background(CloudexTheme.homeCanvas)
             .navigationTitle(input.title ?? cloudexLocalized(isQuestion ? "Codex 提问" : "补充信息"))
@@ -3427,16 +3688,94 @@ private struct InputRequestSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("提交") { Task { await submit(action: "accept") } }
-                        .disabled(sending)
+                        .disabled(sending || !input.canRespond || missingAnswer)
                 }
                 if !isQuestion {
                     ToolbarItem(placement: .bottomBar) {
-                        Button("拒绝") { Task { await submit(action: "decline") } }
-                            .disabled(sending)
+                        Button("拒绝", role: .destructive) { Task { await submit(action: "decline") } }
+                            .disabled(sending || !input.canRespond)
                     }
                 }
             }
         }
+        .onDisappear {
+            if isQuestion {
+                viewModel.keepQuestionDraft(.init(values: values, options: selectedOptions), for: input)
+            }
+        }
+    }
+
+    private func questionSection(_ question: InputQuestion) -> some View {
+        let options = question.options ?? []
+        return Section {
+            Text(question.question)
+                .font(.body.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                let selected = selectedOptions[question.id] == option.label
+                Button {
+                    focusedQuestion = nil
+                    selectedOptions[question.id] = option.label
+                } label: {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selected ? CloudexTheme.accent : CloudexTheme.secondary)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(option.label).font(.body.weight(.medium))
+                            if !option.description.isEmpty {
+                                Text(option.description).font(.subheadline).foregroundStyle(CloudexTheme.secondary)
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: CloudexTheme.actionSize)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(CloudexPressStyle())
+                .listRowBackground(selected ? CloudexTheme.selectedFill : CloudexTheme.surface)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("question-choice-\(question.id)-\(index)")
+            }
+            if options.isEmpty || question.isOther != false {
+                if selectedOptions[question.id] != nil {
+                    Button("或输入其他回答") {
+                        selectedOptions[question.id] = nil
+                        focusedQuestion = question.id
+                    }
+                    .frame(minHeight: CloudexTheme.actionSize)
+                } else {
+                    Group {
+                        if question.isSecret == true {
+                            SecureField("回答", text: value(for: question.id))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .privacySensitive()
+                        } else {
+                            TextField(optionsLabel(question), text: value(for: question.id), axis: .vertical)
+                                .lineLimit(1...6)
+                        }
+                    }
+                    .frame(minHeight: CloudexTheme.actionSize)
+                    .focused($focusedQuestion, equals: question.id)
+                    .accessibilityIdentifier("question-answer-\(question.id)")
+                }
+            }
+        } header: {
+            Text(question.header).textCase(nil)
+        }
+    }
+
+    private func answer(for question: InputQuestion) -> String {
+        if let option = selectedOptions[question.id] { return option }
+        let value = values[question.id] ?? ""
+        return question.isSecret == true ? value : value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var missingAnswer: Bool {
+        isQuestion && input.questions?.contains { answer(for: $0).isEmpty } == true
     }
 
     private func value(for key: String) -> Binding<String> {
@@ -3451,7 +3790,7 @@ private struct InputRequestSheet: View {
         if isQuestion {
             var answers: [String: Any] = [:]
             for question in input.questions ?? [] {
-                let answer = (values[question.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let answer = answer(for: question)
                 guard !answer.isEmpty else { throw InputError.message(cloudexLocalized("请回答：%@", question.question)) }
                 answers[question.id] = ["answers": [answer]]
             }
@@ -3503,11 +3842,13 @@ private struct InputRequestSheet: View {
     }
 
     private func submit(action: String) async {
+        guard !sending, viewModel.presentedInput == input else { return }
         do {
             let payload = try response(action: action)
             sending = true
+            // The model closes only the matching sheet. An older HTTP response may
+            // arrive after a second question has already been presented.
             try await viewModel.respondToInput(input, response: payload)
-            dismiss()
         } catch {
             self.error = error.localizedDescription
         }
@@ -3527,7 +3868,10 @@ private struct ApprovalBubble: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.dynamicTypeSize) private var typeSize
     let approval: ApprovalRequest
-    @State private var submitting = false
+    let onCheckConnection: () -> Void
+    let onRecheck: (ApprovalRequest) async -> Void
+    @State private var submitting: ApprovalDecision?
+    @State private var checking = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -3557,7 +3901,9 @@ private struct ApprovalBubble: View {
                 }
 
                 let decisions = approval.decisions
-                if decisions.isEmpty {
+                if let failure = viewModel.approvalFailures[approval.id] {
+                    recovery(failure)
+                } else if decisions.isEmpty {
                     Text("请在电脑端确认此请求").font(.subheadline).foregroundStyle(.secondary)
                 } else {
                     let stack = typeSize.isAccessibilitySize || (decisions.count == 3 && typeSize > .large)
@@ -3567,18 +3913,53 @@ private struct ApprovalBubble: View {
                             switch decision {
                             case .accept: approvalButton(allowTitle, decision: decision, color: CloudexTheme.accent)
                             case .acceptForSession: approvalButton("本会话允许", decision: decision, color: CloudexTheme.accent)
-                            case .decline: approvalButton("禁止", decision: decision, color: CloudexTheme.failure)
+                            case .decline: approvalButton("拒绝本次", decision: decision, color: .primary)
                             case .cancel: approvalButton("取消任务", decision: decision, color: CloudexTheme.failure)
                             }
                         }
                     }
                 }
         }
-        .disabled(submitting)
-        .padding(16)
+        .disabled(submitting != nil)
+        .padding(CloudexTheme.inset)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(CloudexTheme.attention.opacity(0.055), in: RoundedRectangle(cornerRadius: 19))
-        .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(CloudexTheme.attention.opacity(0.22)))
+        .background(CloudexTheme.attention.opacity(0.055), in: RoundedRectangle(cornerRadius: CloudexTheme.panelRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: CloudexTheme.panelRadius, style: .continuous).strokeBorder(CloudexTheme.attention.opacity(0.22)))
+    }
+
+    private func recovery(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(message, systemImage: "exclamationmark.circle")
+                .font(.subheadline)
+                .foregroundStyle(CloudexTheme.failure)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("approval-error")
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+            layout {
+                Button(action: onCheckConnection) {
+                    Text("连接设置").frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    guard !checking else { return }
+                    checking = true
+                    Task {
+                        await onRecheck(approval)
+                        checking = false
+                    }
+                } label: {
+                    Text("核对请求")
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .opacity(checking ? 0 : 1)
+                        .overlay { if checking { ProgressView().controlSize(.small) } }
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityHint("只查询审批状态，不会再次提交。")
+            }
+            .disabled(checking)
+            .font(.subheadline.weight(.semibold))
+            .tint(CloudexTheme.accent)
+        }
     }
 
     private var networkDestination: String? {
@@ -3605,29 +3986,37 @@ private struct ApprovalBubble: View {
     private func detailRow(title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(cloudexLocalized(title)).font(.footnote).foregroundStyle(CloudexTheme.secondary)
-            Text(value).font(.footnote.monospaced()).textSelection(.enabled)
+            Text(value).font(.subheadline.monospaced()).lineSpacing(3).textSelection(.enabled)
         }
     }
 
     private func approvalButton(_ title: String, decision: ApprovalDecision, color: Color) -> some View {
         Button {
-            guard !submitting else { return }
-            submitting = true
+            guard submitting == nil else { return }
+            submitting = decision
             Task {
                 await viewModel.respondToApproval(approval, decision: decision)
-                submitting = false
+                submitting = nil
             }
         } label: {
             Text(cloudexLocalized(title)).font(.subheadline.weight(.semibold))
                 .foregroundStyle(color)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                .opacity(submitting == decision ? 0 : 1)
+                .overlay { if submitting == decision { ProgressView().controlSize(.small).tint(color) } }
+                .background(decision == .decline ? CloudexTheme.surface : color.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay {
+                    if decision == .decline {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(CloudexTheme.line)
+                    }
+                }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CloudexPressStyle())
     }
 }
 
@@ -3755,7 +4144,7 @@ private struct ConversationDirectory: View {
         let searching = indexing || fetching
         let filtered = bookmarkedOnly ? rows.filter { bookmarks.contains($0.id) } : rows
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 DirectorySearchField(text: $query, visible: visible)
                     .frame(minHeight: 44)
                     .fixedSize(horizontal: false, vertical: true)
@@ -3766,13 +4155,13 @@ private struct ConversationDirectory: View {
                         .background(bookmarkedOnly ? CloudexTheme.accent : CloudexTheme.surface, in: Circle())
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .accessibilityIdentifier("directory-bookmarks")
                 .accessibilityLabel(cloudexLocalized(bookmarkedOnly ? "显示全部消息" : "只看本机书签"))
                 .accessibilityAddTraits(bookmarkedOnly ? .isSelected : [])
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, CloudexTheme.edge)
+            .padding(.vertical, 12)
             if let warning {
                 HStack {
                     Text(cloudexLocalized(warning)).font(.footnote).foregroundStyle(CloudexTheme.secondary)
@@ -3847,7 +4236,7 @@ private struct ConversationDirectory: View {
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CloudexPressStyle())
                     .accessibilityLabel(cloudexLocalized(question ? "跳转到问题：%@" : "跳转到回复：%@", message.text))
                     .accessibilityIdentifier("directory-\(message.role)-\(message.id)")
                 }
@@ -3867,8 +4256,9 @@ private struct ConversationDirectory: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CloudexPressStyle())
             .accessibilityIdentifier("directory-bookmark-\(row.id)")
+            .accessibilityAddTraits(marked ? .isSelected : [])
             .accessibilityLabel(cloudexLocalized(marked ? "移除本机书签" : "添加本机书签"))
             .accessibilityValue(row.messages.first?.text ?? "")
         }
@@ -3912,8 +4302,10 @@ private struct DirectorySearchField: UIViewRepresentable {
     func makeUIView(context: Context) -> UISearchTextField {
         let field = UISearchTextField()
         field.accessibilityIdentifier = identifier
-        field.placeholder = cloudexLocalized(placeholder)
-        field.accessibilityLabel = field.placeholder
+        field.attributedPlaceholder = NSAttributedString(string: cloudexLocalized(placeholder),
+                                                          attributes: [.foregroundColor: UIColor(CloudexTheme.secondary)])
+        field.accessibilityLabel = cloudexLocalized(placeholder)
+        field.tintColor = UIColor(CloudexTheme.accent)
         field.font = .preferredFont(forTextStyle: .body)
         field.adjustsFontForContentSizeCategory = true
         field.autocorrectionType = .no
@@ -3928,11 +4320,18 @@ private struct DirectorySearchField: UIViewRepresentable {
 
     func updateUIView(_ field: UISearchTextField, context: Context) {
         if field.markedTextRange == nil, field.text != text { field.text = text }
-        if !visible && field.isFirstResponder { field.resignFirstResponder() }
+        let coordinator = context.coordinator
+        coordinator.visible = visible
+        if !visible && field.isFirstResponder {
+            DispatchQueue.main.async { [weak field, weak coordinator] in
+                if coordinator?.visible == false, field?.isFirstResponder == true { field?.resignFirstResponder() }
+            }
+        }
     }
 
     final class Coordinator: NSObject, UITextFieldDelegate {
         let text: Binding<String>
+        var visible = false
         init(_ text: Binding<String>) { self.text = text }
         @objc func edited(_ field: UITextField) {
             if field.markedTextRange == nil { text.wrappedValue = field.text ?? "" }

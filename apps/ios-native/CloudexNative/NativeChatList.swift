@@ -31,8 +31,9 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             let item = NSCollectionLayoutItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .estimated(120)))
             let group = NSCollectionLayoutGroup.vertical(layoutSize: item.layoutSize, subitems: [item])
             let section = NSCollectionLayoutSection(group: group)
-            section.interGroupSpacing = largeText ? 12 : 18
-            section.contentInsets = .init(top: largeText ? 12 : 16, leading: 16, bottom: largeText ? 6 : 12, trailing: 16)
+            section.interGroupSpacing = largeText ? 12 : 16
+            section.contentInsets = .init(top: largeText ? 12 : 16, leading: CloudexTheme.edge,
+                                          bottom: largeText ? 6 : 12, trailing: CloudexTheme.edge)
             return section
         }
         let view = ChatCollectionView(frame: .zero, collectionViewLayout: layout)

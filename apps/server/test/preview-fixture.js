@@ -1,5 +1,6 @@
 // Isolated UI files, never starts Codex or indexes real sessions.
 import http from "node:http";
+import { hash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -110,6 +111,57 @@ CodexClient.prototype.request = async function(method, params) {
   if (method === "thread/unsubscribe") return {};
   throw new Error("Not available on the preview peer");
 };
+// The production routes can only answer these synthetic requests through the test peer.
+let checkpointTurn;
+const decisions = [];
+function checkpoint(action) {
+  if (action === "off") {
+    readPeer?.emit("notification", { method: "serverRequest/resolved", params: { requestId: 263 } });
+    return;
+  }
+  if (!checkpointTurn || !readPeer) throw new Error("Missing review fixture");
+  const first = action === "index";
+  readPeer.emit("serverRequest", { id: 263, method: "item/commandExecution/requestApproval", params: {
+    threadId: thread(9), turnId: checkpointTurn, itemId: first ? "index" : "clear",
+    kind: "humanCommand", cwd: "/ui/City Atlas",
+    reason: first ? "同步新的步道索引，保留已收藏的路线。" : "清理上一版地图缓存。",
+    command: first ? "npm run maps:index" : "npm run maps:clean",
+    additionalPermissions: { network: { enabled: first }, fileSystem: {
+      write: [first ? "/ui/City Atlas/Index" : "/ui/City Atlas/Cache"],
+    } },
+  } });
+}
+const questionIDs = [261, 262];
+let questionWrites = 0, correctAnswers = 0;
+CodexClient.prototype.respondServerRequest = function(id, result) {
+  if (id === 263) { decisions.push(result.decision); return; }
+  if (!questionIDs.includes(id)) throw new Error("Unexpected fixture response");
+  questionWrites++;
+  const expected = id === 261 ? "West" : "仅无线局域网";
+  if (result.answers?.route?.answers?.[0] === expected && Object.keys(result).length === 1) correctAnswers++;
+};
+function updateQuestion(action) {
+  if (action === "off" || action === "reset") {
+    for (const requestId of questionIDs) {
+      readPeer?.emit("notification", { method: "serverRequest/resolved", params: { requestId } });
+    }
+    questionWrites = correctAnswers = 0;
+    return;
+  }
+  const blocking = action === "required";
+  const replace = action === "replace";
+  const options = [
+    { label: "仅无线局域网", description: "连接无线局域网后再继续下载。" },
+    { label: "允许蜂窝网络", description: "断开无线局域网后也能继续，可能产生流量费用。" },
+  ];
+  readPeer.emit("serverRequest", { id: blocking ? 262 : 261, method: "item/tool/requestUserInput", params: {
+    threadId: thread(blocking ? 4 : 1), turnId: "map", itemId: "route", isBlocking: blocking,
+    questions: [{ id: "route", header: replace ? "地图区域" : "下载设置",
+      question: replace ? "优先下载哪个区域？" : (blocking ? "校验时可以使用哪些网络？" : "什么时候自动恢复下载？"),
+      options: replace ? null : options, isOther: !blocking, isSecret: false }],
+  } });
+}
+
 function updateGoal(action) {
   if (action === "reset") {
     goalReads = 0;
@@ -146,6 +198,14 @@ const routeReply = (id, text, moderation) => event("item_completed", {
 }, id);
 
 async function updateHistory(action) {
+  if (action === "checkpoint") {
+    decisions.length = 0;
+    checkpointTurn = "check-" + Date.now();
+    return fs.writeFile(rollout(9), row("session_meta", { id: thread(9), name: "更新步道索引", cwd: "/ui/City Atlas", source: "cli" }) +
+      event("task_started", {}, checkpointTurn) +
+      event("user_message", { message: "更新步道索引，原来的地图缓存先留着。" }, checkpointTurn) +
+      event("agent_message", { message: "收藏的路线已备份，接下来会更新索引。", phase: "commentary" }, checkpointTurn));
+  }
   if (action === "route-reuse") {
     const routes = [["north", "检查北线", "北线需要重新测量 north-loop"], ["south", "检查南线", "南线可以通行 south-loop"]];
     const early = routes.map(([id, message, text]) => event("task_started", {}, id) +
@@ -232,7 +292,7 @@ async function updateHistory(action) {
       event("user_message", { message: "再测一次切换网络的情况。" }, "second"));
   }
   if (action !== "reset") return;
-  await Promise.all([5, 6, 7, 8].map(n => fs.rm(rollout(n), { force: true })));
+  await Promise.all([5, 6, 7, 8, 9].map(n => fs.rm(rollout(n), { force: true })));
   const records = [
     ["优化离线地图", "帮我检查离线地图，地铁里断网后还能继续下载吗？",
       answer("已确认收藏的路线保存在本机。正在检查断点续传和缓存清理。")],
@@ -249,12 +309,26 @@ async function updateHistory(action) {
       ...(i ? { parent_thread_id: thread(i === 4 ? 1 : 0), agent_nickname: name } : {}) }) +
     event("task_started") + event("user_message", { message }) + activity)));
 }
-for (const [name, content] of Object.entries({
+// CV is a virtual workspace. Never list the fixture's private queue, state or session files.
+const workspace = new Map([
+  ["/ui/CV", ["Docs", "Drafts", "CachePolicy.swift"]],
+  ["/ui/CV/Docs", ["Release.md"]],
+  ["/ui/CV/Drafts", []],
+]);
+const policy = ["struct CachePolicy {", "    let resumeDownloads = true", "    let retryLimit = 3",
+  "    let verifyChecksum = true", "}"];
+const longPolicy = [...policy.slice(0, 3), ...Array.from({ length: 48 }, (_, i) => "    // Coverage " + (i + 1)), ...policy.slice(3)];
+const previewFiles = {
+  "CV/CachePolicy.swift": policy.join("\n") + "\n",
+  "CV/Docs/Release.md": "# 离线地图发布说明\n\n断网重连后只补齐缺失的地图切片。\n",
   "guide.md": "# 实际界面截图\n\n这是内置 Markdown 文档。\n\n![预览图片](picture.png)\n\n[打开 HTML](page.html)\n\n[播放 GIF](animation.gif)\n\n[打开 PPT](slides.pptx)\n\n[预览失败后重试](retry.html)\n",
   "retry.html": "<h1>重试预览成功</h1><p id='network'>尚未执行脚本</p><script>fetch('http://127.0.0.1:18089/forbidden-network').then(()=>document.querySelector('#network').textContent='不应允许网络').catch(()=>document.querySelector('#network').textContent='网络已隔离')</script>",
   "page.html": "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><link rel='stylesheet' href='style.css'><h1>HTML 预览成功</h1><img width='160' src='picture.png'><p id='state'>静态模式</p><button onclick=\"document.querySelector('#state').textContent='交互成功'\">测试交互</button>",
   "style.css": "body{font:24px system-ui;background:#e5f4ef;padding:20px;color:#126154}img{border:3px solid #126154}",
-})) await fs.writeFile(path.join(root, name), content);
+};
+const publicFiles = new Set([...Object.keys(previewFiles), "picture.png", "animation.gif", "slides.pptx"].map(name => "/ui/" + name));
+await fs.mkdir(path.join(root, "CV", "Docs"), { recursive: true });
+for (const [name, content] of Object.entries(previewFiles)) await fs.writeFile(path.join(root, name), content);
 await fs.copyFile(new URL("../../../docs/design/screenshots/light-home.png", import.meta.url), path.join(root, "picture.png"));
 await fs.copyFile(new URL("fixtures/preview.gif", import.meta.url), path.join(root, "animation.gif"));
 await fs.copyFile(new URL("fixtures/preview.pptx", import.meta.url), path.join(root, "slides.pptx"));
@@ -265,24 +339,64 @@ let fault = {};
 let forbiddenRequests = 0;
 let indexReads = 0;
 let healthReads = 0;
+let approvalWrites = 0;
+let stopWrites = 0;
+let mockApproval = null;
+const reviewRequest = {
+  id: "review", method: "item/commandExecution/requestApproval", threadId: "workspace-1-0",
+  turnId: "workspace-turn", itemId: "workspace-check", reason: "需要下载最新路网，更新离线地图。",
+  command: "npm run maps:update", cwd: "/ui/City Atlas", kind: "humanCommand", requestKey: "ui-review",
+  availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+  permissionDetails: [{ access: "network" }, { access: "write", targets: ["/ui/City Atlas/Maps"] },
+    { access: "deny", targets: ["[glob] **/.env"] }],
+};
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   if (url.pathname === "/fixture-control") {
     if (req.method === "POST") {
       let text = ""; for await (const chunk of req) text += chunk;
       const input = JSON.parse(text);
-      if (input.reset) { queue = makeQueue(); forbiddenRequests = 0; }
+      if (input.reset) {
+        queue = makeQueue(); forbiddenRequests = 0; approvalWrites = 0; stopWrites = 0;
+        mockApproval = input.approval ? reviewRequest : null;
+      }
       if (input.history) await updateHistory(input.history);
       if (input.goal) updateGoal(input.goal);
       if (input.readStates) await updateReadFixture(input.readStates);
       if (input.account) await switchAccount(input.account);
+      if (input.question) updateQuestion(input.question);
+      if (input.checkpoint) checkpoint(input.checkpoint);
       fault = input;
     }
     const snapshot = await queue.list("ui-CV");
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, healthReads, readWrites, stateQueries, items: snapshot.items })); return;
+    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, healthReads, readWrites, stateQueries, approvalWrites, stopWrites, questionWrites, correctAnswers, decisions, items: snapshot.items })); return;
   }
   if (url.pathname === "/forbidden-network") { forbiddenRequests++; res.end("forbidden"); return; }
+  if (req.method === "POST" && url.pathname === "/api/threads/ui-CV/stop") {
+    stopWrites++;
+    res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); return;
+  }
+  if (fault.approval && req.method === "GET" && url.pathname === "/api/approvals") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: mockApproval ? [mockApproval] : [] })); return;
+  }
+  if (fault.approval && req.method === "POST" && url.pathname === "/api/approvals/review/respond") {
+    let body = ""; for await (const chunk of req) body += chunk;
+    const input = JSON.parse(body);
+    approvalWrites++;
+    if (!mockApproval || mockApproval.requestKey !== input.requestKey || input.decision !== "accept") {
+      res.writeHead(409); res.end(); return;
+    }
+    if (fault.approval === "retry" && approvalWrites === 1) {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "暂时无法连接到审批服务。" })); return;
+    }
+    mockApproval = null;
+    if (fault.approval === "lost") { res.destroy(); return; }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, decision: input.decision })); return;
+  }
   if (req.method === "GET" && url.pathname === "/api/health") {
     healthReads++;
     if (fault.healthUnavailable) {
@@ -300,6 +414,12 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: "Read state temporarily unavailable" })); return;
   }
   if (req.method === "GET" && url.pathname.endsWith("/message-index")) indexReads++;
+  if ((req.method === "POST" && (/^\/api\/inputs\/26[12]\/respond$/.test(url.pathname)
+        || url.pathname === "/api/approvals/263/respond"))
+      || (req.method === "GET" && url.pathname === "/api/search/messages")) {
+    if (url.searchParams.get("q") === "south-loop") await new Promise(resolve => setTimeout(resolve, 1600));
+    return handle(req, res, url).catch(error => errorResponse(res, error));
+  }
   if ((req.method === "GET" && (/^\/api\/(projects|events|approvals|inputs|health|read-states)$/.test(url.pathname)
       || /^\/api\/threads\/[\da-f-]+(?:\/stream|\/goal|\/message-index|\/turns\/\w+)?$/.test(url.pathname)))
       || (req.method === "POST" && /^\/api\/threads\/[\da-f-]+\/(lease|read-state)$/.test(url.pathname))) {
@@ -324,7 +444,50 @@ const server = http.createServer(async (req, res) => {
     } catch (error) { errorResponse(res, error); }
     return;
   }
-  if (url.pathname !== "/api/file") { res.writeHead(404); res.end(); return; }
+  const requested = url.searchParams.get("path");
+  if (req.method === "GET" && url.pathname === "/api/files" && workspace.has(requested)) {
+    if (fault.failDirectoryOnce && requested === "/ui/CV/Docs") {
+      fault.failDirectoryOnce = false;
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "目录暂时不可用" })); return;
+    }
+    const entries = workspace.get(requested).map(name => {
+      const path = requested + "/" + name;
+      return workspace.has(path) ? { name, path, type: "directory" }
+        : { name, path, type: "file", size: Buffer.byteLength(previewFiles[path.slice(4)]) };
+    });
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ path: requested, entries })); return;
+  }
+  if (req.method === "GET" && url.pathname === "/api/review" && requested === "/ui/CV") {
+    const current = fault.longReview ? longPolicy : policy;
+    const lines = [
+      { kind: "context", lineNumber: 1, text: policy[0] },
+      { kind: "deletion", lineNumber: 2, text: "    let resumeDownloads = false" },
+      { kind: "addition", lineNumber: 2, text: policy[1] },
+      { kind: "context", lineNumber: 3, text: policy[2] },
+    ];
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ path: requested, base: "main", generatedAt: 1, files: [
+      { path: "CachePolicy.swift", status: "modified", binary: false, additions: 1, deletions: 1,
+        oldLineCount: current.length, newLineCount: current.length, lines,
+        newContentSHA256: hash("sha256", current.join("\n") + "\n") },
+    ] })); return;
+  }
+  if (req.method !== "GET" || url.pathname !== "/api/file") { res.writeHead(404); res.end(); return; }
+  if (requested === "/ui/CV/CachePolicy.swift" && fault.longReview) {
+    const content = longPolicy.slice();
+    if (fault.changeHiddenLineOnce) {
+      fault.changeHiddenLineOnce = false;
+      content[4] = "    // Rewritten after review";
+    }
+    res.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" });
+    res.end(content.join("\n") + "\n"); return;
+  }
+  const previewRoot = url.searchParams.get("previewRoot");
+  if (!publicFiles.has(requested) || (previewRoot !== null && previewRoot !== "/ui" && !workspace.has(previewRoot))) {
+    res.writeHead(403); res.end(); return;
+  }
   if (fault.failHTMLResource && url.searchParams.get("path") === "/ui/retry.html" && url.searchParams.has("previewRoot")) {
     fault.failHTMLResource = false;
     res.writeHead(503, { "content-type": "application/json" }); res.end(JSON.stringify({ error: "模拟文件请求失败" })); return;

@@ -291,8 +291,45 @@ final class AppViewModel: ObservableObject {
     @Published var attachedFiles: [RemoteFileEntry] = [] {
         didSet { if oldValue != attachedFiles { composerDraft.saveFiles(attachedFiles) } }
     }
-    @Published var pendingApprovals: [ApprovalRequest] = [] { didSet { scheduleTaskSnapshot() } }
-    @Published var pendingInputs: [InputRequest] = [] { didSet { scheduleTaskSnapshot() } }
+    @Published private(set) var approvalFailures: [String: String] = [:]
+    @Published var pendingApprovals: [ApprovalRequest] = [] {
+        didSet {
+            // An RPC id may be reused. Keep a failure only for the exact unanswered request.
+            for previous in oldValue where approvalFailures[previous.id] != nil && !pendingApprovals.contains(previous) {
+                approvalFailures[previous.id] = nil
+            }
+            scheduleTaskSnapshot()
+        }
+    }
+    // Volatile only. A new key, changed request or host must retire the previous draft.
+    struct QuestionDraft {
+        var values: [String: String] = [:]
+        var options: [String: String] = [:]
+    }
+    private var questionDrafts: [String: QuestionDraft] = [:]
+
+    func questionDraft(for input: InputRequest) -> QuestionDraft {
+        guard input.isQuestion, input.canRespond, let key = input.requestKey,
+              pendingInputs.contains(input) else { return QuestionDraft() }
+        return questionDrafts[key] ?? QuestionDraft()
+    }
+
+    func keepQuestionDraft(_ draft: QuestionDraft, for input: InputRequest) {
+        guard input.isQuestion, input.canRespond, let key = input.requestKey, pendingInputs.contains(input),
+              let questions = input.questions else { return }
+        let allowed = Set(questions.compactMap { $0.isSecret == true ? nil : $0.id })
+        questionDrafts[key] = QuestionDraft(values: draft.values.filter { allowed.contains($0.key) },
+                                            options: draft.options.filter { allowed.contains($0.key) })
+    }
+
+    @Published var pendingInputs: [InputRequest] = [] {
+        didSet {
+            for old in oldValue where !pendingInputs.contains(old) {
+                if let key = old.requestKey { questionDrafts[key] = nil }
+            }
+            scheduleTaskSnapshot()
+        }
+    }
     @Published private(set) var resolvingTask: UUID?
     private var taskSyncTime: Date?
     private var taskSnapshotScheduled = false
@@ -650,7 +687,7 @@ final class AppViewModel: ObservableObject {
         guard selectedThreadID != nil else { return false }
         return (selectedThreadSnapshot ?? latestDetail?.thread)?.workStatus(requests: []) == .pending
             || pendingApprovals.contains { ownsRequest(for: $0.threadId) }
-            || visibleInput != nil
+            || visibleInput?.blocksTask == true
     }
     var selectedModel: CodexModel? {
         models.first { $0.agentProvider == selectedAgentProvider && $0.identifier == selectedModelID }
@@ -690,7 +727,14 @@ final class AppViewModel: ObservableObject {
         return (selectedThreadSnapshot ?? selectedThread)?.descendant(withID: threadID)
     }
 
-    var visibleInput: InputRequest? { pendingInputs.first { ownsRequest(for: $0.threadId) } }
+    var visibleInputs: [InputRequest] { pendingInputs.filter { ownsRequest(for: $0.threadId) } }
+    var visibleInput: InputRequest? {
+        let inputs = visibleInputs
+        return inputs.first(where: \.blocksTask) ?? inputs.first
+    }
+    var waitingThreadIDs: Set<String> {
+        Set(pendingApprovals.compactMap(\.threadId) + pendingInputs.compactMap(\.waitingThreadID))
+    }
     var visibleApprovals: [ApprovalRequest] {
         pendingApprovals.filter { ownsRequest(for: $0.threadId) }
             .sorted { left, right in
@@ -716,7 +760,7 @@ final class AppViewModel: ObservableObject {
         return ["inprogress", "in_progress", "active", "running"].contains(status)
     }
 
-    private var currentTurnID: String? {
+    var currentTurnID: String? {
         guard active, let selectedThreadID else { return nil }
         if liveRunning, let current = activeTurnNotificationKeys[selectedThreadID] { return current }
         if let turn = (searchReturnDetail ?? detail)?.turns.last,
@@ -772,10 +816,15 @@ final class AppViewModel: ObservableObject {
     private func persistedRows(_ items: [TurnItem], turnID: String) -> [ChatMessage?] {
         let old = timelineByTurn[turnID]
         if let old, old.items == items { return old.rows }
-        return items.enumerated().map { index, item in
+        var inputs: [Int] = []
+        var rows = items.enumerated().map { index, item in
+            if item.type == "userMessage" { inputs.append(index) }
             if let old, index < old.items.count, old.items[index] == item { return old.rows[index] }
             return timelineMessage(from: item, turnID: turnID, fallbackIndex: index)
         }
+        // Appending or withdrawing a steer changes whether the first input can be edited.
+        for index in inputs { rows[index]?.sharesTurnWithAnotherInput = inputs.count > 1 }
+        return rows
     }
 
     private func liveIndex(_ id: String, turnID: String?) -> Int? {
@@ -2443,7 +2492,10 @@ final class AppViewModel: ObservableObject {
         app.recordRunningTurn("current", for: "source")
         let steerReply = Data(#"{"turnId":"current"}"#.utf8)
         app.uiSubmitResult = Task { try await Task.sleep(for: .milliseconds(80)); return steerReply }
-        let steer = Task { await app.sendDraftAsSteer() }
+        await app.sendDraftAsSteer(expectedTurnID: "previous")
+        precondition(app.draft == "  keep this  " && app.attachedFiles == [image] && !app.isBusy,
+                     "An open menu must not steer a replacement turn")
+        let steer = Task { await app.sendDraftAsSteer(expectedTurnID: "current") }
         await Task.yield()
         precondition(app.draft.isEmpty && app.attachedFiles.isEmpty && app.pendingOutgoing?.attachments.count == 1)
         let receiptID = app.pendingOutgoing?.id
@@ -2467,7 +2519,7 @@ final class AppViewModel: ObservableObject {
         precondition(app.pendingSteerDraft == "steer again" && app.uiSubmittedBody?["files"] == nil)
         precondition(app.draft == "  keep this  " && app.attachedFiles == [image])
         app.uiSubmitResult = Task { Data(#"{"turnId":"different"}"#.utf8) }
-        await app.sendDraftAsSteer()
+        await app.sendDraftAsSteer(expectedTurnID: app.currentTurnID)
         precondition(app.pendingOutgoing?.executionStatus == "unconfirmed" && app.composerDraft.unresolved.count == 1)
         for json in ["{}", #"{"turn":{}}"#, #"{"turn":{"id":"  "}}"#] {
             precondition((try? JSONDecoder().decode(SendMessageResponse.self, from: Data(json.utf8))) == nil)
@@ -3146,6 +3198,16 @@ final class AppViewModel: ObservableObject {
         precondition(actions.approvalDestination(for: each, in: cachedProjects)?.0.id == "parent")
         precondition(actions.approvalDestination(for: actions.pendingApprovals[1], in: cachedProjects) == nil)
         precondition(each.allowsQuickResponse)
+        actions.approvalFailures[each.id] = "unknown"
+        let revisionBeforeReplay = actions.approvalEventRevision
+        actions.handleGlobalEvent(SSEEvent(id: nil, name: "approval/requested", data: try! JSONEncoder().encode(each)))
+        precondition(actions.approvalFailures[each.id] == "unknown" && actions.visibleApprovals == [each])
+        precondition(actions.approvalEventRevision == revisionBeforeReplay, "Replay must not interrupt a status check")
+        actions.pendingApprovals[0].requestKey = "replacement"
+        precondition(actions.approvalFailures[each.id] == nil)
+        each.requestKey = nil
+        precondition(each.decisions.isEmpty && !each.allowsQuickResponse)
+        each.requestKey = "latest"
         each.kind = "humanCommand"
         precondition(!each.supports(.acceptForSession) && !each.allowsQuickResponse)
         each.requestKey = nil
@@ -3170,6 +3232,35 @@ final class AppViewModel: ObservableObject {
         actions.handleGlobalEvent(SSEEvent(id: nil, name: "input/resolved",
             data: Data(#"{"id":"8","requestKey":"old"}"#.utf8)))
         precondition(actions.visibleInput?.requestKey == "new")
+        var optionalQuestion = actions.visibleInput!
+        optionalQuestion.requestKey = "optional"
+        optionalQuestion.isBlocking = false
+        let optionalEvent = SSEEvent(id: nil, name: "input/requested", data: try! JSONEncoder().encode(optionalQuestion))
+        actions.presentedInput = actions.visibleInput
+        actions.handleGlobalEvent(optionalEvent)
+        precondition(actions.presentedInput == nil && actions.visibleInputs == [optionalQuestion])
+        precondition(optionalQuestion.waitingThreadID == nil)
+        actions.presentedInput = optionalQuestion
+        actions.handleGlobalEvent(optionalEvent)
+        precondition(actions.presentedInput == optionalQuestion)
+        actions.handleGlobalEvent(SSEEvent(id: nil, name: "input/requested", data: Data(
+            #"{"id":"8","method":"tool/requestUserInput","threadId":"other","requestKey":"other"}"#.utf8)))
+        precondition(actions.presentedInput == nil && actions.visibleInput == nil)
+        let secret = try! JSONDecoder().decode(InputRequest.self, from: Data(
+            #"{"id":"1","method":"item/tool/requestUserInput","threadId":"nested","requestKey":"secret","questions":[{"id":"pin","header":"Code","question":"Code?","isSecret":true},{"id":"name","header":"Name","question":"Name?"}]}"#.utf8))
+        let ambiguousQuestion = try! JSONDecoder().decode(InputRequest.self, from: Data(
+            #"{"id":"2","method":"item/tool/requestUserInput","threadId":"nested","requestKey":"collision","questions":[{"id":"pin","header":"Code","question":"Code?","isSecret":true},{"id":"pin","header":"Name","question":"Name?"}]}"#.utf8))
+        actions.pendingInputs = [ambiguousQuestion]
+        actions.keepQuestionDraft(.init(values: ["pin": "dummy"]), for: ambiguousQuestion)
+        precondition(!ambiguousQuestion.canRespond && actions.questionDraft(for: ambiguousQuestion).values.isEmpty)
+        actions.pendingInputs = [secret]
+        actions.keepQuestionDraft(.init(values: ["pin": "dummy", "name": "example"], options: ["pin": "private"]), for: secret)
+        precondition(actions.questionDraft(for: secret).values == ["name": "example"])
+        precondition(actions.questionDraft(for: secret).options.isEmpty)
+        actions.pendingInputs = []
+        actions.pendingInputs = [secret]
+        precondition(actions.questionDraft(for: secret).values.isEmpty)
+        actions.pendingInputs = []
         actions.selectedThreadID = "other"
         precondition(actions.visibleInput == nil && actions.visibleApprovals.map(\.id) == ["8"])
         let protectedKeys = ["cloudex.draft", "cloudex.pendingSteerDraft", "cloudex.agentProvider", "cloudex.serverURL", "cloudex.lanServerURL", "cloudex.tailscaleServerURL", "cloudex.connectionMode", "cloudex.authToken", "cloudex.serverProfiles", ChatDetailPreferences.storageKey]
@@ -3360,7 +3451,7 @@ final class AppViewModel: ObservableObject {
         outbox.uiSubmitResult = Task { throw URLError(.cannotConnectToHost) }
         await outbox.send()
         outbox.recordRunningTurn("active", for: "queue-a")
-        await outbox.sendDraftAsSteer()
+        await outbox.sendDraftAsSteer(expectedTurnID: outbox.currentTurnID)
         outbox.queueSteerDraft()
         precondition(outbox.uiSubmittedBody == nil && outbox.localQueueDrafts(queueKey).map(\.id) == [ack.id],
                      "Reviewing a restored message must never submit another turn or enqueue it under a new ID")
@@ -3875,6 +3966,7 @@ final class AppViewModel: ObservableObject {
         // A test run must never reuse a device's paired computer or its token.
         let usesPreview = ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture")
             || ProcessInfo.processInfo.arguments.contains("--ui-preview-fixture")
+            || ProcessInfo.processInfo.arguments.contains("--ui-approval-fixture")
         serverURL = usesPreview ? "http://127.0.0.1:18089" : ""
         lanServerURL = ""
         tailscaleServerURL = serverURL
@@ -3906,11 +3998,18 @@ final class AppViewModel: ObservableObject {
                           cwd: "/ui/\(name)", status: nil, model: nil, createdAt: nil,
                           updatedAt: nil, usage: nil, provider: "codex")
             if name == "CV", ProcessInfo.processInfo.arguments.contains("--ui-subagents-fixture") {
+                let agentTasks = [
+                    "research": "模拟网络中断，确认能否从上次读取的位置继续。",
+                    "nested": "比对恢复前后的消息序号。",
+                    "review": "恢复断网前保留的草稿和附件。",
+                    "audit": "检查历史消息有没有重复或缺失。",
+                    "stop": "测试局域网与 VPN 之间的切换。"
+                ]
                 func agent(_ key: String, _ title: String, _ activity: String, parent: String = "ui-CV", children: [CloudexThread] = []) -> CloudexThread {
-                    CloudexThread(id: "ui-agent-\(key)", name: title, preview: "检查 \(title) 的状态与详细过程",
+                    CloudexThread(id: "ui-agent-\(key)", name: title, preview: agentTasks[key],
                         cwd: "/ui/CV", status: ThreadStatus(type: activity == "active" ? "active" : "idle", activeFlags: []),
                         model: nil, createdAt: nil, updatedAt: nil, usage: nil, provider: "codex",
-                        parentThreadId: parent, agentNickname: title, agentRole: "worker", agentStatus: activity,
+                        parentThreadId: parent, agentNickname: title, agentRole: key == "nested" ? "worker" : nil, agentStatus: activity,
                         threadSource: "subagent", canAcceptDirectInput: false, subagents: children)
                 }
                 root.subagents = [agent("research", "探索", "active", children: [agent("nested", "资料整理", "completed", parent: "ui-agent-research")]),
@@ -4006,7 +4105,7 @@ final class AppViewModel: ObservableObject {
         var turns: [[String: Any]] = (0..<(scrollingFixture ? 36 : 6)).map { index -> [String: Any] in
             let items: [[String: Any]] = [
                 ["type": "userMessage", "id": "ui-user-\(index)", "content": [["type": "text", "text": "检查第 \(index + 1) 轮消息"]]],
-                ["type": "agentMessage", "id": "ui-answer-\(index)", "text": "这是用于检查布局的回复。\n\n**重点**：输入框增长时，聊天区域需要跟着缩小，文字不能穿过工具栏。\n\n附件、语音、模型和访问模式在同一行，长输入只在输入框内部滚动。" + (scrollingFixture ? "\n\n第 \(index) 轮 **Markdown**，`inline code` 与 [链接](https://example.com)。\n\n- 项目一\n- 项目二\n\n> 引用文本\n\n```swift\nlet count = \(index)\nprint(count)\n```\n\n| 列一 | 列二 |\n| --- | --- |\n| 内容 | 更多内容 |" : "")]
+                ["type": "agentMessage", "id": "ui-answer-\(index)", "text": "这是用于检查布局的回复。\n\n**重点**：输入框增长时，聊天区域需要跟着缩小，文字不能穿过工具栏。\n\n工具栏放不下时会换行。继续输入多行文字时，草稿可以在输入框里滚动。" + (scrollingFixture ? "\n\n第 \(index) 轮 **Markdown**，`inline code` 与 [链接](https://example.com)。\n\n- 项目一\n- 项目二\n\n> 引用文本\n\n```swift\nlet count = \(index)\nprint(count)\n```\n\n| 列一 | 列二 |\n| --- | --- |\n| 内容 | 更多内容 |" : "")]
             ]
             return ["id": "ui-turn-\(index)", "status": "completed", "items": items]
         }
@@ -4083,7 +4182,7 @@ final class AppViewModel: ObservableObject {
                 answer = "可以。恢复连接后，页面会从上次读到的位置继续。\n\n**有两种情况**\n\n- 短暂断网时，只补回漏掉的内容。\n- 如果电脑上的服务重启了，就重新读取最近的对话。\n\n正在输入的草稿会留在输入框里。"
             case "workspace-0-1":
                 question = "看很长的对话时，能不能让滚动更顺一些？"
-                answer = "长对话现在会先显示最近的消息。\n\n**向上翻阅时**\n\n- 旧消息分批加载，阅读位置保持不变。\n- 回复还在生成时，只刷新有变化的行。\n\n点右下角的向下箭头，就能回到最新回复。"
+                answer = "长对话现在会先显示最近的消息。\n\n**向上翻阅时**\n\n- 旧消息分批加载，阅读位置保持不变。\n- 回复还在生成时，只刷新有变化的行。\n\n点底部的「回到最新」，就能接着读回复。"
             case "workspace-1-0":
                 question = "帮我更新离线地图资源，保留之前收藏的路线。"
                 answer = "已备份收藏的路线。下载新版路网需要你确认。"
@@ -4122,7 +4221,9 @@ final class AppViewModel: ObservableObject {
         }
         await renderPreparationTask?.value
         conversationLoadState = .ready
-        if ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture") { liveRunning = true }
+        if ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture") {
+            recordRunningTurn("queue-turn", for: thread.id)
+        }
     }
 
     func completeUISubagentFixture() {
@@ -4698,7 +4799,7 @@ final class AppViewModel: ObservableObject {
             async let inputs: InputsResponse? = try? api.get("/api/inputs", timeout: 3)
             let projectData = projects.data
             let reviewIDs = await approvals?.data.compactMap(\.threadId) ?? []
-            let inputIDs = await inputs?.data.compactMap(\.threadId) ?? []
+            let inputIDs = await inputs?.data.compactMap(\.waitingThreadID) ?? []
             let requests = Set(reviewIDs + inputIDs)
             return ServerOverview(id: profile.id, isOnline: true,
                 work: CurrentWork(projects: projectData, requests: requests, selected: nil), projects: projectData)
@@ -4769,10 +4870,15 @@ final class AppViewModel: ObservableObject {
         async let inputs: InputsResponse? = try? api.get("/api/inputs", timeout: 3)
         if let response = await approvals, generation == connectionGeneration, scope == directoryScope,
            api.serverURL == serverURL, approvalRevision == approvalEventRevision,
-           pendingApprovals != response.data { pendingApprovals = response.data }
+           pendingApprovals != response.data {
+            // A status read that started before this newer snapshot must not replace it.
+            approvalEventRevision += 1
+            pendingApprovals = response.data
+        }
         if let response = await inputs, generation == connectionGeneration, scope == directoryScope,
            api.serverURL == serverURL, inputRevision == inputEventRevision,
            pendingInputs != response.data {
+            inputEventRevision += 1
             pendingInputs = response.data
             if let presentedInput, !response.data.contains(presentedInput) { self.presentedInput = nil }
         }
@@ -4837,7 +4943,9 @@ final class AppViewModel: ObservableObject {
         let switchingThread = selectedThreadID != thread.id
         selectedThreadID = thread.id
         pendingOutgoing = pendingMessage
-        presentedInput = pendingInputs.first { $0.threadId == thread.id && !isReadOnlyViewer && !thread.isSubagent }
+        presentedInput = pendingInputs.first {
+            $0.blocksTask && $0.threadId == thread.id && !isReadOnlyViewer && !thread.isSubagent
+        }
         selectedAgentProvider = thread.agentProvider
         if !isReadOnlyViewer { UserDefaults.standard.set(selectedAgentProvider.rawValue, forKey: "cloudex.agentProvider") }
         isCreatingNew = false
@@ -5834,8 +5942,12 @@ final class AppViewModel: ObservableObject {
         if composerDraft.queueReview != nil { composerDraft.setQueueReview(nil) }
     }
 
-    func sendDraftAsSteer() async {
-        guard active, selectedAgentProvider == .codex else { return }
+    func sendDraftAsSteer(expectedTurnID: String?) async {
+        guard selectedAgentProvider == .codex else { return }
+        guard active, expectedTurnID == currentTurnID else {
+            localError = cloudexLocalized("任务已经切换，引导内容已保留")
+            return
+        }
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachedFiles.isEmpty else { return }
         _ = await submitPrompt(draft, steering: true)
     }
@@ -6110,7 +6222,7 @@ final class AppViewModel: ObservableObject {
 
     func canEditUserMessage(_ message: ChatMessage) -> Bool {
         guard !isReadOnlyConversation, selectedAgentProvider == .codex,
-              message.role == .user, !message.id.hasPrefix("outgoing-"),
+              message.role == .user, !message.sharesTurnWithAnotherInput, !message.id.hasPrefix("outgoing-"),
               let turnID = message.sourceTurnID, selectedThreadID != nil,
               let turn = detail?.turns.first(where: { $0.id == turnID }) else { return false }
         // Forking before a turn also excludes every steer inside that turn.
@@ -6820,8 +6932,29 @@ final class AppViewModel: ObservableObject {
     }
 
     private var respondingApprovals: Set<String> = []
+    // A response can be lost after the host has already acted. Reconcile with a read,
+    // never replay the decision or transfer it to a replacement request.
+    func recheckApproval(_ request: ApprovalRequest) async {
+        guard ownsRequest(for: request.threadId), pendingApprovals.contains(request),
+              approvalFailures[request.id] != nil else { return }
+        let generation = connectionGeneration
+        let revision = approvalEventRevision
+        do {
+            let result: ApprovalsResponse = try await routedGet("/api/approvals")
+            guard generation == connectionGeneration, revision == approvalEventRevision,
+                  pendingApprovals.contains(request) else { return }
+            approvalEventRevision += 1
+            pendingApprovals = result.data
+            if pendingApprovals.contains(request) { approvalFailures[request.id] = nil }
+        } catch {
+            guard generation == connectionGeneration, pendingApprovals.contains(request) else { return }
+            approvalFailures[request.id] = cloudexLocalized("核对失败。%@", error.localizedDescription)
+        }
+    }
+
     func respondToApproval(_ approval: ApprovalRequest, decision: ApprovalDecision, fromNotification: Bool = false) async {
         guard !isReadOnlyConversation, pendingApprovals.contains(approval),
+              approvalFailures[approval.id] == nil,
               fromNotification ? approval.allowsQuickResponse : ownsRequest(for: approval.threadId) else { return }
         guard approval.supports(decision) else {
             status = cloudexLocalized("当前审批不支持这个选项")
@@ -6834,7 +6967,8 @@ final class AppViewModel: ObservableObject {
         do {
             var response = ["decision": decision.rawValue]
             response["requestKey"] = approval.requestKey
-            let _: ApprovalResponse = try await client.post(client.approvalPath(approval.id), json: response)
+            let result: DecisionResponse = try await client.post(client.approvalPath(approval.id), json: response)
+            guard result.ok else { throw APIClientError.invalidResponse }
             guard generation == connectionGeneration, pendingApprovals.contains(approval) else { return }
             approvalEventRevision += 1
             pendingApprovals.removeAll { $0 == approval }
@@ -6849,13 +6983,16 @@ final class AppViewModel: ObservableObject {
         } catch {
             guard generation == connectionGeneration, pendingApprovals.contains(approval) else { return }
             if let apiError = error as? APIClientError,
-               case let .server(status, _) = apiError,
-               status == 409 {
+               case .server(409, _) = apiError {
                 approvalEventRevision += 1
                 pendingApprovals.removeAll { $0 == approval }
+                status = cloudexLocalized("审批失败：%@", error.localizedDescription)
+                if ownsRequest(for: approval.threadId) { localError = status }
+                return
             }
-            status = cloudexLocalized("审批失败：%@", error.localizedDescription)
-            if ownsRequest(for: approval.threadId) { localError = status }
+            status = cloudexLocalized("尚未确认审批结果。%@", error.localizedDescription)
+            approvalFailures[approval.id] = status
+            CloudexAppDelegate.notifications.removeApproval(approval.id)
         }
     }
 
@@ -7032,8 +7169,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private var currentWork: CurrentWork {
-        let requests = Set(pendingApprovals.compactMap(\.threadId) + pendingInputs.compactMap(\.threadId))
-        return CurrentWork(projects: projects, requests: requests, selected: selectedThreadID)
+        CurrentWork(projects: projects, requests: waitingThreadIDs, selected: selectedThreadID)
     }
 
     private func updateCurrentTaskSnapshot() {
@@ -7164,7 +7300,6 @@ final class AppViewModel: ObservableObject {
             return
         }
         if isReadOnlyViewer && (event.name.hasPrefix("approval/") || event.name.hasPrefix("input/") || event.name == "queue/changed") { return }
-        if event.name.hasPrefix("approval/") { approvalEventRevision += 1 }
         if event.name.hasPrefix("input/") { inputEventRevision += 1 }
         if event.name == "queue/changed",
            let object = (try? JSONSerialization.jsonObject(with: event.data)) as? [String: Any],
@@ -7175,9 +7310,14 @@ final class AppViewModel: ObservableObject {
         }
         if event.name == "input/requested",
            let input = try? JSONDecoder().decode(InputRequest.self, from: event.data) {
-            pendingInputs.removeAll { $0.id == input.id }
-            pendingInputs.append(input)
-            if ownsRequest(for: input.threadId), presentedInput == nil || presentedInput?.id == input.id { presentedInput = input }
+            // A replay must not reopen a question the user set aside. A replacement
+            // may belong to another thread even when it has the same RPC id.
+            guard !pendingInputs.contains(input) else { return }
+            pendingInputs = pendingInputs.filter { $0.id != input.id } + [input]
+            if presentedInput?.id == input.id { presentedInput = nil }
+            if input.blocksTask && presentedInput == nil && ownsRequest(for: input.threadId) {
+                presentedInput = input
+            }
             return
         }
         if event.name == "input/resolved",
@@ -7190,8 +7330,13 @@ final class AppViewModel: ObservableObject {
         }
         if event.name == "approval/requested",
            let approval = try? JSONDecoder().decode(ApprovalRequest.self, from: event.data) {
-            pendingApprovals.removeAll { $0.id == approval.id }
-            pendingApprovals.append(approval)
+            // Reconnect replays pending requests. Do not turn a lost receipt into a second decision.
+            if pendingApprovals.contains(approval) {
+                if approvalFailures[approval.id] != nil { return }
+            } else {
+                approvalEventRevision += 1
+                pendingApprovals = pendingApprovals.filter { $0.id != approval.id } + [approval]
+            }
             guard !isReadOnlyViewer else { return }
             // Auto-review is performed by Codex. A request reaching the
             // phone still needs a human decision, even after a mode change.
@@ -7203,6 +7348,7 @@ final class AppViewModel: ObservableObject {
            let resolved = try? JSONDecoder().decode(ApprovalResolvedEvent.self, from: event.data) {
             if let key = resolved.requestKey ?? resolved.approval?.requestKey,
                pendingApprovals.contains(where: { $0.id == resolved.id && $0.requestKey != key }) { return }
+            approvalEventRevision += 1
             let approval = resolved.approval ?? pendingApprovals.first { $0.id == resolved.id }
             let threadID = resolved.threadId ?? approval?.threadId
             if let rawDecision = resolved.decision,
@@ -7231,16 +7377,22 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    private var respondingInputs: Set<String> = []
+
     func respondToInput(_ input: InputRequest, response: [String: Any]) async throws {
         guard ownsRequest(for: input.threadId), pendingInputs.contains(input) else { throw CancellationError() }
+        guard input.canRespond, let key = input.requestKey else { throw APIClientError.invalidResponse }
+        guard respondingInputs.insert(key).inserted else { throw CancellationError() }
+        defer { respondingInputs.remove(key) }
         let generation = connectionGeneration
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/")
         let encoded = input.id.addingPercentEncoding(withAllowedCharacters: allowed) ?? input.id
         var payload = response
-        payload["requestKey"] = input.requestKey
-        let _: EmptyResponse = try await client.post("/api/inputs/\(encoded)/respond", json: payload)
-        guard generation == connectionGeneration else { return }
+        payload["requestKey"] = key
+        let result: DecisionResponse = try await client.post("/api/inputs/\(encoded)/respond", json: payload)
+        guard result.ok else { throw APIClientError.invalidResponse }
+        guard generation == connectionGeneration, pendingInputs.contains(input) else { return }
         inputEventRevision += 1
         pendingInputs.removeAll { $0 == input }
         if presentedInput == input { presentedInput = nil }

@@ -69,7 +69,7 @@
 "退出搜索" = "Exit Search";
 "有项目" = "Projects";
 "没有项目" = "No Projects";
-"无项目" = "Conversations";
+"无项目" = "No Project";
 "没有对话" = "No Conversations";
 "项目与对话" = "Projects and Conversations";
 "项目不存在" = "Project Not Found";
@@ -129,6 +129,9 @@
 "查看本轮 Token 使用量" = "View Token Usage for This Turn";
 "上传文件" = "Upload File";
 "停止任务" = "Stop Task";
+"排队" = "Queue";
+"发送方式" = "Send Options";
+"管理排队消息" = "Queued Message Actions";
 "等待发送" = "Waiting to Send";
 "发送消息" = "Send Message";
 "本轮对话" = "This Turn";
@@ -143,7 +146,7 @@
 "从这里分叉对话" = "Fork Conversation Here";
 "允许" = "Allow";
 "本会话允许" = "Allow for Session";
-"禁止" = "Deny";
+"拒绝本次" = "Deny once";
 "取消任务" = "Cancel Task";
 "页面" = "Page";
 "文件" = "Files";
@@ -201,6 +204,7 @@
 "分" = "m";
 "小时" = "h";
 "收起查看过程" = "Collapse Activity";
+"回到最新" = "Latest";
 "滚动到最新消息" = "Scroll to Latest Message";
 "打开侧边面板页面" = "Open Side Panel Page";
 "返回三栏视图" = "Return to Three-Column View";
@@ -523,7 +527,7 @@
 "验证当前任务" = "Verify the current task";
 "初始化项目配置" = "Initialize project settings";
 "连接凭据无效，请在设置中检查访问令牌。" = "Invalid credentials. Check your access token in Settings.";
-"请在电脑端查看待处理请求。" = "Check pending requests on your computer.";
+"请在电脑端核对任务状态。" = "Check the task status on your computer.";
 "未能导入分享内容，请重新选择目标对话。" = "Couldn’t import the shared content. Choose the destination conversation again.";
 "重新加载" = "Reload";
 "服务器已移除" = "Server removed";
@@ -689,3 +693,21 @@
 "对话有新变化。请核对最新的未读标记，再决定是否更改。" = "This conversation changed. Check the latest read status before making another change.";
 "未能确认更改。请刷新列表核对未读标记。" = "Couldn’t confirm the change. Refresh the list to check the read status.";
 "未读标记可能已过期，点此刷新" = "Read status may be out of date. Tap to refresh.";
+"手动审批" = "Manual review";
+"执行模式（下轮生效）" = "Execution mode for the next turn";
+"停止本轮" = "Stop turn";
+"核对失败。%@" = "Couldn’t check the request. %@";
+"尚未确认审批结果。%@" = "Couldn’t confirm the approval result. %@";
+"核对请求" = "Check request";
+"连接设置" = "Connection settings";
+"只查询审批状态，不会再次提交。" = "Checks the approval status without resubmitting.";
+"取消状态筛选" = "Clear the status filter";
+"最近一次健康检查" = "Last health check";
+"展开 %lld 行（共隐藏 %lld 行）" = "Show %lld of %lld hidden lines";
+"文件已变化，请刷新审阅后重试。" = "This file changed. Refresh the review and try again.";
+"这项请求已不在待审批列表中" = "This request is no longer pending";
+"没有再次提交。请在电脑端核对执行结果。" = "Nothing was resubmitted. Check the result on your computer.";
+"请核对任务状态" = "Check task status";
+"可稍后回答" = "Answer later";
+"请在电脑端回答此问题。" = "Answer this question on your computer.";
+"选取附件不会更改对话的工作目录。" = "Choosing a file keeps the conversation’s working directory unchanged.";

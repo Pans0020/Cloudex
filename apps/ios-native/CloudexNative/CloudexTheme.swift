@@ -4,6 +4,12 @@ import UIKit
 // Shared semantic colours also drive UIKit's chat canvas. Scrolling rows use
 // translucent fills; live glass is reserved for the small, fixed controls.
 enum CloudexTheme {
+    static let edge: CGFloat = 16
+    static let inset: CGFloat = 16
+    static let panelRadius: CGFloat = 22
+    static let iconSize: CGFloat = 36
+    static let actionSize: CGFloat = 44
+
     static let canvasUI = adaptive(light: (0.993, 0.995, 0.991), dark: (0.066, 0.077, 0.081))
     static let canvas = Color(canvasUI)
     static let homeCanvas = Color(adaptive(light: (0.946, 0.957, 0.953), dark: (0.055, 0.067, 0.071)))
@@ -14,6 +20,8 @@ enum CloudexTheme {
     static let accent = Color(adaptive(light: (0.08, 0.40, 0.37), dark: (0.49, 0.83, 0.77)))
     static let userBubble = Color(adaptive(light: (0.89, 0.95, 0.93), dark: (0.12, 0.23, 0.22)))
     static let line = Color(adaptive(light: (0.75, 0.80, 0.78), dark: (0.29, 0.36, 0.36)))
+    static let quietFill = Color(adaptive(light: (0.945, 0.957, 0.953), dark: (0.125, 0.145, 0.15)))
+    static let selectedFill = Color(adaptive(light: (0.906, 0.951, 0.941), dark: (0.108, 0.205, 0.195)))
     static let onAction = Color(adaptive(light: (1, 1, 1), dark: (0.07, 0.09, 0.09)))
 
     private static func adaptive(light: (CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat)) -> UIColor {
@@ -21,6 +29,19 @@ enum CloudexTheme {
             let value = traits.userInterfaceStyle == .dark ? dark : light
             return UIColor(red: value.0, green: value.1, blue: value.2, alpha: 1)
         }
+    }
+}
+
+struct CloudexPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(!enabled ? 0.48 : configuration.isPressed ? 0.65 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: configuration.isPressed ? 0.08 : 0.14),
+                       value: configuration.isPressed)
     }
 }
 
@@ -33,15 +54,16 @@ private struct CloudexSurface: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
-            .background(CloudexTheme.surface.opacity(reduceTransparency ? 1 : 0.76), in: shape)
-            .background(selected ? CloudexTheme.accent.opacity(0.07) : .clear, in: shape)
-            .overlay(shape.strokeBorder(selected ? CloudexTheme.accent.opacity(0.42)
-                : CloudexTheme.line.opacity(contrast == .increased ? 0.9 : 0.45), lineWidth: contrast == .increased ? 1 : 0.7))
+            .background(selected ? CloudexTheme.selectedFill
+                : CloudexTheme.surface.opacity(reduceTransparency || contrast == .increased ? 1 : 0.82), in: shape)
+            .overlay(shape.strokeBorder(selected ? CloudexTheme.accent.opacity(contrast == .increased ? 1 : 0.42)
+                : CloudexTheme.line.opacity(contrast == .increased ? 1 : 0.36), lineWidth: contrast == .increased ? 1 : 0.7)
+                .allowsHitTesting(false))
     }
 }
 
 extension View {
-    func cloudexSurface(radius: CGFloat = 20, selected: Bool = false) -> some View {
+    func cloudexSurface(radius: CGFloat = CloudexTheme.panelRadius, selected: Bool = false) -> some View {
         modifier(CloudexSurface(radius: radius, selected: selected))
     }
 }
@@ -76,19 +98,23 @@ struct CloudexEmptyState: View {
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: symbol)
-                .font(.system(size: 28, weight: .light))
+                .font(.system(size: 30, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(CloudexTheme.accent)
-                .frame(width: 76, height: 76)
-                .cloudexSurface(radius: 25)
+                .frame(width: 68, height: 68)
+                .background(CloudexTheme.selectedFill, in: Circle())
                 .accessibilityHidden(true)
             VStack(spacing: 7) {
                 if !title.isEmpty { Text(cloudexLocalized(title)).font(.headline) }
-                Text(cloudexLocalized(detail))
-                    .font(title.isEmpty ? .body : .subheadline)
-                    .foregroundStyle(CloudexTheme.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !detail.isEmpty {
+                    Text(cloudexLocalized(detail))
+                        .font(title.isEmpty ? .body : .subheadline)
+                        .foregroundStyle(CloudexTheme.secondary)
+                        .lineSpacing(3)
+                }
             }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(28)
         .frame(maxWidth: 360)

@@ -436,6 +436,8 @@ function fileContentType(filePath) {
   })[extension] || "application/octet-stream";
 }
 
+const MAX_FILE_PREVIEW_BYTES = 50 * 1024 * 1024;
+
 async function sendFilePreview(res, candidate, previewRoot = null) {
   const { target: filePath } = await normalizeWorkspacePath(candidate);
   if (previewRoot) {
@@ -452,7 +454,7 @@ async function sendFilePreview(res, candidate, previewRoot = null) {
     error.status = 422;
     throw error;
   }
-  if (metadata.size > 50 * 1024 * 1024) {
+  if (metadata.size > MAX_FILE_PREVIEW_BYTES) {
     const error = new Error("File is too large to preview (maximum 50 MB)");
     error.status = 413;
     throw error;
@@ -1337,9 +1339,15 @@ function parseUnifiedDiff(value) {
 }
 
 function countTextLines(value) {
-  if (!value) return 0;
-  const normalized = value.replace(/\r\n/g, "\n");
-  return normalized.split("\n").length - (normalized.endsWith("\n") ? 1 : 0);
+  const lf = Buffer.isBuffer(value) ? 10 : "\n";
+  let count = 0;
+  for (let start = 0; start < value.length;) {
+    count++;
+    const end = value.indexOf(lf, start);
+    if (end < 0) break;
+    start = end + 1;
+  }
+  return count;
 }
 
 async function gitTextFileLineCount(gitRoot, base, relativePath) {
@@ -1348,12 +1356,16 @@ async function gitTextFileLineCount(gitRoot, base, relativePath) {
   return countTextLines(result.stdout);
 }
 
-async function workspaceTextFileLineCount(gitRoot, relativePath) {
+async function workspaceTextFileInfo(workspacePath, relativePath) {
   try {
-    const file = path.resolve(gitRoot, relativePath);
-    if (!(await fs.lstat(file)).isFile()) return null;
-    const value = await fs.readFile(file, "utf8");
-    return countTextLines(value);
+    const file = path.resolve(workspacePath, relativePath);
+    if (!isPathInside(workspacePath, file)) return null;
+    const metadata = await fs.lstat(file);
+    if (!metadata.isFile() || metadata.size > MAX_FILE_PREVIEW_BYTES) return null;
+    const target = await fs.realpath(file);
+    if (!isPathInside(workspacePath, target)) return null;
+    const bytes = await fs.readFile(target, { flag: syncFs.constants.O_RDONLY | syncFs.constants.O_NOFOLLOW });
+    return { lines: countTextLines(bytes), sha256: crypto.hash("sha256", bytes, "hex") };
   } catch {
     return null;
   }
@@ -1398,9 +1410,9 @@ async function projectReview(candidate) {
         ? await gitTextFileLineCount(gitRoot, base, record.oldPath || record.path)
         : 0)
       : await gitTextFileLineCount(gitRoot, base, record.oldPath || record.path);
-    const newLineCount = block.binary || record.status === "deleted"
+    const workingFile = block.binary || record.status === "deleted"
       ? null
-      : await workspaceTextFileLineCount(gitRoot, record.path);
+      : await workspaceTextFileInfo(workspacePath, displayPath);
     return {
       path: displayPath,
       status: record.status,
@@ -1408,7 +1420,8 @@ async function projectReview(candidate) {
       deletions,
       binary: block.binary,
       oldLineCount,
-      newLineCount,
+      newLineCount: workingFile?.lines ?? null,
+      newContentSHA256: workingFile?.sha256,
       lines: block.lines,
     };
   }));
@@ -2807,7 +2820,7 @@ export async function handle(req, res, url) {
     if (!pending) return json(res, 409, { error: "Input request is no longer pending" });
     const { input, rpcId } = pending;
     const response = await body(req);
-    if (pendingInputs.get(id) !== pending || (response.requestKey != null && response.requestKey !== input.requestKey)) {
+    if (pendingInputs.get(id) !== pending || response.requestKey !== input.requestKey) {
       return json(res, 409, { error: "Input request has changed" });
     }
     if (["item/tool/requestUserInput", "tool/requestUserInput"].includes(input.method)) {
@@ -2847,8 +2860,7 @@ export async function handle(req, res, url) {
     }
     const data = await body(req);
     const decision = String(data.decision || "");
-    if (pendingApprovals.get(id) !== pendingApproval || ((data.requestKey != null || pendingApproval.approval.kind === "humanCommand")
-        && data.requestKey !== pendingApproval.approval.requestKey)) {
+    if (pendingApprovals.get(id) !== pendingApproval || data.requestKey !== pendingApproval.approval.requestKey) {
       return json(res, 409, { error: "Approval request has changed" });
     }
     if (!pendingApproval.approval.availableDecisions.includes(decision)) {

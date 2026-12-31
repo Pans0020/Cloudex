@@ -71,7 +71,7 @@ private final class HomeUpdates: ObservableObject {
             model.$supportsCLIThreadUnarchive.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$archivesLocally.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$pendingApprovals.map { $0.compactMap(\.threadId) }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
-            model.$pendingInputs.map { $0.compactMap(\.threadId) }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$pendingInputs.map { $0.compactMap(\.waitingThreadID) }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$isRefreshing.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$isReadingProfiles.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$profileStorageError.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
@@ -242,6 +242,8 @@ struct CloudexRootView: View {
             }
         }
         .onChange(of: viewModel.selectedAgentProvider) { _, _ in
+            searchMatches = []
+            scheduleMessageSearch(searchQuery)
             directoryAction = nil
             conversationFilter = nil
             if usesIPadLayout { Task { await restoreIPadSelectionIfNeeded() } }
@@ -260,6 +262,7 @@ struct CloudexRootView: View {
         }
         .onChange(of: searchQuery) { _, query in
             if !query.isEmpty { conversationFilter = nil }
+            searchMatches = []
             scheduleMessageSearch(query)
         }
         .onReceive(viewModel.searchHistoryChanged) { threadID in
@@ -347,8 +350,7 @@ struct CloudexRootView: View {
         let projects = expanded ? allProjects : homeUpdates.projects(allProjects, pinned: viewModel.pinnedThreadIDs,
                                                                     query: query, matches: matchIDs)
         let pinned = expanded ? [] : pinnedConversations(in: allProjects, query: query, matches: matchIDs)
-        let requests = Set(viewModel.pendingApprovals.compactMap(\.threadId) + viewModel.pendingInputs.compactMap(\.threadId))
-        let activity = DirectoryActivity(projects: allProjects, requests: requests, draftIDs: homeUpdates.draftIDs,
+        let activity = DirectoryActivity(projects: allProjects, requests: viewModel.waitingThreadIDs, draftIDs: homeUpdates.draftIDs,
                                          states: viewModel.readStates.rows)
         let readScope = viewModel.readStates.available && viewModel.isConnected && viewModel.selectedAgentProvider == .codex
             && scenePhase == .active && !allProjects.isEmpty ? viewModel.directoryGeneration : nil
@@ -369,8 +371,10 @@ struct CloudexRootView: View {
 
             if !searching, !viewModel.serverProfiles.isEmpty, !viewModel.pendingShares.isEmpty {
                 Button { presentingSharedItem = viewModel.pendingShares.last } label: {
-                    Label("待分享 \(viewModel.pendingShares.count)", systemImage: "square.and.arrow.down")
+                    pendingShareLabel
                 }
+                .buttonStyle(CloudexPressStyle())
+                .workspaceRow()
             }
 
             if !recent.isEmpty {
@@ -384,8 +388,9 @@ struct CloudexRootView: View {
                             Button { viewModel.readStates.invalidate(immediate: true) } label: {
                                 Label("未读标记可能已过期，点此刷新", systemImage: "arrow.clockwise")
                                     .font(.footnote)
-                                    .frame(minHeight: 44)
+                                    .frame(minHeight: CloudexTheme.actionSize)
                             }
+                            .buttonStyle(CloudexPressStyle())
                             .foregroundStyle(CloudexTheme.attention)
                             .accessibilityIdentifier("refresh-read-states")
                             .listRowBackground(Color.clear)
@@ -402,11 +407,7 @@ struct CloudexRootView: View {
                         }
                     } else if visible.isEmpty { emptyFilter(filter) }
                     ForEach(visible) { entry in
-                        conversationButton(entry.thread, projectCWD: entry.projectCWD,
-                                           projectTitle: entry.project.displayName,
-                                           activity: activity)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 15, bottom: 4, trailing: 15))
-                            .listRowBackground(conversationBackground(entry.thread))
+                        conversationRow(entry, activity: activity, showProject: true)
                     }
                 } header: {
                     if !expanded { recentHeading("最近对话", expanded: false) }
@@ -416,15 +417,7 @@ struct CloudexRootView: View {
             if !pinned.isEmpty {
                 Section {
                     ForEach(pinned) { entry in
-                        VStack(alignment: .leading, spacing: 0) {
-                            conversationButton(entry.thread, projectCWD: entry.projectCWD,
-                                               projectTitle: entry.project.displayName,
-                                               activity: activity)
-                            ForEach(matches[entry.thread.id] ?? [], id: \.rowID) { match in
-                                searchMatchButton(match, thread: entry.thread, projectCWD: entry.projectCWD)
-                            }
-                        }
-                        .listRowBackground(conversationBackground(entry.thread))
+                        conversationRow(entry, activity: activity, showProject: true, matches: matches[entry.id] ?? [])
                     }
                 } header: {
                     if recent.isEmpty && !searching { recentHeading("置顶", expanded: false) }
@@ -432,34 +425,21 @@ struct CloudexRootView: View {
                 }
             }
 
-            ForEach(expanded ? [] : projects) { project in
+            if !expanded && !projects.isEmpty {
                 Section {
-                    projectHeader(project, status: activity)
-                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                        .listRowBackground(projectCardBackground(project, first: true, last: isProjectCollapsed(project)))
-                    if !isProjectCollapsed(project) {
-                        ForEach(project.threads) { thread in
-                            VStack(alignment: .leading, spacing: 0) {
-                                conversationButton(thread, projectCWD: project.isNoProjectLike ? nil : project.cwd,
-                                                   activity: activity)
-
-                                ForEach(matches[thread.id] ?? [], id: \.rowID) { match in
-                                    searchMatchButton(
-                                        match,
-                                        thread: thread,
-                                        projectCWD: project.isNoProjectLike ? nil : project.cwd
-                                    )
-                                }
+                    ForEach(projects) { project in
+                        let open = searching || expandedProjectIDs.contains(project.id)
+                        projectHeader(project, status: activity, expanded: open, searching: searching)
+                            .workspaceRow(tint: open ? 0.115 : 0)
+                        if open {
+                            ForEach(project.threads) { thread in
+                                conversationRow(.init(project: project, thread: thread), activity: activity,
+                                                showProject: false, matches: matches[thread.id] ?? [])
                             }
-                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                            .listRowBackground(projectCardBackground(project, last: thread.id == project.threads.last?.id,
-                                                                     selected: thread.id == viewModel.selectedThreadID))
                         }
                     }
                 } header: {
-                    if project.id == projects.first?.id {
-                        homeHeading("项目", count: projects.count)
-                    }
+                    homeHeading("项目", count: projects.count)
                 }
             }
 
@@ -476,8 +456,9 @@ struct CloudexRootView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .listSectionSpacing(10)
-        .contentMargins(.top, 6, for: .scrollContent)
+        .listSectionSpacing(12)
+        .contentMargins(.horizontal, CloudexTheme.edge, for: .scrollContent)
+        .contentMargins(.top, 8, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .background(CloudexTheme.homeCanvas)
         .refreshable { await viewModel.refresh() }
@@ -498,12 +479,6 @@ struct CloudexRootView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if canBrowse { conversationSearchBar(isWindowedIPad: windowed, bottomSafeArea: bottomSafeArea) }
         }
-    }
-
-    private func conversationBackground(_ thread: CloudexThread) -> some View {
-        CloudexTheme.surface.overlay(
-            CloudexTheme.accent.opacity(usesIPadLayout && iPadSelectedThreadRoute == thread.id ? 0.11 : 0)
-        )
     }
 
     private func recentConversations(in projects: [CloudexProject], activity: DirectoryActivity,
@@ -531,7 +506,7 @@ struct CloudexRootView: View {
     }
 
     private func recentHeading(_ title: String, expanded: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             if expanded {
                 HStack(spacing: 0) {
                     ViewThatFits(in: .horizontal) {
@@ -553,18 +528,25 @@ struct CloudexRootView: View {
                         conversationFilter = expanded ? nil : .all
                     }
                 } label: {
-                    Group {
+                    HStack(spacing: 4) {
                         if expanded && typeSize.isAccessibilitySize {
                             Image(systemName: "chevron.up").font(.body.weight(.semibold))
                         } else {
-                            Text(cloudexLocalized(expanded ? "收起" : "查看全部")).font(.subheadline.weight(.medium))
+                            Text(cloudexLocalized(expanded ? "收起" : "查看全部"))
+                                .font(.subheadline.weight(.medium))
+                            if !typeSize.isAccessibilitySize {
+                                Image(systemName: "chevron.down")
+                                    .rotationEffect(.degrees(expanded ? 180 : 0))
+                                    .font(.caption.weight(.semibold))
+                                    .accessibilityHidden(true)
+                            }
                         }
                     }
                     .foregroundStyle(CloudexTheme.accent)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: CloudexTheme.actionSize, minHeight: CloudexTheme.actionSize)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .accessibilityLabel(cloudexLocalized(expanded ? "收起" : "查看全部"))
                 .accessibilityIdentifier("recent-toggle")
             }
@@ -586,16 +568,22 @@ struct CloudexRootView: View {
                 HStack(spacing: 4) {
                     // Move the whole button to another row before splitting a short label.
                     Text(label).fixedSize(horizontal: !allowWrap, vertical: true)
-                    Text(loading ? "…" : String(count)).monospacedDigit().fixedSize()
+                    Text(loading ? "…" : String(count))
+                        .monospacedDigit()
+                        .foregroundStyle(active ? CloudexTheme.onAction : CloudexTheme.secondary)
+                        .fixedSize()
                 }
-                .font(.subheadline.weight(active ? .semibold : .medium))
+                .font(.subheadline.weight(.medium))
                 .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize)
                 .foregroundStyle(active ? CloudexTheme.onAction : Color.primary)
-                .background(active ? CloudexTheme.accent : CloudexTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+                .background(active ? CloudexTheme.accent : .clear,
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .contentShape(Rectangle())
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CloudexPressStyle())
             .disabled(loading)
             .accessibilityLabel(label)
             .accessibilityValue(loading ? cloudexLocalized("正在加载") : String(count))
@@ -603,7 +591,7 @@ struct CloudexRootView: View {
             .accessibilityIdentifier("recent-filter-\(filter.rawValue)")
         }
         return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 choice(.all)
                 if showUnread { choice(.unread) }
                 choice(.pending)
@@ -611,17 +599,17 @@ struct CloudexRootView: View {
                 choice(.drafts)
             }
             if showUnread {
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) { choice(.all); choice(.unread); choice(.drafts) }
-                    HStack(spacing: 6) { choice(.pending); choice(.running) }
+                VStack(spacing: 4) {
+                    HStack(spacing: 4) { choice(.all); choice(.unread); choice(.drafts) }
+                    HStack(spacing: 4) { choice(.pending); choice(.running) }
                 }
             }
-            VStack(spacing: 6) {
-                HStack(spacing: 6) { choice(.all); choice(.pending) }
-                HStack(spacing: 6) { choice(.running); choice(.drafts) }
+            VStack(spacing: 4) {
+                HStack(spacing: 4) { choice(.all); choice(.pending) }
+                HStack(spacing: 4) { choice(.running); choice(.drafts) }
                 if showUnread { choice(.unread) }
             }
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 choice(.all, allowWrap: true)
                 if showUnread { choice(.unread, allowWrap: true) }
                 choice(.pending, allowWrap: true)
@@ -629,15 +617,18 @@ struct CloudexRootView: View {
                 choice(.drafts, allowWrap: true)
             }
         }
+        .padding(4)
+        .background(CloudexTheme.surface, in: RoundedRectangle(cornerRadius: CloudexTheme.panelRadius, style: .continuous))
+        .sensoryFeedback(.selection, trigger: selected)
     }
 
     private func emptyFilter(_ filter: ConversationFilter) -> some View {
         VStack(spacing: 8) {
             Text(cloudexLocalized(filter.emptyTitle)).font(.headline)
             Button { conversationFilter = .all } label: {
-                Text("显示全部对话").frame(minHeight: 44).contentShape(Rectangle())
+                Text("显示全部对话").frame(minHeight: CloudexTheme.actionSize).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CloudexPressStyle())
             .foregroundStyle(CloudexTheme.accent)
         }
         .frame(maxWidth: .infinity)
@@ -689,12 +680,12 @@ struct CloudexRootView: View {
     private var homeHeader: some View {
         let separateHost = usesIPadLayout || typeSize.isAccessibilitySize
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 9) {
+            HStack(spacing: 8) {
                 if let mark = UIImage(named: "CloudexNotificationIcon.png") {
                     Image(uiImage: mark)
                         .renderingMode(.original)
                         .resizable()
-                        .frame(width: 36, height: 36)
+                        .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .accessibilityHidden(true)
                 }
@@ -710,10 +701,10 @@ struct CloudexRootView: View {
                 Button { showingSettings = true } label: {
                     Image(systemName: "gearshape")
                         .font(.system(size: 20, weight: .medium))
-                        .frame(width: 44, height: 44)
+                        .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .liquidGlass(in: Circle(), interactive: true)
                 .accessibilityLabel("打开设置")
             }
@@ -725,6 +716,7 @@ struct CloudexRootView: View {
 
     private var hostControl: some View {
         serverMenu
+            .buttonStyle(CloudexPressStyle())
             .foregroundStyle(viewModel.isConnected ? CloudexTheme.accent : CloudexTheme.attention)
             .liquidGlass(in: Capsule(), interactive: true, tint: CloudexTheme.accent.opacity(0.035))
     }
@@ -830,17 +822,35 @@ struct CloudexRootView: View {
         }
     }
 
-    @ViewBuilder
+    private var pendingShareLabel: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "square.and.arrow.down")
+                .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
+                .accessibilityHidden(true)
+            Text("待分享 \(viewModel.pendingShares.count)")
+                .font(.body.weight(.medium))
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.forward")
+                .font(.footnote.weight(.semibold))
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(CloudexTheme.accent)
+        .padding(.horizontal, CloudexTheme.inset)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+    }
+
     private var serverOverviewSection: some View {
-        if !viewModel.serverProfiles.isEmpty {
-        Section("主机") {
-            if !viewModel.pendingShares.isEmpty {
+        Section {
+            if !viewModel.serverProfiles.isEmpty && !viewModel.pendingShares.isEmpty {
                 Button {
                     showShareAfterHosts = true
                     showingHosts = false
                 } label: {
-                    Label("待分享 \(viewModel.pendingShares.count)", systemImage: "square.and.arrow.down")
+                    pendingShareLabel
                 }
+                .buttonStyle(CloudexPressStyle())
+                .workspaceRow()
                 .accessibilityIdentifier("host-pending-shares")
             }
             ForEach(viewModel.serverProfiles) { profile in
@@ -850,18 +860,14 @@ struct CloudexRootView: View {
                     guard viewModel.selectedServerProfileID != profile.id else { return }
                     Task { await viewModel.switchToServerProfile(profile) }
                 } label: {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 12) {
                         Image(systemName: "server.rack")
-                            .foregroundStyle(overview?.isOnline == true ? Color.green : Color.secondary)
-                            .frame(width: 20)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(profile.name).fontWeight(.medium)
-                                if viewModel.selectedServerProfileID == profile.id {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.tint)
-                                }
-                            }
+                            .foregroundStyle(overview?.isOnline == true ? CloudexTheme.accent : CloudexTheme.secondary)
+                            .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
+                            .background(CloudexTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(profile.name).font(.body.weight(.semibold))
                             Text(overview.map { host in
                                 host.isOnline
                                     ? cloudexLocalized(
@@ -870,26 +876,29 @@ struct CloudexRootView: View {
                                     )
                                     : cloudexLocalized("离线")
                             } ?? cloudexLocalized("检查中"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.footnote)
+                                .foregroundStyle((overview?.work.waiting ?? 0) > 0 ? CloudexTheme.attention : CloudexTheme.secondary)
                             if let title = overview?.work.preferred?.title {
-                                Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(title).font(.footnote).foregroundStyle(CloudexTheme.secondary).lineLimit(2)
                             }
                         }
-                        Spacer(minLength: 0)
-                        if let pending = overview?.work.waiting, pending > 0 {
-                            Text("\(pending)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.orange)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if viewModel.selectedServerProfileID == profile.id {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(CloudexTheme.accent)
+                                .accessibilityHidden(true)
                         }
                     }
+                    .padding(.horizontal, CloudexTheme.inset)
+                    .padding(.vertical, 12)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
+                .workspaceRow()
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(viewModel.selectedServerProfileID == profile.id ? .isSelected : [])
             }
-        }
         }
     }
 
@@ -931,10 +940,11 @@ struct CloudexRootView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .accessibilityHidden(true)
             }
-            .font(.caption.weight(.semibold))
+            .font(.footnote.weight(.semibold))
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(minHeight: 44)
+            .padding(.vertical, 8)
+            .frame(minHeight: CloudexTheme.actionSize)
+            .contentShape(Capsule())
         }
         .accessibilityLabel("切换服务器")
         .accessibilityValue(cloudexLocalized("%@，%@", viewModel.serverProfileTitle,
@@ -997,11 +1007,6 @@ struct CloudexRootView: View {
         )
     }
 
-    private func isProjectCollapsed(_ project: CloudexProject) -> Bool {
-        let isSearching = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return !isSearching && !expandedProjectIDs.contains(project.id)
-    }
-
     private func toggleProject(_ project: CloudexProject) {
         if expandedProjectIDs.contains(project.id) {
             expandedProjectIDs.remove(project.id)
@@ -1049,76 +1054,67 @@ struct CloudexRootView: View {
                 .background(CloudexTheme.accent, in: Circle())
                 .contentShape(Circle())
         }
+        .buttonStyle(CloudexPressStyle())
         .accessibilityLabel("新对话")
         .accessibilityIdentifier("new-conversation-menu")
     }
 
-    private func projectCardBackground(_ project: CloudexProject, first: Bool = false, last: Bool = false,
-                                       selected: Bool = false) -> some View {
-        let shape = UnevenRoundedRectangle(topLeadingRadius: first ? 22 : 0, bottomLeadingRadius: last ? 22 : 0,
-                                           bottomTrailingRadius: last ? 22 : 0, topTrailingRadius: first ? 22 : 0)
-        // Native row separators divide conversations; never stroke each row as a box.
-        // A translucent fill does not need a separate live blur for every scrolling row.
-        return shape.fill(CloudexTheme.surface.opacity(0.82))
-            .overlay(shape.fill(CloudexTheme.accent.opacity(selected ? 0.09 : 0)))
-            .overlay {
-                if first && last {
-                    shape.strokeBorder(CloudexTheme.line.opacity(0.35), lineWidth: 0.5)
-                }
-            }
-    }
-
-    private func projectHeader(_ project: CloudexProject, status: DirectoryActivity) -> some View {
-        let expanded = !isProjectCollapsed(project)
-        let searching = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func projectHeader(_ project: CloudexProject, status: DirectoryActivity,
+                               expanded: Bool, searching: Bool) -> some View {
         let waiting = project.threads.count { status.pending.contains($0.id) }
         let running = project.threads.count { status.running.contains($0.id) }
+        let tint = waiting > 0 ? CloudexTheme.attention : CloudexTheme.accent
         let activity = [
             waiting > 0 ? cloudexLocalized("%lld %@", Int64(waiting), cloudexLocalized("待处理")) : nil,
             running > 0 ? cloudexLocalized("%lld %@", Int64(running), cloudexLocalized("运行中")) : nil
         ].compactMap { $0 }.joined(separator: " · ")
-        return HStack(spacing: 6) {
+        return HStack(spacing: 0) {
             let header = HStack(spacing: 12) {
-                    Image(systemName: project.isNoProjectLike ? "tray.fill" : expanded ? "folder.fill" : "folder")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(CloudexTheme.accent)
-                        .frame(width: 38, height: 38)
-                        .background(CloudexTheme.accent.opacity(expanded ? 0.14 : 0.075),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(project.displayName)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        if !activity.isEmpty {
-                            Text(activity)
-                                .font(.footnote.weight(.medium))
-                                .multilineTextAlignment(.leading)
-                                .foregroundStyle(waiting > 0 ? CloudexTheme.attention : CloudexTheme.accent)
-                        }
+                Image(systemName: project.isNoProjectLike ? "tray" : "folder")
+                    .symbolVariant(expanded ? .fill : .none)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(tint)
+                    .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
+                    .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(project.displayName)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    if !activity.isEmpty {
+                        Text(activity)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(tint)
                     }
-                    Spacer(minLength: 0)
+                }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 8) {
                     Text("\(project.threads.count)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(CloudexTheme.secondary)
+                        .font(.subheadline.weight(.medium).monospacedDigit())
+                        .lineLimit(1)
                     if !searching {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
                             .rotationEffect(.degrees(expanded ? 90 : 0))
-                            .foregroundStyle(CloudexTheme.secondary)
                     }
                 }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                .foregroundStyle(CloudexTheme.secondary)
+                .fixedSize()
+            }
+            .frame(minHeight: CloudexTheme.actionSize)
+            .padding(.leading, CloudexTheme.inset)
+            .padding(.trailing, expanded && !searching ? 8 : CloudexTheme.inset)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
             if searching {
                 header.accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
             } else {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { toggleProject(project) }
                 } label: { header }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .accessibilityLabel(cloudexLocalized(expanded ? "折叠%@" : "展开%@", project.displayName))
                 .accessibilityValue([cloudexLocalized("%lld 个对话", Int64(project.threads.count)), activity]
                     .filter { !$0.isEmpty }.joined(separator: " · "))
@@ -1128,17 +1124,22 @@ struct CloudexRootView: View {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 19, weight: .medium))
                         .foregroundStyle(CloudexTheme.accent)
-                        .frame(width: 44, height: 44)
+                        .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 8)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .accessibilityLabel("在\(project.displayName)中新建对话")
             }
         }
     }
 
-    private func conversationButton(_ thread: CloudexThread, projectCWD: String?,
-                                    projectTitle: String? = nil, activity: DirectoryActivity) -> some View {
+    private func conversationRow(_ entry: DirectoryConversation, activity: DirectoryActivity, showProject: Bool,
+                                 matches: [ConversationSearchMatch] = []) -> some View {
+        let thread = entry.thread, projectCWD = entry.projectCWD
+        let selected = usesIPadLayout ? iPadSelectedThreadRoute == thread.id
+            : !showProject && viewModel.selectedThreadID == thread.id
         let host = viewModel.directoryGeneration
         let local = viewModel.archivesLocally
         let needsAction = activity.pending.contains(thread.id)
@@ -1162,35 +1163,42 @@ struct CloudexRootView: View {
                 await viewModel.openThread(thread, projectCWD: projectCWD)
             }
         }
-        return Button {
-            open(firstUnread: conversationFilter == .unread)
-        } label: {
-            ThreadRow(thread: thread, projectTitle: projectTitle, waiting: needsAction, running: running,
-                      unread: state?.isUnread == true)
-                .equatable()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                open(firstUnread: conversationFilter == .unread)
+            } label: {
+                ThreadRow(thread: thread, projectTitle: showProject ? entry.project.displayName : nil,
+                          waiting: needsAction, running: running, unread: state?.isUnread == true,
+                          allowInlineDate: !typeSize.isAccessibilitySize)
+                    .equatable()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(CloudexPressStyle())
+            .accessibilityValue(state?.isUnread == true ? cloudexLocalized("未读") : "")
+            .contextMenu {
+                if let state {
+                    if state.firstTurnID != nil, !viewModel.readStates.isStale {
+                        Button { open(firstUnread: true) } label: {
+                            Label("从首条未读打开", systemImage: "text.line.first.and.arrowtriangle.forward")
+                        }
+                    }
+                    readButton(thread, observed: state, host: host, menu: menu)
+                }
+                pinButton(thread)
+                threadActions(thread, host: host, local: local, needsAction: needsAction)
+            }
+            ForEach(matches, id: \.rowID) { match in
+                searchMatchButton(match, thread: thread, projectCWD: projectCWD)
+            }
         }
-        .buttonStyle(.plain)
+        .workspaceRow(tint: selected ? 0.11 : 0)
         .swipeActions(allowsFullSwipe: false) {
             threadActions(thread, host: host, local: local, needsAction: needsAction)
         }
-        .accessibilityValue(state?.isUnread == true ? cloudexLocalized("未读") : "")
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             pinButton(thread)
             if let state { readButton(thread, observed: state, host: host, menu: menu) }
-        }
-        .contextMenu {
-            if let state {
-                if state.firstTurnID != nil, !viewModel.readStates.isStale {
-                    Button { open(firstUnread: true) } label: {
-                        Label("从首条未读打开", systemImage: "text.line.first.and.arrowtriangle.forward")
-                    }
-                }
-                readButton(thread, observed: state, host: host, menu: menu)
-            }
-            pinButton(thread)
-            threadActions(thread, host: host, local: local, needsAction: needsAction)
         }
     }
 
@@ -1260,41 +1268,46 @@ struct CloudexRootView: View {
         thread: CloudexThread,
         projectCWD: String?
     ) -> some View {
-        Button {
+        let host = viewModel.directoryGeneration
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Button {
+            guard host == viewModel.directoryGeneration, thread.agentProvider == viewModel.selectedAgentProvider,
+                  query == searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             viewModel.requestMessageJump(
                 threadID: thread.id,
                 messageID: match.messageId,
                 turnID: match.turnId,
-                query: searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                query: query
             )
             lastOpenedThreadID = thread.id
             showConversation(thread.id)
             Task {
+                guard host == viewModel.directoryGeneration, thread.agentProvider == viewModel.selectedAgentProvider else { return }
                 await viewModel.openThread(thread, projectCWD: projectCWD)
             }
         } label: {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: 12) {
                 Image(systemName: match.role == "user" ? "person.fill" : "sparkles")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 18)
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .frame(width: CloudexTheme.iconSize, height: 18)
 
                 Text(searchHighlightedText(match.snippet))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(CloudexTheme.secondary)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
             .padding(.vertical, 8)
+            .frame(minHeight: CloudexTheme.actionSize)
             .overlay(alignment: .top) {
-                Divider().padding(.leading, 38)
+                Divider().padding(.leading, CloudexTheme.iconSize + 12)
             }
+            .padding(.horizontal, CloudexTheme.inset)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CloudexPressStyle())
         .accessibilityLabel("跳转到匹配消息：\(match.snippet)")
     }
 
@@ -1313,12 +1326,15 @@ struct CloudexRootView: View {
             isSearchingMessages = false
             return
         }
+        let directory = viewModel.directoryGeneration
+        let provider = viewModel.selectedAgentProvider
         isSearchingMessages = true
         searchRequest = Task {
             try? await Task.sleep(for: .milliseconds(280))
             guard !Task.isCancelled else { return }
             let matches = await viewModel.searchConversationMessages(trimmed)
-            guard !Task.isCancelled,
+            guard !Task.isCancelled, directory == viewModel.directoryGeneration,
+                  provider == viewModel.selectedAgentProvider,
                   searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
             searchMatches = matches
             isSearchingMessages = false
@@ -1336,8 +1352,8 @@ struct CloudexRootView: View {
                 conversationSearchControls
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 10)
+        .padding(.horizontal, CloudexTheme.edge)
+        .padding(.top, 12)
         .padding(.bottom, bottomControlPadding(isWindowedIPad: isWindowedIPad, bottomSafeArea: bottomSafeArea))
         .background {
             let canvas = CloudexTheme.homeCanvas
@@ -1365,17 +1381,18 @@ struct CloudexRootView: View {
     }
 
     private var conversationSearchControls: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 10) {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 19))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(searchFieldFocused ? CloudexTheme.accent : CloudexTheme.secondary)
                     .accessibilityHidden(true)
 
                 TextField(cloudexLocalized("搜索对话"), text: $searchQuery,
-                          prompt: Text(cloudexLocalized(usesIPadLayout ? "搜索" : "搜索对话")).foregroundStyle(Color(uiColor: .secondaryLabel)))
+                          prompt: Text(cloudexLocalized(usesIPadLayout ? "搜索" : "搜索对话")).foregroundStyle(CloudexTheme.secondary))
                     .accessibilityLabel("搜索对话")
                     .focused($searchFieldFocused)
+                    .frame(minHeight: CloudexTheme.actionSize)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.search)
@@ -1386,21 +1403,26 @@ struct CloudexRootView: View {
                         searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, height: 44)
+                            .foregroundStyle(CloudexTheme.secondary)
+                            .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, -10)
+                    .buttonStyle(CloudexPressStyle())
                     .accessibilityLabel("清除搜索内容")
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.leading, CloudexTheme.inset)
+            .padding(.trailing, searchQuery.isEmpty ? CloudexTheme.inset : 4)
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity)
             .frame(minHeight: 52)
             .contentShape(Capsule())
             .liquidGlass(in: Capsule(), interactive: true)
+            .overlay {
+                Capsule()
+                    .strokeBorder(CloudexTheme.accent.opacity(searchFieldFocused ? 0.65 : 0), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
 
             if searchFieldFocused {
                 Button {
@@ -1412,22 +1434,22 @@ struct CloudexRootView: View {
                         .frame(width: 52, height: 52)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .liquidGlass(in: Circle(), interactive: true)
                 .accessibilityLabel("退出搜索")
-                .transition(.scale(scale: 0.65).combined(with: .opacity))
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
             } else if viewModel.isConnected || !viewModel.projects.isEmpty {
                 newConversationMenu
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: searchFieldFocused)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: searchFieldFocused)
     }
 
     private var agentProviderSwitcher: some View {
         Group {
             if viewModel.availableAgentProviders.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         ForEach(viewModel.availableAgentProviders) { provider in
                             Button {
                                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
@@ -1435,28 +1457,29 @@ struct CloudexRootView: View {
                                 }
                             } label: {
                                 Text(provider.title)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(viewModel.selectedAgentProvider == provider ? .primary : .secondary)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
-                                    .frame(minHeight: 44)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(viewModel.selectedAgentProvider == provider ? CloudexTheme.accent : CloudexTheme.secondary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .frame(minHeight: CloudexTheme.actionSize)
                                     .contentShape(Capsule())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(CloudexPressStyle())
                             .contentShape(Capsule())
                             .liquidGlass(
                                 in: Capsule(),
                                 interactive: true,
                                 tint: viewModel.selectedAgentProvider == provider
-                                    ? Color.accentColor.opacity(0.2)
+                                    ? CloudexTheme.accent.opacity(0.12)
                                     : nil
                             )
+                            .accessibilityAddTraits(viewModel.selectedAgentProvider == provider ? .isSelected : [])
                             .accessibilityLabel("切换到\(provider.title)对话")
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 4)
                 }
+                .scrollClipDisabled()
             }
         }
         .frame(maxWidth: .infinity)
@@ -1559,8 +1582,9 @@ private struct SharedDestinationSheet: View {
                 if item.imageName != nil {
                     if let photo {
                         Image(decorative: photo.preview, scale: 1)
-                            .resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 132)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .resizable().scaledToFit().frame(maxHeight: 132)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .frame(maxWidth: .infinity)
                             .privacySensitive()
                             .accessibilityElement()
                             .accessibilityLabel("图片")
@@ -1572,30 +1596,44 @@ private struct SharedDestinationSheet: View {
                     } else { ProgressView().frame(maxWidth: .infinity) }
                 }
                 if !item.text.isEmpty { Text(verbatim: item.text).lineLimit(3).privacySensitive() }
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text(item.createdAt, format: .dateTime.month().day().hour().minute())
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(CloudexTheme.secondary)
                     Spacer(minLength: 0)
                     Button(role: .destructive) { confirmingDiscard = true } label: {
-                        Image(systemName: "trash").frame(width: 44, height: 44)
+                        Image(systemName: "trash")
+                            .foregroundStyle(CloudexTheme.failure)
+                            .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(CloudexPressStyle())
                     .accessibilityLabel("移除这条分享")
                     .accessibilityIdentifier("discard-share")
                 }
             }
         } header: {
             HStack(spacing: 0) {
-                Text("分享内容")
+                Text("分享内容").foregroundStyle(.primary)
                 Spacer(minLength: 0)
                 if let index, viewModel.pendingShares.count > 1 {
-                    Button { select(index - 1) } label: { Image(systemName: "chevron.backward").frame(width: 44, height: 44) }
-                        .accessibilityLabel("上一条分享").disabled(index == 0)
+                    Button { select(index - 1) } label: {
+                        Image(systemName: "chevron.backward")
+                            .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("上一条分享").disabled(index == 0)
                     Text(verbatim: "\(index + 1) / \(viewModel.pendingShares.count)").monospacedDigit()
-                    Button { select(index + 1) } label: { Image(systemName: "chevron.forward").frame(width: 44, height: 44) }
-                        .accessibilityLabel("下一条分享").disabled(index + 1 >= viewModel.pendingShares.count)
+                        .foregroundStyle(CloudexTheme.secondary)
+                    Button { select(index + 1) } label: {
+                        Image(systemName: "chevron.forward")
+                            .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("下一条分享").disabled(index + 1 >= viewModel.pendingShares.count)
                 }
             }
+            .buttonStyle(CloudexPressStyle())
+            .foregroundStyle(CloudexTheme.accent)
         } footer: {
             if item.imageName != nil { Text("确认上传后，图片会保存到对应主机，消息将保留在草稿中。") }
             else { Text("内容会填入草稿，确认后再发送。") }
@@ -1630,19 +1668,25 @@ private struct SharedDestinationSheet: View {
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(entry.thread.title).lineLimit(2)
+                    Text(entry.thread.title).font(.body.weight(.medium)).lineLimit(2)
                     Text(entry.project.displayName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.footnote)
+                        .foregroundStyle(CloudexTheme.secondary)
                 }
+                .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
                 Image(systemName: "arrow.right").font(.footnote.weight(.medium))
                     .foregroundStyle(CloudexTheme.accent).accessibilityHidden(true)
             }
-            .frame(minHeight: 44)
+            .padding(.horizontal, CloudexTheme.inset)
+            .padding(.vertical, 12)
+            .frame(minHeight: CloudexTheme.actionSize)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CloudexPressStyle())
+        .listRowInsets(EdgeInsets())
+        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + CloudexTheme.inset }
+        .alignmentGuide(.listRowSeparatorTrailing) { $0[.trailing] - CloudexTheme.inset }
         .disabled(index == nil || (item.imageName != nil && photo == nil))
         .accessibilityIdentifier("share-destination-" + entry.id)
     }
@@ -1984,12 +2028,23 @@ private struct ArchivedConversations: View {
     }
 }
 
+private extension View {
+    // Keep the padding inside each button so the whole native row stays tappable.
+    func workspaceRow(tint: Double = 0) -> some View {
+        listRowInsets(EdgeInsets())
+            .listRowBackground(CloudexTheme.surface.overlay(CloudexTheme.accent.opacity(tint)))
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + CloudexTheme.inset + CloudexTheme.iconSize + 12 }
+            .alignmentGuide(.listRowSeparatorTrailing) { $0[.trailing] - CloudexTheme.inset }
+    }
+}
+
 private struct ThreadRow: View, Equatable {
     let thread: CloudexThread
     var projectTitle: String?
     let waiting: Bool
     let running: Bool
     let unread: Bool
+    let allowInlineDate: Bool
 
     @ViewBuilder private func status(tint: Color) -> some View {
         if waiting || running {
@@ -2001,7 +2056,7 @@ private struct ThreadRow: View, Equatable {
     }
 
     private func metadata(updated: String, tint: Color, project: String?) -> some View {
-        HStack(spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             status(tint: tint)
             if let project { Text(project).lineLimit(1) }
             Spacer(minLength: 0)
@@ -2015,11 +2070,12 @@ private struct ThreadRow: View, Equatable {
         let prominent = projectTitle != nil
         let tint = waiting ? CloudexTheme.attention : CloudexTheme.accent
         let updated = DateFormatting.compact(from: thread.updatedAt)
-        return HStack(spacing: prominent ? 12 : 10) {
+        let hasSubtitle = prominent || waiting || running || (!allowInlineDate && !updated.isEmpty)
+        return HStack(spacing: 12) {
             Image(systemName: waiting ? "exclamationmark.bubble.fill" : running ? "waveform" : "bubble.left")
                 .font(.system(size: prominent ? 18 : 15, weight: .medium))
                 .foregroundStyle(waiting || running ? tint : CloudexTheme.secondary)
-                .frame(width: prominent ? 36 : 24, height: 36)
+                .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
                 .background(prominent ? (waiting || running ? tint : CloudexTheme.secondary).opacity(0.10) : .clear, in: Circle())
                 .overlay(alignment: .topTrailing) {
                     if unread {
@@ -2032,11 +2088,11 @@ private struct ThreadRow: View, Equatable {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(thread.title)
-                    .font(prominent ? .body.weight(.semibold) : .subheadline.weight(.medium))
+                    .font(prominent ? .body.weight(.semibold) : .callout.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                if prominent || waiting || running || !updated.isEmpty {
+                if hasSubtitle {
                     ViewThatFits(in: .horizontal) {
                         metadata(updated: updated, tint: tint, project: projectTitle)
                         VStack(alignment: .leading, spacing: 3) {
@@ -2057,14 +2113,14 @@ private struct ThreadRow: View, Equatable {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if !prominent {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
+            if !hasSubtitle && !updated.isEmpty {
+                Text(updated).font(.footnote).monospacedDigit().lineLimit(1)
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .layoutPriority(1)
             }
         }
-        .padding(.vertical, prominent ? 8 : 5)
-        .frame(minHeight: 44)
+        .padding(.horizontal, CloudexTheme.inset)
+        .padding(.vertical, prominent ? 12 : 8)
+        .frame(minHeight: CloudexTheme.actionSize)
     }
 }

@@ -420,6 +420,21 @@ struct InputRequest: Codable, Identifiable, Equatable {
     let questions: [InputQuestion]?
     let fields: [InputField]?
     var requestKey: String? = nil
+    var isBlocking: Bool? = nil
+
+    // Elicitation requests and older Codex hosts omit this flag.
+    var blocksTask: Bool { isBlocking != false }
+    var waitingThreadID: String? { blocksTask ? threadId : nil }
+    var summary: String? { questions?.first?.question ?? title ?? message }
+    var isQuestion: Bool { method == "item/tool/requestUserInput" || method == "tool/requestUserInput" }
+    var canRespond: Bool {
+        guard requestKey?.isEmpty == false else { return false }
+        guard isQuestion else { return true }
+        // The answer dictionary must never bind a private and a public field to the same value.
+        guard let questions, !questions.isEmpty else { return false }
+        var ids = Set<String>()
+        return questions.allSatisfy { !$0.id.isEmpty && ids.insert($0.id).inserted }
+    }
 }
 
 struct InputQuestion: Codable, Equatable, Identifiable {
@@ -428,6 +443,7 @@ struct InputQuestion: Codable, Equatable, Identifiable {
     let question: String
     let options: [InputOption]?
     let isSecret: Bool?
+    var isOther: Bool? = nil
 }
 
 struct InputOption: Codable, Equatable {
@@ -534,12 +550,14 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
     }
 
     var decisions: [ApprovalDecision] {
+        // The numeric RPC id alone can refer to a new request after a reconnect.
+        guard requestKey?.isEmpty == false else { return [] }
         let defaults: [ApprovalDecision] = isHumanCheckpoint ? [.accept, .decline, .cancel] : [.accept, .acceptForSession, .decline]
         let choices = availableDecisions?.compactMap(ApprovalDecision.init(rawValue:)) ?? defaults
         let unknown = permissionDetails?.contains { $0.title == nil } == true
         var seen = Set<ApprovalDecision>()
         return choices.filter { decision in
-            if isHumanCheckpoint && (decision == .acceptForSession || requestKey == nil) { return false }
+            if isHumanCheckpoint && decision == .acceptForSession { return false }
             if isPermissionRequest && decision == .cancel { return false }
             if unknown && (decision == .accept || decision == .acceptForSession) { return false }
             return seen.insert(decision).inserted
@@ -1371,7 +1389,7 @@ enum SentMessageEditResult {
 
 struct EmptyResponse: Codable {}
 
-struct ApprovalResponse: Codable {
+struct DecisionResponse: Codable {
     let ok: Bool
 }
 
@@ -1395,6 +1413,7 @@ struct ProjectReviewFile: Codable, Identifiable, Equatable {
     let binary: Bool
     let oldLineCount: Int?
     let newLineCount: Int?
+    let newContentSHA256: String?
     let lines: [ProjectReviewLine]
 
     var id: String { path }
@@ -1557,7 +1576,9 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     var phase: String? = nil
     var processItemCount: Int? = nil
     var processDetailsLoaded: Bool = true
-    var processExpanded = false // Presentation only, never restored from disk.
+    // Presentation only, never restored from disk.
+    var processExpanded = false
+    var sharesTurnWithAnotherInput = false
     var attachments: [MessageAttachment] = []
     var isImageArtifact: Bool? = nil // Older cached live rows did not record their item type.
     var markdown: PreparedMarkdown? = nil

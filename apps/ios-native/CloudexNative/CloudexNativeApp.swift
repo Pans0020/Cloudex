@@ -33,7 +33,7 @@ struct CloudexNativeApp: App {
                         Task { await viewModel.resumeFromForeground() }
                     } else if phase == .background {
                         viewModel.suspendForBackground()
-                        for approval in viewModel.pendingApprovals {
+                        for approval in viewModel.pendingApprovals where viewModel.approvalFailures[approval.id] == nil {
                             CloudexAppDelegate.notifications.scheduleApproval(approval, profileID: viewModel.selectedServerProfileID)
                         }
                     }
@@ -79,7 +79,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
                 actions: [
                     UNNotificationAction(identifier: Self.allowAction, title: cloudexLocalized("允许"), options: [.authenticationRequired]),
                     UNNotificationAction(identifier: Self.sessionAction, title: cloudexLocalized("本会话允许"), options: [.authenticationRequired]),
-                    UNNotificationAction(identifier: Self.denyAction, title: cloudexLocalized("禁止"), options: [.destructive, .authenticationRequired])
+                    UNNotificationAction(identifier: Self.denyAction, title: cloudexLocalized("拒绝本次"), options: [.destructive, .authenticationRequired])
                 ],
                 intentIdentifiers: [],
                 options: [.customDismissAction]

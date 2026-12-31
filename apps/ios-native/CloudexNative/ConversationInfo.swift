@@ -48,7 +48,7 @@ struct ConversationInfoSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 12) {
                     if let id = viewModel.goalThreadID {
                         if let goal = display.goal, goal.threadId == id {
                             goalCard(goal)
@@ -59,8 +59,11 @@ struct ConversationInfoSheet: View {
                         if display.failed {
                             Button { reload += 1 } label: {
                                 Label("目标读取失败，重试", systemImage: "arrow.clockwise")
-                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(CloudexPressStyle())
+                            .foregroundStyle(CloudexTheme.accent)
                             .accessibilityIdentifier("retry-goal")
                         }
                     }
@@ -74,8 +77,8 @@ struct ConversationInfoSheet: View {
                 }
                 .frame(maxWidth: 600)
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
+                .padding(.horizontal, CloudexTheme.edge)
+                .padding(.top, 12)
                 .padding(.bottom, 24)
             }
             .background(CloudexTheme.homeCanvas.ignoresSafeArea())
@@ -117,23 +120,30 @@ struct ConversationInfoSheet: View {
     }
 
     private func goalCard(_ goal: ThreadGoal) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             ViewThatFits(in: .horizontal) {
-                HStack { goalHeading; Spacer(); goalStatus(goal) }.fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    goalHeading.fixedSize()
+                    Spacer(minLength: 12)
+                    goalStatus(goal).fixedSize()
+                }
                 VStack(alignment: .leading, spacing: 6) { goalHeading; goalStatus(goal) }
             }
             Text(goal.objective)
                 .font(.body.weight(.medium))
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .accessibilityIdentifier("goal-objective")
             Divider()
             if let budget = goal.tokenBudget {
-                infoRow("Token 预算", "\(goal.tokensUsed.formatted()) / \(budget.formatted())")
-                if let fraction = goal.budgetFraction {
-                    ProgressView(value: fraction)
-                        .tint(CloudexTheme.accent)
-                        .accessibilityHidden(true)
+                VStack(spacing: 8) {
+                    infoRow("Token 预算", "\(goal.tokensUsed.formatted()) / \(budget.formatted())")
+                    if let fraction = goal.budgetFraction {
+                        ProgressView(value: fraction)
+                            .tint(goal.status == "budgetLimited" ? CloudexTheme.attention : CloudexTheme.accent)
+                            .accessibilityHidden(true)
+                    }
                 }
             } else {
                 usageRow("已用 Token", value: goal.tokensUsed)
@@ -141,7 +151,7 @@ struct ConversationInfoSheet: View {
             infoRow("运行时间", DateFormatting.duration(fromSeconds: Double(goal.timeUsedSeconds)))
         }
         .font(.subheadline)
-        .padding(18)
+        .padding(CloudexTheme.inset)
         .cloudexSurface(selected: true)
     }
 
@@ -149,20 +159,35 @@ struct ConversationInfoSheet: View {
         Label("对话目标", systemImage: "scope")
             .font(.headline)
             .foregroundStyle(CloudexTheme.accent)
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func goalStatus(_ goal: ThreadGoal) -> some View {
-        Text(goal.statusLabel)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(["complete", "active"].contains(goal.status) ? CloudexTheme.accent : CloudexTheme.attention)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("goal-status")
+        let symbol = switch goal.status {
+        case "active": "play.circle.fill"
+        case "paused": "pause.circle.fill"
+        case "complete": "checkmark.circle.fill"
+        case "blocked", "usageLimited", "budgetLimited": "exclamationmark.circle.fill"
+        default: "questionmark.circle"
+        }
+        return HStack(spacing: 6) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            Text(goal.statusLabel)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("goal-status")
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(["complete", "active"].contains(goal.status) ? CloudexTheme.accent : CloudexTheme.attention)
     }
 
     private var conversationCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(viewModel.navigationTitle).font(.headline).textSelection(.enabled)
+            Text(viewModel.navigationTitle)
+                .font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .textSelection(.enabled)
             if let model = viewModel.selectedThread?.model?.nilIfEmpty {
                 infoRow("模型", model).textSelection(.enabled)
             }
@@ -179,7 +204,7 @@ struct ConversationInfoSheet: View {
         }
         .font(.subheadline)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(18)
+        .padding(CloudexTheme.inset)
         .cloudexSurface()
     }
 
@@ -189,16 +214,14 @@ struct ConversationInfoSheet: View {
                 UIPasteboard.general.string = thread.id
                 copied = .id
             } label: {
-                HStack(spacing: 14) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(cloudexLocalized(copied == .id ? "已复制" : "对话 ID")).font(.subheadline.weight(.medium))
-                        Text(thread.id).font(.footnote.monospaced()).lineLimit(1).truncationMode(.middle)
-                            .foregroundStyle(CloudexTheme.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: copied == .id ? "checkmark" : "doc.on.doc")
+                VStack(alignment: .leading, spacing: 6) {
+                    copyLabel("对话 ID", item: .id)
+                    Text(thread.id)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(CloudexTheme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(minHeight: 44)
+                .frame(minHeight: CloudexTheme.actionSize)
                 .contentShape(Rectangle())
             }
             .accessibilityIdentifier("copy-conversation-id")
@@ -210,21 +233,21 @@ struct ConversationInfoSheet: View {
                     UIPasteboard.general.string = command
                     copied = .resume
                 } label: {
-                    Label(cloudexLocalized(copied == .resume ? "已复制" : "复制终端继续命令"),
-                          systemImage: copied == .resume ? "checkmark" : "terminal")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    copyLabel("复制终端继续命令", item: .resume)
+                        .frame(minHeight: CloudexTheme.actionSize)
                         .contentShape(Rectangle())
                 }
                 .accessibilityIdentifier("copy-resume-command")
                 .accessibilityValue(command)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CloudexPressStyle())
+        .multilineTextAlignment(.leading)
         .foregroundStyle(CloudexTheme.accent)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
+        .padding(.horizontal, CloudexTheme.inset)
+        .padding(.vertical, 12)
         .cloudexSurface()
+        .sensoryFeedback(.success, trigger: copied) { _, new in new != nil }
         .task(id: copied) {
             guard copied != nil else { return }
             do { try await Task.sleep(for: .seconds(2)); copied = nil }
@@ -232,36 +255,51 @@ struct ConversationInfoSheet: View {
         }
     }
 
+    private func copyLabel(_ title: String, item: CopiedItem) -> some View {
+        HStack(spacing: 12) {
+            Text(cloudexLocalized(copied == item ? "已复制" : title))
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Image(systemName: copied == item ? "checkmark" : "doc.on.doc")
+                .accessibilityHidden(true)
+        }
+    }
+
     @ViewBuilder
     private func usageCards(_ usage: CloudexUsage) -> some View {
         if let window = usage.modelContextWindow, window > 0 {
-            VStack(alignment: .leading, spacing: 12) {
-                Label("上下文窗口", systemImage: "chart.bar").font(.headline)
+            VStack(alignment: .leading, spacing: 10) {
+                Label("上下文窗口", systemImage: "chart.bar").font(.headline).accessibilityAddTraits(.isHeader)
                 usageRow("窗口大小", value: window)
                 usageRow("本轮剩余", value: usage.contextRemaining)
             }
-            .padding(18)
+            .padding(CloudexTheme.inset)
             .cloudexSurface()
         }
-        if let last = usage.last { usageCard("本轮对话", usage: last) }
-        if let total = usage.total { usageCard("整段对话累计", usage: total) }
+        if usage.last != nil || usage.total != nil {
+            VStack(alignment: .leading, spacing: CloudexTheme.inset) {
+                if let last = usage.last { usageRows("本轮对话", usage: last) }
+                if let total = usage.total { usageRows("整段对话累计", usage: total) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(CloudexTheme.inset)
+            .cloudexSurface()
+        }
     }
 
-    private func usageCard(_ title: String, usage: TokenUsage) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(cloudexLocalized(title)).font(.headline)
+    private func usageRows(_ title: String, usage: TokenUsage) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(cloudexLocalized(title)).font(.headline).accessibilityAddTraits(.isHeader)
             usageRow("输入 Token", value: usage.inputTokens)
             usageRow("缓存输入", value: usage.cachedInputTokens)
             usageRow("输出 Token", value: usage.outputTokens)
             usageRow("推理输出", value: usage.reasoningOutputTokens)
-            if usage.totalTokens != nil {
+            if let total = usage.totalTokens, total >= 0 {
                 Divider()
-                usageRow("合计", value: usage.totalTokens)
+                infoRow("合计", total.formatted()).fontWeight(.semibold)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(18)
-        .cloudexSurface()
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {
@@ -271,6 +309,7 @@ struct ConversationInfoSheet: View {
             Text(cloudexLocalized(title)).foregroundStyle(CloudexTheme.secondary)
         }
         .font(.subheadline)
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(cloudexLocalized(title))
         .accessibilityValue(value)
