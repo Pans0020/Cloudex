@@ -431,6 +431,7 @@
 "会话正在建立，请稍后再加入队列；输入和附件已保留。" = "The conversation is starting. Your message and attachments are saved. Try adding them to the queue in a moment.";
 "此主机尚未确认支持计划模式，请刷新模式列表" = "Plan mode support is unconfirmed on this host. Refresh the mode list.";
 "无法同步队列：%@" = "Couldn’t sync the queue. %@";
+"主机目录已变化，请先核对上一条消息，再决定是否重试入队。" = "The host’s conversation list changed. Review the previous message before retrying it.";
 "尚未确认入队，可用同一消息重试：%@" = "Couldn’t confirm the message was queued. Retry with the same message. %@";
 "尚未确认取消，请联网后重试：%@" = "Couldn’t confirm cancellation. Reconnect and try again. %@";
 "已恢复草稿。请先同步队列核对是否已接收，避免重复发送。" = "Draft restored. Sync the queue and check whether the message arrived before resending.";

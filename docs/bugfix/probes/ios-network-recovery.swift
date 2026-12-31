@@ -31,12 +31,14 @@ private final class ProbeProtocol: URLProtocol, @unchecked Sendable {
         let attempt = Self.state.record(request)
         let stream = request.url?.host == "stream.invalid"
         let paused = request.url?.path == "/archive"
+        let upload = request.url?.path == "/api/uploads/image"
         let fail = request.url?.host == "fail.invalid" || paused
         let work = DispatchWorkItem { [self] in
-            let response = HTTPURLResponse(url: request.url!, statusCode: fail ? 503 : 200,
+            let response = HTTPURLResponse(url: request.url!, statusCode: fail ? 503 : (upload ? 201 : 200),
                 httpVersion: "HTTP/1.1", headerFields: ["Content-Type": stream ? "text/event-stream" : "application/json"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             let body = paused ? #"{"error":"Unknown archive outcome","queuePaused":true,"sendUnconfirmed":true}"#
+                : upload ? #"{"name":"sample.jpg"}"#
                 : stream ? "id: epoch:\(attempt + 6)\nevent: notification\ndata: \(attempt)\n\n"
                 : #"{"value":""# + (request.url?.host == "fast.invalid" ? "fast" : "slow") + #""}"#
             client?.urlProtocol(self, didLoad: Data(body.utf8))
@@ -53,6 +55,43 @@ private final class ProbeProtocol: URLProtocol, @unchecked Sendable {
 
 @main
 private struct NetworkRecoveryCheck {
+    private static func checkDirectoryScope() async throws {
+        let header = "X-Cloudex-Directory-Scope"
+        let scope = UUID(uuidString: "AA795975-7F74-4708-9D46-6161314DD93B")!
+        let server = "https://scoped.invalid"
+        let legacy = APIClient(serverURL: server, token: "", profileID: "one")
+        let scoped = APIClient(serverURL: server, token: "probe", profileID: "one", directoryScope: scope)
+        let alternate = APIClient(serverURL: "https://other.invalid", token: "", profileID: "one", directoryScope: scope)
+        let changed = APIClient(serverURL: server, token: "probe", profileID: "one", directoryScope: UUID())
+        let otherProfile = APIClient(serverURL: server, token: "probe", profileID: "two", directoryScope: scope)
+        precondition(legacy.cacheScope == "profile:one" && scoped.cacheScope == alternate.cacheScope)
+        precondition(scoped.profileScope == legacy.cacheScope && scoped.profileScope == changed.profileScope)
+        precondition(Set([legacy, scoped, changed, otherProfile].map(\.cacheScope)).count == 4,
+                     "Different directories or profiles shared cached files")
+
+        let previous = ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests }
+        precondition(previous.allSatisfy { $0.value(forHTTPHeaderField: header) == nil },
+                     "An unscoped request sent a directory header")
+        let (route, _): (APIClient, ValueResponse) = try await APIClient.getFirstAvailable(
+            "/api/threads", servers: ["https://fail.invalid", server], token: "probe", directoryScope: scope)
+        let _: ValueResponse = try await route.post("/api/threads/one/rename")
+        _ = try await scoped.download("/api/file", queryItems: [.init(name: "path", value: "/sample.jpg")])
+        _ = try await scoped.uploadImage(Data([1]))
+        let _: ValueResponse = try await scoped.get("/api/projects", queryItems: [.init(name: "view", value: "mobile")])
+        let _: ValueResponse = try await scoped.get("/api/health")
+        let requests = ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests.dropFirst(previous.count) }
+        precondition(requests.map { $0.url?.path } == [
+            "/api/threads", "/api/threads", "/api/threads/one/rename", "/api/file", "/api/uploads/image",
+            "/api/projects", "/api/health",
+        ])
+        precondition(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer probe" })
+        precondition(requests.dropLast(2).allSatisfy { $0.value(forHTTPHeaderField: header) == scope.uuidString.lowercased() },
+                     "A route, write or file transfer omitted the directory precondition")
+        precondition(requests.suffix(2).allSatisfy { $0.value(forHTTPHeaderField: header) == nil },
+                     "Discovery was constrained to a stale directory")
+        precondition(requests.map(\.timeoutInterval) == [15, 15, 45, 30, 30, 15, 15])
+    }
+
     @MainActor static func main() async throws {
         URLProtocol.registerClass(ProbeProtocol.self)
         defer { URLProtocol.unregisterClass(ProbeProtocol.self) }
@@ -94,6 +133,7 @@ private struct NetworkRecoveryCheck {
         precondition(reads.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData }, "Live snapshots used an HTTP cache")
         let writes = ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests.filter { $0.httpMethod == "POST" } }
         precondition(writes.map { $0.url?.path } == ["/archive", "/write"] && writes.allSatisfy { $0.timeoutInterval == 45 }, "A side-effecting write was retried or timed out early")
+        try await checkDirectoryScope()
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ProbeProtocol.self]
@@ -125,6 +165,6 @@ private struct NetworkRecoveryCheck {
         precondition(subscriptions.count == 2 && subscriptions[0].value(forHTTPHeaderField: "Last-Event-ID") == nil
             && subscriptions[1].value(forHTTPHeaderField: "Last-Event-ID") == "epoch:7", "SSE reconnect lost its cursor")
         SSEClient.checkReconnectIsolation()
-        print("Transport recovery passed: stalled/failed routes, loser cancellation, fresh GETs, single-attempt POST, ordered SSE resume")
+        print("Transport recovery passed: stalled/failed routes, loser cancellation, fresh GETs, single-attempt POST, scoped routes and files, ordered SSE resume")
     }
 }

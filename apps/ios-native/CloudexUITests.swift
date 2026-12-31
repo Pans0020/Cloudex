@@ -1734,8 +1734,10 @@ final class CloudexUITests: XCTestCase {
         let partial = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@ AND NOT label CONTAINS %@", "流式输出：文", "终态已到达")).firstMatch
         XCTAssertTrue(partial.waitForExistence(timeout: 3), "Continuous 10 ms deltas must publish before the stream ends")
         XCTAssertTrue(app.buttons["流式进行中"].exists)
-        let terminal = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "终态已到达")).firstMatch
+        let expected = "流式输出：" + String(repeating: "文", count: 500) + "终态已到达"
+        let terminal = app.staticTexts.matching(NSPredicate(format: "label == %@", expected)).firstMatch
         XCTAssertTrue(terminal.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["模拟连续回复"].exists)
         snapshot("streaming-final-markdown")
     }
 

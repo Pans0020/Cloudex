@@ -3929,7 +3929,7 @@ private struct MessageJumpListView: View {
     @ViewBuilder
     private var conversationDirectory: some View {
         if let threadID = viewModel.selectedThreadID {
-            let key = "cloudex.bookmarks.\(viewModel.client.cacheScope).\(viewModel.selectedAgentProvider.rawValue).\(threadID)"
+            let key = "cloudex.bookmarks.\(viewModel.client.profileScope).\(viewModel.selectedAgentProvider.rawValue).\(threadID)"
             ConversationDirectory(threadID: threadID, bookmarkKey: key, visible: selectedSubpage == .conversation) { item, query in
                 guard viewModel.selectedThreadID == threadID else { return }
                 if dismissOnSelection {

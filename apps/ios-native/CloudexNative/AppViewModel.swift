@@ -565,7 +565,8 @@ final class AppViewModel: ObservableObject {
 
     private let temporaryProfileID = UUID().uuidString
     var client: APIClient {
-        APIClient(serverURL: serverURL, token: authToken, profileID: selectedServerProfileID ?? temporaryProfileID)
+        APIClient(serverURL: serverURL, token: authToken, profileID: selectedServerProfileID ?? temporaryProfileID,
+                  directoryScope: directoryScope)
     }
     var activeServerProfile: ServerProfile? {
         serverProfiles.first { $0.id == selectedServerProfileID }
@@ -3277,6 +3278,12 @@ final class AppViewModel: ObservableObject {
         defer { UserDefaults.standard.removeObject(forKey: queueKey) }
         let recoverPayload = try! JSONSerialization.data(withJSONObject: ["message": "recover text", "files": [["path": "/recovered.png"]]])
         UserDefaults.standard.set(try! JSONEncoder().encode([LocalQueueDraft(id: "recover-local", payload: recoverPayload)]), forKey: queueKey)
+        let oldScope = outbox.client.cacheScope
+        outbox.directoryScope = UUID()
+        precondition(outbox.client.cacheScope != oldScope && outbox.client.profileScope == oldScope)
+        await outbox.uploadQueueDraft(id: "recover-local", automatic: true)
+        precondition(outbox.queueError == cloudexLocalized("主机目录已变化，请先核对上一条消息，再决定是否重试入队。"))
+        precondition(outbox.localQueueDrafts(queueKey).first?.payload == recoverPayload)
         outbox.draft = "already here"
         outbox.recoverLocalQueueDraft(id: "recover-local")
         outbox.recoverLocalQueueDraft(id: "recover-local")
@@ -3679,18 +3686,32 @@ final class AppViewModel: ObservableObject {
     func startUIFixtureStream() {
         guard ProcessInfo.processInfo.arguments.contains("--ui-stream-fixture") else { return }
         uiFixtureStreamTask?.cancel()
-        let thread = selectedThreadID
+        let thread = selectedThreadID, generation = threadOpenGeneration
         liveRunning = true
         beginLiveMessage(id: "ui-stream", turnID: "ui-turn-5", text: "流式输出：")
+        let start = ContinuousClock.now
         uiFixtureStreamTask = Task { [weak self] in
-            for _ in 0..<500 {
-                try? await Task.sleep(for: .milliseconds(10))
-                guard !Task.isCancelled, let self, self.selectedThreadID == thread else { return }
+            // The producer has its own timeline. A delayed main actor must
+            // still receive each delta, without moving all future deadlines.
+            for i in 1...500 {
+                let due = start.advanced(by: .milliseconds(i * 10))
+                if ContinuousClock.now < due {
+                    try? await Task.sleep(until: due, tolerance: .zero, clock: .continuous)
+                }
+                guard !Task.isCancelled, let self, self.threadOpenGeneration == generation,
+                      self.selectedThreadID == thread else { return }
                 self.appendLiveDelta(id: "ui-stream", turnID: "ui-turn-5", delta: "文")
             }
             guard let self else { return }
+            let end = ContinuousClock.now
             self.appendLiveDelta(id: "ui-stream", turnID: "ui-turn-5", delta: "终态已到达")
             self.liveRunning = false
+            await self.renderPreparationTask?.value
+            guard !Task.isCancelled, self.threadOpenGeneration == generation, self.selectedThreadID == thread else { return }
+            let published = ContinuousClock.now
+            let row = self.renderedMessages.first { $0.id == "ui-stream" }
+            precondition(row?.text == "流式输出：" + String(repeating: "文", count: 500) + "终态已到达" && row?.markdown != nil)
+            print("Cloudex stream fixture 500 deltas", start.duration(to: end), "final publish", end.duration(to: published))
         }
     }
 
@@ -4489,7 +4510,8 @@ final class AppViewModel: ObservableObject {
         try Task.checkCancellation()
         let generation = connectionGeneration
         let (remote, result): (APIClient, T) = try await APIClient.getFirstAvailable(
-            path, servers: connectionCandidates, token: authToken, queryItems: query, session: readSession)
+            path, servers: connectionCandidates, token: authToken, directoryScope: directoryScope,
+            queryItems: query, session: readSession)
         try Task.checkCancellation()
         guard generation == connectionGeneration else { throw CancellationError() }
         activateConnection(remote.serverURL)
@@ -5533,12 +5555,12 @@ final class AppViewModel: ObservableObject {
               let display = try? JSONDecoder().decode(QueuedMessage.Body.self, from: data) else { return }
         let key = queueStorageKey
         var drafts = localQueueDrafts(key)
-        drafts.append(LocalQueueDraft(id: id, payload: data))
+        drafts.append(LocalQueueDraft(id: id, payload: data, directoryScope: directoryScope))
         UserDefaults.standard.set(try? JSONEncoder().encode(drafts), forKey: key)
         queueItems.append(QueuedMessage(id: id, body: display, status: "uploading"))
         draft = ""
         attachedFiles = []
-        Task { await uploadQueueDraft(id: id) }
+        Task { await uploadQueueDraft(id: id, automatic: true) }
     }
 
     private var queueStorageKey: String { "cloudex.outbox.\(selectedServerProfileID ?? serverURL).\(selectedThreadID ?? "new")" }
@@ -5577,35 +5599,46 @@ final class AppViewModel: ObservableObject {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-fixture") && !ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture") { return }
         #endif
-        let key = queueStorageKey
+        let key = queueStorageKey, generation = connectionGeneration
         queueError = nil
         if queueScope != key { acceptQueue(MessageQueueSnapshot(paused: false, items: []), key: key) }
         guard let threadID = selectedThreadID else { return }
         do {
             let snapshot: MessageQueueSnapshot = try await client.get(client.threadPath(threadID, action: "queue"))
+            guard generation == connectionGeneration else { return }
             acceptQueue(snapshot, key: key)
         } catch {
-            if !Task.isCancelled && key == queueStorageKey { queueError = cloudexLocalized("无法同步队列：%@", error.localizedDescription) }
+            if !Task.isCancelled && generation == connectionGeneration && key == queueStorageKey { queueError = cloudexLocalized("无法同步队列：%@", error.localizedDescription) }
         }
     }
-    func uploadQueueDraft(id: String) async {
+    func uploadQueueDraft(id: String, automatic: Bool = false) async {
         guard !isReadOnlyConversation else { return }
         let key = queueStorageKey
         guard let threadID = selectedThreadID, localQueueDrafts(key).contains(where: { $0.id == id }),
               queueUploads.insert(key).inserted else { return }
-        let sourceClient = client
+        let sourceClient = client, scope = directoryScope, generation = connectionGeneration
         defer { queueUploads.remove(key) }
         // A slow first POST must not let a later tap overtake it on the server.
         // Bind the entire drain to its original host/thread, even after navigation.
         while let item = localQueueDrafts(key).first {
+            // Adding another message must not retry an older account's outbox.
+            // An explicit retry only authorizes the reviewed item.
+            guard generation == connectionGeneration else { return }
+            guard item.directoryScope == scope || (!automatic && item.id == id) else {
+                if key == queueStorageKey {
+                    queueError = cloudexLocalized("主机目录已变化，请先核对上一条消息，再决定是否重试入队。")
+                }
+                return
+            }
             guard let body = (try? JSONSerialization.jsonObject(with: item.payload)) as? [String: Any] else { return }
             do {
                 let snapshot: MessageQueueSnapshot = try await sourceClient.post(sourceClient.threadPath(threadID, action: "queue"), json: body)
+                guard generation == connectionGeneration else { return }
                 acknowledgeDrafts(key: key, ids: [item.id])
                 acceptQueue(snapshot, key: key)
                 if key == queueStorageKey { queueError = nil }
             } catch {
-                if key == queueStorageKey { queueError = cloudexLocalized("尚未确认入队，可用同一消息重试：%@", error.localizedDescription) }
+                if generation == connectionGeneration && key == queueStorageKey { queueError = cloudexLocalized("尚未确认入队，可用同一消息重试：%@", error.localizedDescription) }
                 return
             }
         }
@@ -5637,14 +5670,16 @@ final class AppViewModel: ObservableObject {
     }
 
     func cancelLocalQueueDraft(id: String) async {
-        let key = queueStorageKey
+        let key = queueStorageKey, generation = connectionGeneration
         guard let threadID = selectedThreadID, let item = localQueueDrafts(key).first(where: { $0.id == id }),
               let payload = (try? JSONSerialization.jsonObject(with: item.payload)) as? [String: Any] else { return }
         // The same ID is tombstoned server-side, including when an enqueue reply was lost.
         do {
-            let snapshot: MessageQueueSnapshot = try await client.post(client.threadPath(threadID, action: "queue"), json: ["action": "cancel", "id": id, "message": payload["message"] ?? ""])
+            let text = item.directoryScope == directoryScope ? payload["message"] as? String ?? "" : ""
+            let snapshot: MessageQueueSnapshot = try await client.post(client.threadPath(threadID, action: "queue"), json: ["action": "cancel", "id": id, "message": text])
+            guard generation == connectionGeneration else { return }
             acceptQueue(snapshot, key: key)
-        } catch { if key == queueStorageKey { queueError = cloudexLocalized("尚未确认取消，请联网后重试：%@", error.localizedDescription) } }
+        } catch { if generation == connectionGeneration && key == queueStorageKey { queueError = cloudexLocalized("尚未确认取消，请联网后重试：%@", error.localizedDescription) } }
     }
 
     func recoverLocalQueueDraft(id: String) {

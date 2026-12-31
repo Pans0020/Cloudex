@@ -291,7 +291,11 @@ struct QueuedMessage: Codable, Identifiable, Equatable {
     }
 }
 struct MessageQueueSnapshot: Codable { let paused: Bool; let items: [QueuedMessage]; var revision: Int? = nil }
-struct LocalQueueDraft: Codable { let id: String; let payload: Data }
+struct LocalQueueDraft: Codable {
+    let id: String
+    let payload: Data
+    var directoryScope: UUID?
+}
 
 struct ConnectionHistoryItem: Codable, Identifiable, Equatable {
     let id: String
