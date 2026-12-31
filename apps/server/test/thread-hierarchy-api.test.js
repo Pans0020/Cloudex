@@ -62,3 +62,184 @@ test("API lists explicitly fetch child source kinds, paginate, and retain archiv
   assert.equal(detail.thread.canAcceptDirectInput, false);
   assert.equal(detail.turns[0].status, "completed");
 });
+
+test("concurrent list consumers share a scan and the next refresh sees edits", async t => {
+  let calls = 0;
+  let updatedAt = 1;
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    assert.equal(method, "thread/list");
+    calls++;
+    return { data: params.archived ? [] : [{ ...main, updatedAt }] };
+  });
+  const [projects, threads, duplicate] = await Promise.all([get("/api/projects"), get("/api/threads"), get("/api/projects")]);
+  assert.equal(calls, 2, "one active listing and one archived child listing");
+  assert.deepEqual(projects, duplicate);
+  assert.equal(threads.data[0].id, main.id);
+  updatedAt = 2;
+  assert.equal((await get("/api/projects")).data[0].threads[0].updatedAt, 2);
+  assert.equal(calls, 4);
+});
+
+test("remote paginated parents discover untitled child threads via the ancestor filter", async t => {
+  const parent = { ...main, historyMode: "paginated" };
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    if (method === "thread/list") {
+      assert.equal(params.currentAccountOnly, true);
+      if (params.ancestorThreadId === parent.id) return { data: [child("hidden")] };
+      return { data: params.archived ? [] : [parent] };
+    }
+    if (method === "thread/turns/list") return { data: [{ status: "completed" }] };
+    throw new Error("unexpected request");
+  });
+  const projects = await get("/api/projects");
+  assert.equal(projects.total, 1);
+  assert.equal(projects.data[0].threads[0].subagents[0].id, "hidden");
+});
+
+test("native paging consumes opaque cursors, fetches only visible items, and preserves same-turn steers", async t => {
+  const requested = [];
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    if (method === "thread/read") {
+      assert.equal(params.includeTurns, false);
+      return { thread: { ...main, historyMode: "paginated" } };
+    }
+    if (method === "thread/turns/list") {
+      assert.equal(params.itemsView, "notLoaded");
+      if (params.cursor) assert.equal(params.cursor, "opaque-turn");
+      const turns = params.cursor ? ["b", "a"] : ["d", "c"];
+      return { data: turns.map(id => ({ id, status: "completed", items: [] })), nextCursor: params.cursor ? null : "opaque-turn" };
+    }
+    assert.equal(method, "thread/items/list");
+    const { turnId } = params;
+    requested.push(turnId);
+    assert.equal(params.deferOutput.commandExecution, true);
+    const row = item => ({ turnId, item, startedAtMs: 100005 });
+    const user = id => row({ type: "userMessage", id, content: [{ type: "text", text: id }] });
+    if (!params.cursor) return { data: [user("first"), row({ type: "commandExecution", id: "cmd", command: "rg sample", aggregatedOutput: "DO_NOT_SEND" })],
+      nextCursor: "opaque-item" };
+    assert.equal(params.cursor, "opaque-item");
+    return { data: [user("steer"), row({ type: "agentMessage", id: "answer", phase: "final_answer", text: "done" })] };
+  });
+  const page = await get("/api/threads/main?limit=2&view=compact");
+  assert.equal(page.nextBefore, "c");
+  assert.equal(page.turns[0].processItemCount, 1);
+  assert.deepEqual(page.turns[0].items.map(item => item.id), ["first", "steer", "answer"]);
+  assert.deepEqual(requested.sort(), ["c", "c", "d", "d"]);
+  requested.length = 0;
+  const older = await get("/api/threads/main?limit=2&before=c");
+  assert.deepEqual(older.turns.map(turn => turn.id), ["a", "b"]);
+  assert.equal(older.hasMoreBefore, false);
+  assert.deepEqual(requested.sort(), ["a", "a", "b", "b"]);
+  assert.doesNotMatch(JSON.stringify(older), /DO_NOT_SEND/);
+  requested.length = 0;
+  const detail = await get("/api/threads/main/turns/b");
+  assert.deepEqual(requested, ["b", "b"]);
+  assert.equal(detail.turn.items[1].createdAt, 100.005);
+});
+
+test("a broken peer cannot loop a mobile history request indefinitely", async t => {
+  t.mock.method(CodexClient.prototype, "request", async method => {
+    if (method === "thread/read") return { thread: { ...main, historyMode: "paginated" } };
+    return { data: [], nextCursor: "stuck" };
+  });
+  await assert.rejects(get("/api/threads/main"), /Repeated Codex cursor/);
+});
+
+test("ancestor discovery shares parallel reads, follows both archive states and invalidates only the changed branch", async t => {
+  let peer;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const parents = ["one", "two"].map(id => ({ ...main, id, historyMode: "paginated" }));
+  const calls = [];
+  const nested = (id, parentThreadId) => ({ id, parentThreadId, updatedAt: 1, status: { type: "idle" } });
+  t.mock.method(CodexClient.prototype, "request", async function (method, params) {
+    peer = this;
+    if (method === "thread/turns/list") return { data: [{ status: "completed" }] };
+    assert.equal(method, "thread/list");
+    const { ancestorThreadId: parent, archived } = params;
+    if (!parent) return { data: archived ? [] : [...parents, nested("ordinary", "one")] };
+    calls.push(parent);
+    if (parent === "two") return { data: [] };
+    return { data: archived ? [nested("archived", "one")] :
+      [nested("nested", "archived"), nested("deep", "ordinary"), nested("foreign", "two")] };
+  });
+  const [a, b] = await Promise.all([get("/api/projects"), get("/api/projects")]);
+  assert.deepEqual(a, b);
+  const [one, two] = a.data[0].threads;
+  assert.equal(one.subagents[0].subagents[0].id, "nested");
+  assert.equal(one.subagents[1].subagents[0].id, "deep", "ordinary children can connect an untitled grandchild");
+  assert.deepEqual(two.subagents, [], "a peer ignoring ancestorThreadId must not seed another parent's cache");
+  assert.deepEqual(calls.sort(), ["one", "one", "two", "two"]);
+  now += 4000;
+  await get("/api/projects");
+  assert.equal(calls.length, 4);
+  parents[0].updatedAt++;
+  await get("/api/projects");
+  assert.deepEqual(calls.slice(4), ["one", "one"]);
+  parents[1].status = { type: "active" };
+  await get("/api/projects");
+  now += 4000;
+  await get("/api/projects");
+  assert.deepEqual(calls.slice(6), ["two", "two", "two", "two"]);
+  const { mobileHistoryPage } = await import("../src/mobile-history.js");
+  const page = { thread: parents[0], turns: [{ id: "turn", items: [{ id: "message" }] }] };
+  const { syncToken } = mobileHistoryPage(page);
+  assert.equal(mobileHistoryPage(page, syncToken).retained.turn, 1);
+  peer.emit("notification", { method: "account/updated", params: {} });
+  assert.equal(mobileHistoryPage(page, syncToken).retained, undefined, "account changes expire mobile history cursors");
+  await get("/api/projects");
+  assert.equal(calls.length, 14);
+  peer.emit("disconnected");
+});
+
+test("an older peer rejecting ancestorThreadId keeps ordinary children and cannot mix archived roots", async t => {
+  let peer, probes = 0;
+  t.mock.method(CodexClient.prototype, "request", async function (method, params) {
+    peer = this;
+    if (method === "thread/turns/list") return { data: [{ status: "failed" }] };
+    if (params.ancestorThreadId) {
+      probes++;
+      throw Object.assign(new Error("unknown field ancestorThreadId"), { error: { code: -32602 } });
+    }
+    return { data: params.archived ? [{ ...main, id: "archived-parent" }, child("done")] : [{ ...main, historyMode: "paginated" }] };
+  });
+  for (let i = 0; i < 2; i++) {
+    const projects = await get("/api/projects");
+    assert.equal(projects.total, 1);
+    assert.equal(projects.data[0].threads[0].subagents[0].agentStatus, "failed");
+  }
+  assert.equal(probes, 1);
+  peer.emit("disconnected");
+  await get("/api/projects");
+  assert.equal(probes, 2);
+  peer.emit("disconnected");
+});
+
+test("a parent event discovers a new untitled remote child without waiting for a parent revision", async t => {
+  let peer, current = null, requests = 0;
+  const parent = { ...main, historyMode: "paginated" };
+  t.mock.method(CodexClient.prototype, "request", async function (method, params) {
+    peer = this;
+    if (method === "thread/turns/list") return { data: [{ status: "completed" }] };
+    if (!params.ancestorThreadId) return { data: params.archived ? [] : [parent] };
+    requests++;
+    return { data: !params.archived && current ? [current] : [] };
+  });
+  const status = async () => (await get("/api/projects")).data[0].threads[0].subagents[0]?.agentStatus;
+  const notify = kind => peer.emit("notification", { method: "item/completed", params: {
+    threadId: "main", completedAtMs: Date.now(), item: { type: "subAgentActivity", agentThreadId: "new", kind },
+  } });
+  assert.equal(await status(), undefined);
+  current = child("new");
+  notify("started");
+  assert.equal(await status(), "active");
+  current = child("new", { type: "active", activeFlags: ["waitingOnApproval"] });
+  notify("completed");
+  assert.equal(await status(), "waiting", "direct live status takes precedence over the parent's generic event");
+  current = child("new", { type: "systemError" });
+  notify("interacted");
+  assert.equal(await status(), "failed");
+  assert.equal(requests, 8);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  peer.emit("disconnected");
+});

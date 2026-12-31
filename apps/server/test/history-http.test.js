@@ -125,21 +125,41 @@ test('reconnect replays only missing events and reconciles gaps or server restar
 });
 
 test('selected external history updates arrive without waiting for the project scan', async t => {
-  t.mock.method(CodexClient.prototype, 'request', async method => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  const advance = ms => { now += ms; t.mock.timers.tick(ms); };
+  const listing = t.mock.method(CodexClient.prototype, 'request', async method => {
     assert.equal(method, 'thread/list');
     return { data: [] };
   });
   const id = '11111111-1111-4111-8111-111111111111';
   const selected = response();
   const other = response();
+  const global = response();
+  const notices = () => (selected.chunks.join('').match(/event: history\/changed/g) || []).length;
+  const burst = () => {
+    for (let index = 0; index < 5; index++) notifyHistoryChanged('/fixture/rollout-2026-10-03-' + id + '.jsonl');
+  };
   try {
     await handle(req, selected, new URL(`http://localhost/api/threads/${id}/stream`));
     await handle(req, other, new URL('http://localhost/api/threads/other/stream'));
-    for (let index = 0; index < 5; index++) notifyHistoryChanged(`/fixture/rollout-2026-10-03-${id}.jsonl`);
-    await new Promise(resolve => setTimeout(resolve, 150));
-    assert.equal((selected.chunks.join('').match(/event: history\/changed/g) || []).length, 1);
+    burst();
+    await handle(req, global, new URL('http://localhost/api/events?view=mobile'));
+    advance(1);
+    assert.ok(listing.mock.callCount() > 0, 'a new connection preempts a scheduled scan');
+    assert.equal(notices(), 0);
+    advance(15);
+    assert.equal(notices(), 1);
+    burst();
+    advance(40);
+    burst();
+    advance(39);
+    assert.equal(notices(), 1, 'continuous writes are rate-limited');
+    advance(1);
+    assert.equal(notices(), 2, 'later writes cannot push a scheduled notification back');
     assert.doesNotMatch(other.chunks.join(''), /event: history\/changed/);
-  } finally { selected.emit('close'); other.emit('close'); }
+  } finally { selected.emit('close'); other.emit('close'); global.emit('close'); }
 });
 
 test('disconnect clears approvals and questions whose upstream requests no longer exist', async t => {
@@ -159,5 +179,149 @@ test('disconnect clears approvals and questions whose upstream requests no longe
     const res = response();
     await handle(req, res, new URL(`http://localhost/api/${route}`));
     assert.deepEqual(JSON.parse(res.chunks.join('')).data, []);
+  }
+});
+
+test('mobile events send each delta once, redact tool output, and keep the legacy stream intact', async t => {
+  let peer;
+  t.mock.method(CodexClient.prototype, 'listModels', async function() { peer = this; return { data: [] }; });
+  t.mock.method(CodexClient.prototype, 'request', async () => ({ data: [] }));
+  await handle(req, response(), new URL('http://localhost/api/models'));
+  const global = response(), mobile = response(), legacy = response();
+  try {
+    await handle(req, global, new URL('http://localhost/api/events?view=mobile'));
+    await handle(req, mobile, new URL('http://localhost/api/threads/live/stream?view=mobile'));
+    await handle(req, legacy, new URL('http://localhost/api/threads/live/stream'));
+    peer.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: 'live', delta: 'once' } });
+    peer.emit('notification', { method: 'item/completed', params: { threadId: 'live',
+      item: { id: 'cmd', type: 'commandExecution', command: 'rg fixture', aggregatedOutput: 'ONLY_FOR_LEGACY' } } });
+    assert.equal((mobile.chunks.join('').match(/"once"/g) || []).length, 1);
+    assert.match(mobile.chunks.join(''), /rg fixture/);
+    assert.doesNotMatch(mobile.chunks.join(''), /ONLY_FOR_LEGACY|event: delta/);
+    assert.doesNotMatch(global.chunks.join(''), /event: notification|ONLY_FOR_LEGACY/);
+    assert.match(legacy.chunks.join(''), /event: delta/);
+    assert.match(legacy.chunks.join(''), /ONLY_FOR_LEGACY/);
+  } finally {
+    for (const stream of [mobile, legacy, global]) stream.emit('close');
+  }
+});
+
+async function postChunks(route, chunks) {
+  const { Readable } = await import('node:stream');
+  const request = Object.assign(Readable.from(chunks), { method: 'POST', headers: req.headers });
+  const res = response();
+  await handle(request, res, new URL('http://localhost/api/' + route));
+  return res;
+}
+
+test('explicit approval choices are authoritative and request keys protect reused IDs', async t => {
+  let peer, accepted;
+  t.mock.method(CodexClient.prototype, 'listModels', async function() { peer = this; return { data: [] }; });
+  t.mock.method(CodexClient.prototype, 'request', async () => ({ data: [] }));
+  t.mock.method(CodexClient.prototype, 'respondServerRequest', (id, result) => { accepted = result; });
+  await handle(req, response(), new URL('http://localhost/api/models'));
+  const approval = async choices => {
+    peer.emit('serverRequest', { id: 4, method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'fixture', availableDecisions: choices } });
+    const res = response();
+    await handle(req, res, new URL('http://localhost/api/approvals'));
+    return JSON.parse(res.chunks.join('')).data.find(record => record.id === '4');
+  };
+  const first = await approval([{ acceptWithExecpolicyAmendment: {} }]);
+  assert.deepEqual(first.availableDecisions, []);
+  const post = (decision, requestKey) => postChunks('approvals/4/respond', [JSON.stringify({ decision, requestKey })]);
+  await assert.rejects(post('accept', first.requestKey), { status: 422 });
+  const second = await approval(['accept', 'cancel']);
+  assert.equal((await post('accept', first.requestKey)).status, 409);
+  await assert.rejects(post('acceptForSession', second.requestKey), { status: 422 });
+  assert.equal(accepted, undefined);
+  assert.equal((await post('cancel', second.requestKey)).status, 200);
+  assert.deepEqual(accepted, { decision: 'cancel' });
+});
+
+test('split UTF-8 request bytes survive and oversized or malformed bodies never reach Codex', async t => {
+  let peer, accepted;
+  t.mock.method(CodexClient.prototype, 'listModels', async function() { peer = this; return { data: [] }; });
+  t.mock.method(CodexClient.prototype, 'respondServerRequest', (id, result) => { accepted = result; });
+  await handle(req, response(), new URL('http://localhost/api/models'));
+  peer.emit('serverRequest', { id: 17, method: 'item/tool/requestUserInput', params: { questions: [{ id: 'a' }] } });
+  const path = 'inputs/17/respond';
+  await assert.rejects(postChunks(path, ['中'.repeat(400000)]), { status: 413 });
+  await assert.rejects(postChunks(path, [Buffer.from([255])]), { status: 400 });
+  assert.equal(accepted, undefined);
+  const body = { answers: { a: { answers: ['你好🙂'] } } };
+  const bytes = Buffer.from(JSON.stringify(body));
+  const cut = bytes.indexOf(Buffer.from('好')) + 1;
+  await postChunks(path, [bytes.subarray(0, cut), bytes.subarray(cut)]);
+  assert.deepEqual(accepted, body);
+});
+
+test('real GET negotiates gzip and mobile prefixes without breaking legacy JSON', async t => {
+  const http = await import('node:http');
+  const { gunzipSync } = await import('node:zlib');
+  t.mock.method(CodexClient.prototype, 'request', async () => ({ thread }));
+  const server = http.createServer((request, res) => handle(request, res, new URL(request.url, 'http://localhost')));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const get = (encoding, extra = '') => new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port: server.address().port,
+      path: '/api/threads/example?limit=12&view=compact' + extra,
+      headers: { ...req.headers, 'accept-encoding': encoding } }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const compressed = response.headers['content-encoding'] === 'gzip';
+        resolve({ headers: response.headers, bytes: raw.length, body: JSON.parse(compressed ? gunzipSync(raw) : raw) });
+      });
+    }).on('error', reject);
+  });
+  const plain = await get('br, gzip;q=0.000');
+  assert.equal(plain.headers['content-encoding'], undefined);
+  assert.equal(plain.headers.vary, 'Accept-Encoding');
+  const compressed = await get('br, gzip;q=0.8', '&sync=1');
+  assert.equal(compressed.headers['content-encoding'], 'gzip');
+  assert.ok(compressed.bytes < plain.bytes);
+  const { syncToken, ...detail } = compressed.body;
+  assert.ok(syncToken);
+  assert.deepEqual(detail, plain.body);
+  const update = await get('gzip', '&sync=1&base=' + syncToken);
+  assert.equal(update.body.baseToken, syncToken);
+  assert.equal(Object.keys(update.body.retained).length, 12);
+  assert.ok(update.body.turns.every(turn => turn.items.length === 0 && turn.processItemCount === 1));
+});
+
+test('hidden agent items cannot leak via subsequent events, replay, or older snapshots', async t => {
+  let peer;
+  t.mock.method(CodexClient.prototype, 'listModels', async function() { peer = this; return { data: [] }; });
+  t.mock.method(CodexClient.prototype, 'request', async method => method === 'thread/list' ? { data: [] } : { thread });
+  await handle(req, response(), new URL('http://localhost/api/models'));
+  const threadId = 'visibility';
+  const emit = (method, extra) => peer.emit('notification', { method, params: { threadId, turnId: 'a', ...extra } });
+  const streamURL = new URL('http://localhost/api/threads/visibility/stream?view=mobile');
+  const mobile = response(), legacy = response(), replay = response();
+  const item = { id: 'x', type: 'agentMessage', text: 'HIDDEN_BODY' };
+  const hidden = { ...item, moderation: { display: { mode: 'hide' } } };
+  try {
+    emit('item/agentMessage/delta', { itemId: 'x', delta: 'EARLIER_PREFIX' });
+    emit('item/agentMessage/delta', { itemId: 'y', delta: 'VISIBLE_REPLY' });
+    await handle(req, mobile, streamURL);
+    await handle(req, legacy, new URL('http://localhost/api/threads/visibility/stream'));
+    for (const stream of [mobile, legacy]) stream.chunks.length = 0;
+    emit('item/completed', { item: hidden });
+    emit('item/agentMessage/delta', { itemId: 'x', delta: 'HIDDEN_SUFFIX' });
+    emit('item/completed', { item });
+    emit('turn/moderationMetadata', { metadata: { text: 'OPAQUE_METADATA' } });
+    emit('turn/completed', { turn: { id: 'a', items: [item, { ...hidden, id: 'z' }] } });
+    await handle(req, replay, new URL('http://localhost/api/threads/visibility/stream'));
+    for (const stream of [mobile, legacy, replay]) {
+      const text = stream.chunks.join('');
+      assert.match(text, /item\/removed/);
+      assert.doesNotMatch(text, /HIDDEN_|EARLIER_PREFIX|OPAQUE_METADATA/);
+    }
+    assert.match(replay.chunks.join(''), /VISIBLE_REPLY/);
+  } finally {
+    for (const stream of [mobile, legacy, replay]) stream.emit('close');
   }
 });

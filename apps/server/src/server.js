@@ -1,4 +1,5 @@
 import http from "node:http";
+import { gzip } from "node:zlib";
 import crypto from "node:crypto";
 import os from "node:os";
 import fs from "node:fs/promises";
@@ -7,9 +8,13 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
-import { config } from "./config.js";
+import { config, validateProviderCommands } from "./config.js";
 import { CodexClient, CodexError } from "./codex-client.js";
-import { archiveCliThread, listCliThreads, readCliThreadById, threadIdFromPath, watchCliSessions } from "./cli-sessions.js";
+import { turnWindow } from "./codex-history-index.js";
+import { codexPages, loadNativeItems, readNativeThread } from "./codex-pages.js";
+import { isHiddenAgentMessage, nativeItem } from "./codex-items.js";
+import { clearMobileHistory, mobileHistoryPage } from "./mobile-history.js";
+import { archiveCliThread, cliMessageReader, findSessionFiles, listCliThreads, readCliThreadById, supportsCompressedHistory, threadIdFromPath, watchCliSessions } from "./cli-sessions.js";
 import {
   isWindowsPlatform,
   resumeThread as resumeWindowsThread,
@@ -25,7 +30,7 @@ import { mediaAttachments } from "./media-attachments.js";
 import { collaborationModeParams } from "./collaboration-mode.js";
 import { MessageQueue } from "./message-queue.js";
 import { createInlineMediaCache } from "./inline-media.js";
-import { agentStatus, flattenThreads, observedThreadIds, threadAgentStatus, threadRelationship, threadsWithHierarchy } from "./thread-hierarchy.js";
+import { flattenThreads, isInternalThread, nextAgentState, observedThreadIds, supersedesAgentState, threadAgentStatus, threadRelationship, threadsWithHierarchy } from "./thread-hierarchy.js";
 
 const client = new CodexClient();
 const qwenProvider = new QwenProvider();
@@ -33,14 +38,15 @@ const claudeProvider = new ClaudeProvider();
 const execFile = promisify(execFileCallback);
 const subscribers = new Map();
 const unsubscribeTimers = new Map();
-const ownedRunningThreads = new Set();
-const unconfirmedForkWrites = new Set();
-const streamLeaseTimers = new Map();
+const ownedRunningThreads = new Map();
+const pendingWrites = new Set();
+const recentWrites = new Set();
 const globalSubscribers = new Set();
 const eventHistory = new Map();
 const pendingApprovals = new Map();
 const pendingInputs = new Map();
 const EVENT_HISTORY_LIMIT = 250;
+const EVENT_HISTORY_BYTES = 2 * 1024 * 1024;
 const APPROVAL_HISTORY_FILE = path.join(config.stateDir, "approval-history.json");
 const UPLOAD_ROOT = path.join(config.stateDir, "uploads");
 const INLINE_MEDIA_ROOT = path.join(config.stateDir, "inline-media");
@@ -50,7 +56,10 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const messageQueue = new MessageQueue({
   file: path.join(config.stateDir, "message-queue.json"),
   send: sendThreadMessage,
-  inspect: async threadId => ({ ...await readThreadDetail(threadId), busy: ownedRunningThreads.has(threadId) }),
+  inspect: async (threadId, turnId) => ({
+    ...await readThreadDetail(threadId, { messagesOnly: true, limit: 1, around: turnId }),
+    busy: ownedRunningThreads.has(threadId),
+  }),
   changed: (threadId, queue) => broadcastGlobal("queue/changed", { threadId, ...queue }),
 });
 let approvalHistory = null;
@@ -62,10 +71,15 @@ let latestProjectSnapshot = null;
 let syncInFlight = false;
 let syncAgainReason = null;
 let syncTimer = null;
+let syncDueAt = 0;
+let nextListScan = 0;
 let syncInterval = null;
 let stopWatchingSessions = null;
 let archiveRevision = 0;
 let historyChangeTimer = null;
+let nextHistoryNotice = 0;
+const changeBatchMs = 16;
+const minRefreshIntervalMs = 80;
 const changedHistoryThreads = new Set();
 let latestThreadHierarchy = [];
 const apiAgentStatusCache = new Map();
@@ -88,9 +102,8 @@ async function loadApprovalHistory() {
 }
 
 function approvalResolutionText(approval, decision) {
-  const title = decision === "decline"
-    ? "用户已禁止操作"
-    : (decision === "acceptForSession" ? "用户已永久允许当前会话" : "用户已允许操作");
+  const title = ({ decline: "用户已禁止操作", cancel: "用户已取消任务",
+    acceptForSession: "用户已允许本会话中的同类操作", accept: "用户已允许操作" })[decision] || "审批已处理";
   const details = [];
   if (approval.reason) details.push(`说明：${approval.reason}`);
   const context = approval.networkApprovalContext;
@@ -107,7 +120,7 @@ function approvalResolutionText(approval, decision) {
 }
 
 async function recordApprovalResolution(approval, decision) {
-  if (!approval?.threadId || !approval?.turnId || !decision) return;
+  if (!approval?.threadId || !approval?.turnId || typeof decision !== "string") return;
   const history = await loadApprovalHistory();
   const id = `approval-${approval.id}-${decision}`;
   const record = {
@@ -119,7 +132,7 @@ async function recordApprovalResolution(approval, decision) {
       id,
       command: approvalResolutionText(approval, decision),
       activity: "approval",
-      status: decision === "decline" ? "declined" : "completed",
+      status: ["decline", "cancel"].includes(decision) ? "declined" : "completed",
       exitCode: null,
       duration: null,
       createdAt: Date.now() / 1000,
@@ -212,35 +225,62 @@ function normalizeModel(model, configuredDefault = null) {
 }
 
 function usesWindowsCliFallback() {
-  return isWindowsPlatform() && (!client.socket || client.socket.closed);
+  return isWindowsPlatform() && config.historySource === "cli-local" && (!client.socket || client.socket.closed);
 }
 
-function usesQwenProvider() {
-  return config.agentProvider === "qwen";
-}
-
-function usesClaudeProvider() {
-  return config.agentProvider === "claude";
-}
-
-function usesBothProviders() {
-  return config.agentProvider === "both";
-}
-
-function usesAllProviders() {
-  return config.agentProvider === "all";
-}
+const cliProviders = { qwen: qwenProvider, claude: claudeProvider };
+const threadProviders = new Map();
 
 function hasCodexProvider() {
-  return ["codex", "both", "all"].includes(config.agentProvider);
+  return config.providers.includes("codex");
 }
 
-async function isQwenThread(threadId) {
-  return usesQwenProvider() || usesBothProviders() && await qwenProvider.hasThread(threadId) || usesAllProviders() && await qwenProvider.hasThread(threadId);
+function rememberProvider(threadId, provider) {
+  if (config.providers.length === 1) return;
+  const previous = threadProviders.get(threadId);
+  threadProviders.set(threadId, previous === undefined || previous === provider ? provider : null);
 }
 
-async function isClaudeThread(threadId) {
-  return usesClaudeProvider() || usesAllProviders() && await claudeProvider.hasThread(threadId);
+async function providerForThread(threadId) {
+  if (config.providers.length === 1) return config.providers[0];
+  // Restored queues and direct links can arrive before the first project list.
+  if (!threadProviders.has(threadId)) await pendingThreadLists.get(false)?.read;
+  if (!threadProviders.has(threadId)) {
+    const providers = config.providers.filter(name => name !== "codex");
+    const found = await Promise.all(providers.map(name => cliProviders[name].hasThread(threadId)));
+    const matches = providers.filter((_, index) => found[index]);
+    // Imported CLI sessions can share a bare UUID with each other or Codex.
+    if (matches.length === 1 && hasCodexProvider() && await codexHasThread(threadId)) matches.push("codex");
+    for (const name of matches) rememberProvider(threadId, name);
+  }
+  const known = threadProviders.get(threadId);
+  if (known === null) throw Object.assign(new Error("Thread ID belongs to multiple providers"), { status: 409 });
+  if (known) return known;
+  if (hasCodexProvider()) return "codex";
+  throw Object.assign(new Error("Thread not found"), { status: 404 });
+}
+
+async function codexHasThread(threadId) {
+  if (config.historySource === "cli-local") {
+    return (await findSessionFiles()).some(file => threadIdFromPath(file) === threadId);
+  }
+  try {
+    const result = await client.request("thread/read", { threadId, includeTurns: false });
+    if ((result.thread || result).id !== threadId) {
+      throw Object.assign(new Error("Could not verify thread ownership"), { status: 409 });
+    }
+    return true;
+  } catch (error) {
+    if (error.status === 404 || error.error && /thread .*not found|no rollout found/i.test(error.message)) return false;
+    throw error;
+  }
+}
+
+async function providerRows(load) {
+  const results = await Promise.allSettled(config.providers.map(load));
+  if (results.every(result => result.status === "rejected")) throw results[0].reason;
+  return results.flatMap((result, index) => result.status === "fulfilled"
+    ? result.value.map(row => ({ ...row, provider: config.providers[index] })) : []);
 }
 
 function normalizeModelsResponse(result, configuredDefault = null) {
@@ -254,53 +294,35 @@ function normalizeModelsResponse(result, configuredDefault = null) {
 }
 
 async function listModels() {
-  if (usesQwenProvider()) return qwenProvider.listModels();
-  if (usesClaudeProvider()) return claudeProvider.listModels();
-  if (usesBothProviders()) {
-    const configuredDefault = configuredCodexReasoningEffort();
-    const [codexResult, qwenResult] = await Promise.allSettled([
-      (async () => normalizeModelsResponse(
-        usesWindowsCliFallback()
-          ? await listModelsViaStdio({ codexBin: config.codexBin })
-          : await client.listModels(),
-        configuredDefault,
-      ))(),
-      qwenProvider.listModels(),
-    ]);
-    const data = [];
-    if (codexResult.status === "fulfilled") data.push(...(codexResult.value.data || []).map((model) => ({ ...model, provider: "codex" })));
-    if (qwenResult.status === "fulfilled") data.push(...(qwenResult.value.data || []));
-    return { data };
-  }
-  if (usesAllProviders()) {
-    const [codexResult, qwenResult, claudeResult] = await Promise.allSettled([
-      (usesWindowsCliFallback() ? listModelsViaStdio({ codexBin: config.codexBin }) : client.listModels())
-        .then((result) => normalizeModelsResponse(result, configuredCodexReasoningEffort())),
-      qwenProvider.listModels(),
-      claudeProvider.listModels(),
-    ]);
-    const data = [];
-    if (codexResult.status === "fulfilled") data.push(...(codexResult.value.data || []).map((model) => ({ ...model, provider: "codex" })));
-    if (qwenResult.status === "fulfilled") data.push(...(qwenResult.value.data || []));
-    if (claudeResult.status === "fulfilled") data.push(...(claudeResult.value.data || []));
-    return { data };
-  }
-  if (usesWindowsCliFallback()) {
-    return normalizeModelsResponse(await listModelsViaStdio({ codexBin: config.codexBin }), configuredCodexReasoningEffort());
-  }
-  return normalizeModelsResponse(
-    await client.listModels(),
-    configuredCodexReasoningEffort(),
-  );
+  const load = async name => {
+    if (name !== "codex") return cliProviders[name].listModels();
+    const models = usesWindowsCliFallback() ? await listModelsViaStdio({ codexBin: config.codexBin }) : await client.listModels();
+    return normalizeModelsResponse(models, configuredCodexReasoningEffort());
+  };
+  if (config.providers.length === 1) return load(config.providers[0]);
+  return { data: await providerRows(async name => (await load(name)).data || []) };
 }
 
 function json(res, status, body) {
-  res.writeHead(status, {
+  const payload = JSON.stringify(body);
+  const headers = {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "access-control-allow-origin": "*",
-  });
-  res.end(JSON.stringify(body));
+    vary: "Accept-Encoding",
+  };
+  const encodings = res.req?.headers?.["accept-encoding"] || "";
+  if (payload.length >= 2048 && res.req?.method === "GET"
+      && encodings.split(",").some(value => /^\s*gzip\s*(?:;\s*q=(?:1(?:\.0+)?|0?\.\d*[1-9]\d*))?\s*$/i.test(value))) {
+    return gzip(payload, { level: 1 }, (error, compressed) => {
+      if (res.destroyed) return;
+      if (!error) headers["content-encoding"] = "gzip";
+      res.writeHead(status, headers);
+      res.end(error ? payload : compressed);
+    });
+  }
+  res.writeHead(status, headers);
+  res.end(payload);
 }
 
 function fileContentType(filePath) {
@@ -326,22 +348,10 @@ function fileContentType(filePath) {
 }
 
 async function sendFilePreview(res, candidate, previewRoot = null) {
-  const filePath = await normalizeWorkspacePath(candidate);
-  await inlineMedia.wait(filePath);
-  const realFile = await fs.realpath(filePath);
-  const roots = [...config.fileRoots, UPLOAD_ROOT, INLINE_MEDIA_ROOT, ...(latestProjectSnapshot?.projects || []).map(project => project.cwd).filter(Boolean)];
-  const withinRealRoots = async values => {
-    for (const root of values) {
-      try { if (isPathInside(await fs.realpath(root), realFile)) return true; } catch {}
-    }
-    return false;
-  };
-  if (!await withinRealRoots(roots) && !await withinRealRoots(projectRootsFromThreads(await listAllThreads(false)))) {
-    throw Object.assign(new Error("File target is outside allowed file roots"), { status: 403 });
-  }
+  const { target: filePath } = await normalizeWorkspacePath(candidate);
   if (previewRoot) {
-    const root = await fs.realpath(await normalizeWorkspacePath(previewRoot));
-    if (!isPathInside(root, realFile)) {
+    const { target: root } = await normalizeWorkspacePath(previewRoot);
+    if (!isPathInside(root, filePath)) {
       const error = new Error("HTML resources must remain inside the document directory");
       error.status = 403;
       throw error;
@@ -384,15 +394,37 @@ function writeResultUnconfirmed(error) {
   return !error.error && !(error.status >= 400 && error.status < 500);
 }
 
-function isImage(filePath) {
-  return /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(filePath);
+function checkWriteKey(threadId, clientId) {
+  const key = clientId && JSON.stringify([threadId, clientId]);
+  if (key && (pendingWrites.has(key) || recentWrites.has(key))) {
+    throw Object.assign(new Error("这条消息已提交，请刷新核对发送结果"), { status: 409, sendUnconfirmed: true });
+  }
+  return key;
 }
 
-function normalizePath(candidate) {
-  return normalizeAllowedPath(candidate, {
-    defaultPath: config.defaultCwd,
-    roots: config.fileRoots,
-  });
+async function submitWrite(threadId, clientId, write) {
+  // Retain only IDs for recent accepted or uncertain requests. A known
+  // rejection is safe to correct and retry, even on an already-created fork.
+  const key = checkWriteKey(threadId, clientId);
+  if (key) pendingWrites.add(key);
+  let retain = true;
+  try {
+    return await write();
+  } catch (error) {
+    retain = writeResultUnconfirmed(error);
+    error.sendUnconfirmed = retain;
+    throw error;
+  } finally {
+    if (key) {
+      pendingWrites.delete(key);
+      if (retain) recentWrites.add(key);
+      if (recentWrites.size > 4096) recentWrites.delete(recentWrites.values().next().value);
+    }
+  }
+}
+
+function isImage(filePath) {
+  return /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(filePath);
 }
 
 function sandboxPolicyFor(sandbox) {
@@ -415,15 +447,29 @@ function authOk(req, url) {
 
 function body(req) {
   return new Promise((resolve, reject) => {
-    let value = "";
+    const chunks = [];
+    const limit = 1024 * 1024;
+    let size = 0;
     req.on("data", (chunk) => {
-      value += chunk;
-      if (value.length > 1024 * 1024) reject(new Error("Request body too large"));
+      if (size > limit) return;
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += bytes.length;
+      if (size > limit) {
+        chunks.length = 0;
+        return reject(Object.assign(new Error("Request body too large"), { status: 413 }));
+      }
+      chunks.push(bytes);
     });
     req.on("end", () => {
-      if (!value) return resolve({});
-      try { resolve(JSON.parse(value)); } catch { reject(new Error("Request body must be valid JSON")); }
+      if (size > limit) return;
+      if (!size) return resolve({});
+      try {
+        const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+        if (value && typeof value === "object" && !Array.isArray(value)) return resolve(value);
+      } catch {}
+      reject(Object.assign(new Error("Request body must be a JSON object"), { status: 400 }));
     });
+    req.on("aborted", () => reject(Object.assign(new Error("Request aborted"), { status: 400 })));
     req.on("error", reject);
   });
 }
@@ -476,21 +522,74 @@ function writeSse(res, event, data, id = null) {
 }
 
 function broadcastGlobal(event, data) {
-  for (const res of globalSubscribers) writeSse(res, event, data);
+  for (const res of globalSubscribers) {
+    if (event !== "notification" || !res.cloudexMobile) writeSse(res, event, data);
+  }
 }
 
 function remember(message) {
   const threadId = getThreadId(message);
   if (!threadId) return null;
-  const history = eventHistory.get(threadId) || [];
-  const record = { id: `${eventEpoch}:${++eventSequence}`, message };
-  history.push(record);
-  if (history.length > EVENT_HISTORY_LIMIT) history.splice(0, history.length - EVENT_HISTORY_LIMIT);
+  const history = eventHistory.get(threadId) || { records: [], bytes: 0, truncated: false, hidden: new Set() };
+  if (message.method === "item/removed") {
+    const id = message.params.itemId;
+    history.hidden.add(id);
+    if (history.hidden.size > EVENT_HISTORY_LIMIT) history.hidden.delete(history.hidden.values().next().value);
+    // A streamed prefix can predate the display decision. A reconnect must
+    // never play it back, including inside an earlier full turn snapshot.
+    history.records = history.records.filter(record => {
+      const params = record.message.params;
+      const includes = turn => turn?.items?.some(item => item.id === id);
+      return params?.itemId !== id && params?.item?.id !== id && !includes(params?.turn)
+        && !params?.thread?.turns?.some(includes);
+    });
+    history.bytes = history.records.reduce((sum, record) => sum + record.bytes, 0);
+  }
+  const record = { id: `${eventEpoch}:${++eventSequence}`, message, bytes: Buffer.byteLength(JSON.stringify(message)) };
+  history.records.push(record);
+  history.bytes += record.bytes;
+  while (history.records.length > EVENT_HISTORY_LIMIT || history.bytes > EVENT_HISTORY_BYTES) {
+    history.bytes -= history.records.shift().bytes;
+    history.truncated = true;
+  }
+  eventHistory.delete(threadId);
   eventHistory.set(threadId, history);
+  if (eventHistory.size > 32) eventHistory.delete(eventHistory.keys().next().value);
   return record;
 }
 
+function writeThreadRecord(res, { message, id }) {
+  if (res.cloudexMobile) {
+    const { method, params } = message;
+    if (["item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/reasoning/textDelta"].includes(method)) return;
+    if (params?.item && !params.item.attachments?.length) {
+      const item = nativeItem(params.item, params.item.startedAtMs, params.item.completedAtMs);
+      if (!item && params.item.type !== "subAgentActivity") return;
+      if (item) message = { ...message, params: { ...params, item } };
+    } else if (params?.turn?.items) {
+      const { items, ...turn } = params.turn;
+      message = { ...message, params: { ...params, turn } };
+    } else if (params?.thread?.turns) {
+      const { turns, ...thread } = params.thread;
+      message = { ...message, params: { ...params, thread } };
+    }
+  }
+  writeSse(res, "notification", message, id);
+  if (!res.cloudexMobile && message.method === "item/agentMessage/delta") {
+    writeSse(res, "delta", { delta: message.params?.delta || "", raw: message }, id);
+  }
+}
+
 function withMediaReferences(item) {
+  if (item.type === "userMessage" && Array.isArray(item.content)) {
+    return { ...item, content: item.content.map(part => {
+      if (!["image", "input_image"].includes(part.type) || !part.url?.startsWith("data:image/")) return part;
+      const [image] = inlineMedia.externalize([{ path: part.url }]);
+      if (image.path === part.url) return part;
+      const { url, ...metadata } = part;
+      return { ...metadata, path: image.path, name: part.name || path.basename(image.path) };
+    }) };
+  }
   const images = mediaAttachments(item);
   if (images.length) {
     const { result: _result, output: _output, ...metadata } = item;
@@ -500,31 +599,67 @@ function withMediaReferences(item) {
 }
 
 function publish(message) {
-  if (message.params?.item) {
-    message = { ...message, params: { ...message.params, item: withMediaReferences(message.params.item) } };
-  }
   const threadId = getThreadId(message);
-  if (threadId && ["turn/started", "turn/completed", "turn/failed", "turn/interrupted", "turn/cancelled", "turn/canceled", "thread/status/changed"].includes(message.method)) apiAgentStatusCache.delete(threadId);
-  const activity = message.params?.item;
-  if (threadId && activity?.type === "collabAgentToolCall") {
-    const states = runtimeSubagentStates.get(threadId) || {};
-    for (const [id, value] of Object.entries(activity.agentsStates || {})) {
-      states[id] = { status: agentStatus(value.status), updatedAt: Date.now() / 1000 };
-      apiAgentStatusCache.delete(id);
+  const params = message.params;
+  if (message.method === "turn/moderationMetadata") {
+    // This opaque field is not an item or user-facing text.
+    message = { method: message.method, params: { threadId, turnId: params?.turnId } };
+  } else if (message.method !== "item/removed") {
+    const id = params?.item?.id || params?.itemId;
+    if (id && eventHistory.get(threadId)?.hidden.has(id)) return;
+    if (isHiddenAgentMessage(params?.item)) {
+      if (threadId && id) publish({ method: "item/removed", params: { threadId, turnId: params.turnId, itemId: id } });
+      return;
     }
-    runtimeSubagentStates.set(threadId, states);
-    scheduleThreadSync("subagent-status", 100);
+    if (params?.item) {
+      message = { ...message, params: { ...params, item: withMediaReferences(params.item) } };
+    } else if (params?.turn?.items || params?.thread?.turns) {
+      const clean = turn => !turn.items ? turn : { ...turn, items: turn.items.filter(item => {
+        if (eventHistory.get(threadId)?.hidden.has(item.id)) return false;
+        if (!isHiddenAgentMessage(item)) return true;
+        if (threadId && item.id) publish({ method: "item/removed", params: { threadId, turnId: turn.id, itemId: item.id } });
+        return false;
+      }) };
+      message = { ...message, params: params.turn?.items
+        ? { ...params, turn: clean(params.turn) }
+        : { ...params, thread: { ...params.thread, turns: params.thread.turns.map(clean) } } };
+    }
+  }
+  if (threadId && ["turn/started", "turn/completed", "turn/failed", "turn/interrupted", "turn/cancelled", "turn/canceled", "thread/status/changed"].includes(message.method)) apiAgentStatusCache.delete(threadId);
+  if (message.method === "account/updated") {
+    resetSubagentCache();
+    clearMobileHistory();
+    eventHistory.clear();
+    latestProjectSnapshot = null;
+    latestThreadHierarchy = [];
+    threadProviders.clear();
+    latestThreadSignature = "";
+    archiveRevision++;
+    scheduleThreadSync("account-changed", 0);
+  }
+  const activity = message.params?.item;
+  if (threadId && ["collabAgentToolCall", "subAgentActivity"].includes(activity?.type)) {
+    observeSubagents(threadId, message.params);
+    scheduleThreadSync("subagent-status");
   }
   const record = remember(message);
+  const owned = ownedRunningThreads.get(threadId);
   if (threadId && message.method === "thread/status/changed" && ["idle", "systemError"].includes(message.params?.status?.type)) {
-    resolveUnconfirmedForkWrite(threadId);
+    resolveUnconfirmedWrite(threadId);
   }
   if (threadId && ["turn/completed", "turn/failed", "turn/interrupted", "turn/cancelled", "turn/canceled"].includes(message.method)) {
-    unconfirmedForkWrites.delete(threadId);
-    ownedRunningThreads.delete(threadId);
-    scheduleThreadUnsubscribe(threadId);
     const turnId = message.params?.turn?.id || message.params?.turnId;
     const status = message.params?.turn?.status || message.method.split("/")[1];
+    // A replayed start/completion pair can belong to a previous turn. Only
+    // the turn/start reply identifies which early completion is ours.
+    if (turnId && owned?.turnId === turnId) {
+      ownedRunningThreads.delete(threadId);
+      scheduleThreadUnsubscribe(threadId);
+    } else if (owned?.submitted && !owned.turnId && !owned.unconfirmed && turnId) {
+      (owned.earlyTerminal ??= new Map()).set(turnId, status);
+    } else if (!owned) {
+      scheduleThreadUnsubscribe(threadId);
+    }
     void messageQueue.finish(threadId, turnId, status).then(() => messageQueue.kick(threadId)).catch(error => console.warn("Queue:", error.message));
   }
   // Keep the global bus lossless so other local clients (including a CLI
@@ -544,15 +679,10 @@ function publish(message) {
     "turn/cancelled",
     "turn/canceled",
   ].includes(message.method)) {
-    scheduleThreadSync(`notification:${message.method}`, 200);
+    scheduleThreadSync(`notification:${message.method}`);
   }
   if (!threadId || !subscribers.has(threadId)) return;
-  for (const res of subscribers.get(threadId)) {
-    writeSse(res, "notification", message, record.id);
-    if (message.method === "item/agentMessage/delta") {
-      writeSse(res, "delta", { delta: message.params?.delta || "", raw: message }, record.id);
-    }
-  }
+  for (const res of subscribers.get(threadId)) writeThreadRecord(res, record);
 }
 
 client.on("notification", publish);
@@ -566,8 +696,8 @@ function approvalFromRequest(message) {
   const params = message.params || {};
   const command = Array.isArray(params.command) ? params.command.join(" ") : params.command;
   const availableDecisions = Array.isArray(params.availableDecisions)
-    ? params.availableDecisions.filter((value) => typeof value === "string")
-    : [];
+    ? [...new Set(params.availableDecisions.filter(value => ["accept", "acceptForSession", "decline", "cancel"].includes(value)))]
+    : ["accept", "acceptForSession", "decline"];
   const permissionSummary = [];
   if (params.permissions?.network?.enabled) permissionSummary.push("访问网络");
   const fileSystem = params.permissions?.fileSystem;
@@ -585,13 +715,16 @@ function approvalFromRequest(message) {
     grantRoot: params.grantRoot || null,
     commandActions: params.commandActions || null,
     networkApprovalContext: params.networkApprovalContext || null,
-    availableDecisions: availableDecisions.length > 0 ? availableDecisions : ["accept", "acceptForSession", "decline"],
+    availableDecisions,
     permissionSummary: permissionSummary.join("、") || null,
     requestedAt: Date.now(),
+    requestKey: crypto.randomUUID(),
   };
 }
 
 client.on("serverRequest", (message) => {
+  // The peer can reuse an RPC ID after reconnecting, including for a different method.
+  resolveServerRequest(String(message.id));
   if (["item/tool/requestUserInput", "tool/requestUserInput", "mcpServer/elicitation/request"].includes(message.method)) {
     const params = message.params || {};
     const fields = Object.entries(params.requestedSchema?.properties || {}).map(([key, value]) => {
@@ -607,8 +740,8 @@ client.on("serverRequest", (message) => {
       };
     });
     const method = message.method === "tool/requestUserInput" ? "item/tool/requestUserInput" : message.method;
-    const input = { ...params, id: String(message.id), method, fields };
-    pendingInputs.set(input.id, input);
+    const input = { ...params, id: String(message.id), method, fields, requestKey: crypto.randomUUID() };
+    pendingInputs.set(input.id, { input, rpcId: message.id });
     broadcastGlobal("input/requested", input);
     return;
   }
@@ -622,38 +755,46 @@ client.on("serverRequest", (message) => {
 client.on("notification", (message) => {
   if (message.method !== "serverRequest/resolved") return;
   const requestId = message.params?.requestId;
-  if (requestId === undefined) return;
-  const id = String(requestId);
-  if (pendingInputs.delete(id)) broadcastGlobal("input/resolved", { id });
-  const pendingApproval = pendingApprovals.get(id);
-  if (!pendingApproval) return;
+  if (requestId !== undefined) resolveServerRequest(String(requestId), message.params);
+});
+
+function resolveServerRequest(id, params = {}) {
+  const input = pendingInputs.get(id)?.input;
+  const approval = pendingApprovals.get(id)?.approval;
+  const request = input || approval;
+  if (!request) return;
+  if (params.threadId && request.threadId && params.threadId !== request.threadId) return;
+  if (params.turnId && request.turnId && params.turnId !== request.turnId) return;
+  if (input) {
+    pendingInputs.delete(id);
+    broadcastGlobal("input/resolved", { id, requestKey: input.requestKey, ...(input.threadId ? { threadId: input.threadId } : {}) });
+    return;
+  }
   pendingApprovals.delete(id);
-  const decision = message.params?.decision
-    || message.params?.response?.decision
-    || message.params?.result?.decision
-    || null;
-  void recordApprovalResolution(pendingApproval.approval, decision).catch((error) => {
+  const decision = params.decision || params.response?.decision || params.result?.decision || null;
+  void recordApprovalResolution(approval, decision).catch((error) => {
     console.error("Failed to persist approval history:", error.message);
   });
   broadcastGlobal("approval/resolved", {
     id,
-    threadId: message.params?.threadId || pendingApproval.approval.threadId || null,
+    requestKey: approval.requestKey,
+    threadId: params.threadId || approval.threadId || null,
     decision,
-    approval: pendingApproval.approval,
+    approval,
   });
-});
+}
 
 client.on("disconnected", () => {
-  ownedRunningThreads.clear();
-  for (const threadId of unconfirmedForkWrites) ownedRunningThreads.add(threadId);
-  for (const id of pendingInputs.keys()) broadcastGlobal("input/resolved", { id });
-  pendingInputs.clear();
-  for (const id of pendingApprovals.keys()) broadcastGlobal("approval/resolved", { id });
-  pendingApprovals.clear();
+  resetSubagentCache();
+  for (const owned of ownedRunningThreads.values()) {
+    if (owned.submitted) owned.unconfirmed = true;
+  }
+  for (const id of pendingInputs.keys()) resolveServerRequest(id);
+  for (const id of pendingApprovals.keys()) resolveServerRequest(id);
 });
 
-function resolveUnconfirmedForkWrite(threadId) {
-  if (!unconfirmedForkWrites.delete(threadId)) return;
+function resolveUnconfirmedWrite(threadId) {
+  if (!ownedRunningThreads.get(threadId)?.unconfirmed) return;
   ownedRunningThreads.delete(threadId);
   scheduleThreadUnsubscribe(threadId);
 }
@@ -671,32 +812,50 @@ export function scheduleThreadUnsubscribe(threadId, delay = 250) {
   unsubscribeTimers.set(threadId, timer);
 }
 
-export function renewThreadLease(threadId, delay = 20000) {
-  if (!subscribers.has(threadId)) return;
-  clearTimeout(streamLeaseTimers.get(threadId));
-  const timer = setTimeout(() => {
-    streamLeaseTimers.delete(threadId);
-    for (const res of subscribers.get(threadId) || []) res.destroy();
-    subscribers.delete(threadId);
-    scheduleThreadUnsubscribe(threadId);
-  }, delay);
-  streamLeaseTimers.set(threadId, timer);
+function streamLeaseId(url) {
+  const ids = url.searchParams.getAll("leaseId");
+  if (!ids.length) return null;
+  if (ids.length !== 1 || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(ids[0])) {
+    throw Object.assign(new Error("Invalid stream lease ID"), { status: 422 });
+  }
+  return ids[0].toLowerCase();
 }
 
-export function subscribe(threadId, res, leased = false) {
+export function renewThreadLease(threadId, delay, leaseId = null) {
+  for (const res of subscribers.get(threadId) || []) {
+    if (res.cloudexLease?.id === leaseId) res.cloudexLease.renew(delay);
+  }
+}
+
+export function subscribe(threadId, res, leased = false, leaseId = null) {
   if (!subscribers.has(threadId)) subscribers.set(threadId, new Set());
-  subscribers.get(threadId).add(res);
-  if (leased) renewThreadLease(threadId);
+  const streams = subscribers.get(threadId);
+  streams.add(res);
+  const keepAlive = setInterval(() => res.write(": keep-alive\n\n"), 15000);
+  let timer;
   const cleanup = () => {
-    subscribers.get(threadId)?.delete(res);
-    if (subscribers.get(threadId)?.size === 0) {
+    if (!streams.delete(res)) return;
+    clearInterval(keepAlive);
+    clearTimeout(timer);
+    if (!streams.size) {
       subscribers.delete(threadId);
-      clearTimeout(streamLeaseTimers.get(threadId));
-      streamLeaseTimers.delete(threadId);
       scheduleThreadUnsubscribe(threadId);
     }
   };
-  res.on("close", cleanup);
+  res.once("close", cleanup);
+  if (leased) {
+    // A reconnect can finish opening before the old socket reports close.
+    if (leaseId) for (const previous of streams) {
+      if (previous.cloudexLease?.id === leaseId) previous.cloudexLease.expire();
+    }
+    const expire = () => { cleanup(); res.destroy(); };
+    const renew = (delay = 20000) => {
+      clearTimeout(timer);
+      timer = setTimeout(expire, delay);
+    };
+    res.cloudexLease = { id: leaseId, renew, expire };
+    renew();
+  }
   return cleanup;
 }
 
@@ -708,32 +867,27 @@ function subscribeGlobal(res) {
 }
 
 function replayEvents(threadId, res, cursor) {
-  const history = eventHistory.get(threadId) || [];
+  const entry = eventHistory.get(threadId);
+  const history = entry?.records || [];
   const cursorIndex = cursor ? history.findIndex(record => record.id === cursor) : -1;
-  const resetRequired = Boolean(cursor && cursorIndex < 0);
+  const resetRequired = cursor ? cursorIndex < 0 : Boolean(entry?.truncated);
   writeSse(res, "replay-start", { threadId, resumed: Boolean(cursor), resetRequired });
   const records = resetRequired ? [] : cursor ? history.slice(cursorIndex + 1) : history;
-  for (const record of records) {
-    const { message } = record;
-    writeSse(res, "notification", message, record.id);
-    if (message.method === "item/agentMessage/delta") {
-      writeSse(res, "delta", { delta: message.params?.delta || "", raw: message }, record.id);
-    }
-  }
+  for (const record of records) writeThreadRecord(res, record);
   if (resetRequired) writeSse(res, "history/changed", { threadId, reason: "replay-gap" });
   const latestEventId = history.at(-1)?.id || null;
   writeSse(res, "replay-complete", { threadId, resetRequired, latestEventId }, latestEventId);
 }
 
 async function fileListing(candidate) {
-  const dir = await normalizeWorkspacePath(candidate);
-  const entries = await fs.readdir(dir, { withFileTypes: true });
+  const { path: dir, target } = await normalizeWorkspacePath(candidate);
+  const entries = await fs.readdir(target, { withFileTypes: true });
   const data = await Promise.all(entries
     .filter((entry) => !entry.name.startsWith("."))
     .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
     .map(async (entry) => {
       const filePath = path.join(dir, entry.name);
-      const metadata = entry.isDirectory() ? null : await fs.stat(filePath);
+      const metadata = entry.isDirectory() ? null : await fs.lstat(path.join(target, entry.name));
       return {
         name: entry.name,
         path: filePath,
@@ -861,7 +1015,9 @@ async function gitTextFileLineCount(gitRoot, base, relativePath) {
 
 async function workspaceTextFileLineCount(gitRoot, relativePath) {
   try {
-    const value = await fs.readFile(path.resolve(gitRoot, relativePath), "utf8");
+    const file = path.resolve(gitRoot, relativePath);
+    if (!(await fs.lstat(file)).isFile()) return null;
+    const value = await fs.readFile(file, "utf8");
     return countTextLines(value);
   } catch {
     return null;
@@ -869,7 +1025,7 @@ async function workspaceTextFileLineCount(gitRoot, relativePath) {
 }
 
 async function projectReview(candidate) {
-  const workspacePath = await normalizeWorkspacePath(candidate);
+  const { path: directory, target: workspacePath } = await normalizeWorkspacePath(candidate);
   const metadata = await fs.stat(workspacePath);
   if (!metadata.isDirectory()) {
     const error = new Error("审阅路径必须是目录");
@@ -922,29 +1078,131 @@ async function projectReview(candidate) {
     };
   }));
 
-  return { path: workspacePath, base, files, generatedAt: Date.now() };
+  return { path: directory, base, files, generatedAt: Date.now() };
 }
 
+// Opening a phone starts the projects read and the SSE subscription together.
+// Share the scan only while it is running. Settled pages are never reused.
+const pendingThreadLists = new Map();
 async function listAllThreads(archived = false) {
-  // Share visibility across projects, search, thread lists and SSE snapshots.
-  const threads = threadsWithHierarchy(await listProviderThreads(archived)).filter((thread) => projectCwdForThread(thread) !== null);
-  if (!archived) latestThreadHierarchy = threads;
-  return threads;
+  const revision = archiveRevision;
+  const existing = pendingThreadLists.get(archived);
+  if (existing?.revision === revision) return existing.read;
+  const read = listProviderThreads(archived).then(rows => {
+    if (revision !== archiveRevision) return listAllThreads(archived);
+    if (config.providers.length > 1) for (const row of rows) rememberProvider(row.id, row.provider);
+    const threads = threadsWithHierarchy(rows).filter(thread => projectCwdForThread(thread) !== null);
+    if (!archived) latestThreadHierarchy = threads;
+    return threads;
+  });
+  pendingThreadLists.set(archived, { revision, read });
+  try { return await read; }
+  finally {
+    if (pendingThreadLists.get(archived)?.read === read) pendingThreadLists.delete(archived);
+  }
 }
 
 const CODEX_SOURCE_KINDS = ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"];
 const SUBAGENT_SOURCE_KINDS = CODEX_SOURCE_KINDS.filter(source => source.startsWith("subAgent"));
 
+const descendantCache = new Map();
+let ancestorFilterUnsupported = false;
+
+function resetSubagentCache() {
+  descendantCache.clear();
+  runtimeSubagentStates.clear();
+  apiAgentStatusCache.clear();
+  ancestorFilterUnsupported = false;
+}
+
+function observeSubagents(parentId, params) {
+  const item = params.item;
+  const activity = item.type === "subAgentActivity";
+  const now = Date.now();
+  const updatedAt = (params.completedAtMs ?? item.completedAtMs ?? params.startedAtMs ?? item.startedAtMs ?? now) / 1000;
+  const states = runtimeSubagentStates.get(parentId) || new Map();
+  const entries = activity ? [[item.agentThreadId, { status: item.kind }]] : Object.entries(item.agentsStates || {});
+  for (const [id, value] of entries) {
+    if (!id || id === parentId) continue;
+    apiAgentStatusCache.delete(id);
+    // "interacted" tells us to refresh, but does not say the agent is running.
+    const next = nextAgentState(states.get(id), value?.status, updatedAt);
+    if (next) states.set(id, { ...next, receivedAt: now });
+  }
+  if (states.size) runtimeSubagentStates.set(parentId, states);
+  for (const [id, cached] of descendantCache) {
+    if (id === parentId || cached.children?.some(child => child.id === parentId)) descendantCache.delete(id);
+  }
+}
+
+function mergeSubagentActivity(threads) {
+  if (!runtimeSubagentStates.size) return threads;
+  const byId = new Map(threads.map(thread => [thread.id, thread]));
+  const now = Date.now();
+  for (const [parentId, states] of runtimeSubagentStates) {
+    const parent = byId.get(parentId);
+    for (const [id, state] of states) {
+      if (now - state.receivedAt > 60_000) { states.delete(id); continue; }
+      const child = byId.get(id);
+      if (!parent || !child || threadRelationship(child).parentThreadId !== parentId) continue;
+      const current = { status: threadAgentStatus(child), updatedAt: child._statusFromHistory
+        ? child._agentStatusUpdatedAt || child.updatedAt || 0 : Math.max(child._agentStatusUpdatedAt || 0, child.updatedAt || 0) };
+      if (!supersedesAgentState(state, current) || !supersedesAgentState(state, parent._subagentStates?.[id])) {
+        states.delete(id);
+        continue;
+      }
+      if (!child._statusFromHistory && ["active", "systemError"].includes(child.status?.type)) continue;
+      parent._subagentStates = { ...parent._subagentStates, [id]: state };
+    }
+    if (!states.size) runtimeSubagentStates.delete(parentId);
+  }
+  return threads;
+}
+
+async function remoteDescendants(parent, archived, list) {
+  if (ancestorFilterUnsupported) return [];
+  const revision = threadSignature([parent]);
+  const previous = descendantCache.get(parent.id);
+  const active = parent.status?.type === "active" || previous?.children?.some(child => child.status?.type === "active");
+  if (previous && previous.archived === archived && previous.revision === revision
+      && (!previous.children || Date.now() - previous.loadedAt < (active ? 3000 : 120_000))) return previous.reading;
+  const cached = { archived, revision };
+  descendantCache.set(parent.id, cached);
+  cached.reading = (async () => {
+    try {
+      const rows = await list(archived, SUBAGENT_SOURCE_KINDS, parent.id);
+      rows.push(...await list(!archived, SUBAGENT_SOURCE_KINDS, parent.id));
+      // Older peers can ignore the filter. Keep only explicit spawn chains
+      // reaching this root, even when nested children are separately archived.
+      const candidates = rows.filter(row => threadRelationship(row).isSubagent && row.id !== parent.id);
+      const branch = threadsWithHierarchy([parent, ...candidates])[0]?.subagents || [];
+      const ids = new Set(flattenThreads(branch).map(child => child.id));
+      cached.children = candidates.filter(row => ids.has(row.id));
+      cached.loadedAt = Date.now();
+      return cached.children;
+    } catch (error) {
+      if (descendantCache.get(parent.id) !== cached) throw error;
+      descendantCache.delete(parent.id);
+      if ([-32601, -32602].includes(error.error?.code ?? error.code)) {
+        ancestorFilterUnsupported = true;
+        return [];
+      }
+      throw error;
+    }
+  })();
+  return cached.reading;
+}
+
 async function listCodexThreads(archived) {
-  if (config.historySource === "cli-local") return listCliThreads({ archived, includeSubagents: true, includeArchivedSubagents: true });
-  const list = async (archiveFilter, sourceKinds) => {
+  if (config.historySource === "cli-local") {
+    return mergeSubagentActivity(await listCliThreads({ archived, includeSubagents: true, includeArchivedSubagents: true }));
+  }
+  const list = async (archiveFilter, sourceKinds, ancestorThreadId) => {
     const threads = [];
-    let cursor = null;
-    do {
-      const result = await client.request("thread/list", { limit: 100, archived: archiveFilter, cursor, sortDirection: "desc", sourceKinds });
-      threads.push(...(result.data || []));
-      cursor = result.nextCursor || null;
-    } while (cursor);
+    for await (const page of codexPages(client, "thread/list", {
+      limit: 100, archived: archiveFilter, sortDirection: "desc", sortKey: "updated_at", currentAccountOnly: true,
+      sourceKinds, ...(ancestorThreadId ? { ancestorThreadId } : {}),
+    })) threads.push(...page.data);
     return threads;
   };
   // Completed child threads may be archived independently of their parent.
@@ -953,9 +1211,24 @@ async function listCodexThreads(archived) {
     listCliThreads({ archived: null, includeSubagents: true }).catch(() => []),
   ]);
   const localById = new Map(local.map(thread => [thread.id, thread]));
-  const merged = new Map([...current, ...otherChildren].map(thread => {
+  // General thread/list omits untitled spawned tasks. Local history supplies
+  // them for shared homes. A remote peer needs an explicit ancestor filter.
+  const listed = [...otherChildren.filter(thread => threadRelationship(thread).isSubagent), ...current];
+  const remoteRoots = threadsWithHierarchy(listed).filter(thread => thread.historyMode === "paginated"
+    && !localById.has(thread.id) && projectCwdForThread(thread) !== null);
+  const roots = new Set(remoteRoots.map(root => root.id));
+  for (const [id, cached] of descendantCache) if (cached.archived === archived && !roots.has(id)) descendantCache.delete(id);
+  const descendants = [];
+  let rootIndex = 0;
+  await Promise.all(Array.from({ length: Math.min(3, remoteRoots.length) }, async () => {
+    while (rootIndex < remoteRoots.length) {
+      const parent = remoteRoots[rootIndex++];
+      descendants.push(...await remoteDescendants(parent, archived, list));
+    }
+  }));
+  const merged = new Map([...descendants, ...listed].map(thread => {
     const persisted = localById.get(thread.id);
-    if (!persisted) return [thread.id, { ...thread, _subagentStates: runtimeSubagentStates.get(thread.id) || {}, _statusFromHistory: false }];
+    if (!persisted) return [thread.id, { ...thread, _statusFromHistory: false }];
     const relationship = threadRelationship(thread);
     return [thread.id, { ...persisted, ...thread,
       parentThreadId: relationship.parentThreadId || persisted.parentThreadId,
@@ -964,7 +1237,7 @@ async function listCodexThreads(archived) {
       agentPath: relationship.agentPath || persisted.agentPath,
       agentStatus: thread.status?.type === "idle" && persisted.agentStatus === "active" ? "unknown" : persisted.agentStatus,
       syncRevision: persisted.syncRevision,
-      _subagentStates: { ...persisted._subagentStates, ...runtimeSubagentStates.get(thread.id) },
+      _subagentStates: persisted._subagentStates,
       _agentStatusUpdatedAt: persisted._agentStatusUpdatedAt,
       _statusFromHistory: false,
     }];
@@ -990,73 +1263,51 @@ async function listCodexThreads(archived) {
     }
   }));
   for (const id of apiAgentStatusCache.keys()) if (!merged.has(id)) apiAgentStatusCache.delete(id);
-  return [...merged.values()];
+  return mergeSubagentActivity([...merged.values()]);
 }
 
 async function listProviderThreads(archived = false) {
-  if (usesQwenProvider()) return qwenProvider.listThreads({ archived });
-  if (usesClaudeProvider()) return claudeProvider.listThreads({ archived });
-  if (usesBothProviders()) {
-    const [codexResult, qwenResult] = await Promise.allSettled([
-      listCodexThreads(archived),
-      qwenProvider.listThreads({ archived }),
-    ]);
-    const codexThreads = codexResult.status === "fulfilled"
-      ? codexResult.value.map((thread) => ({ ...thread, provider: "codex" }))
-      : [];
-    const qwenThreads = qwenResult.status === "fulfilled" ? qwenResult.value : [];
-    return [...codexThreads, ...qwenThreads].sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
-  }
-  if (usesAllProviders()) {
-    const [codexResult, qwenResult, claudeResult] = await Promise.allSettled([
-      listCodexThreads(archived), qwenProvider.listThreads({ archived }), claudeProvider.listThreads({ archived }),
-    ]);
-    const codexThreads = codexResult.status === "fulfilled" ? codexResult.value.map((thread) => ({ ...thread, provider: "codex" })) : [];
-    return [...codexThreads, ...(qwenResult.status === "fulfilled" ? qwenResult.value : []), ...(claudeResult.status === "fulfilled" ? claudeResult.value : [])]
-      .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
-  }
-  return listCodexThreads(archived);
+  const load = name => name === "codex" ? listCodexThreads(archived) : cliProviders[name].listThreads({ archived });
+  if (config.providers.length === 1) return load(config.providers[0]);
+  return (await providerRows(load)).sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
 }
 
-async function readThreadDetail(threadId, { limit = Number.MAX_SAFE_INTEGER, before = null, around = null } = {}) {
-  const fullDetail = await isQwenThread(threadId)
-    ? await qwenProvider.readThread(threadId)
-    : await isClaudeThread(threadId)
-    ? await claudeProvider.readThread(threadId)
+async function readThreadDetail(threadId, options = {}) {
+  const owned = ownedRunningThreads.get(threadId);
+  const checkingWrite = owned?.unconfirmed;
+  const provider = await providerForThread(threadId);
+  const fullDetail = provider !== "codex"
+    ? await cliProviders[provider].readThread(threadId)
     : config.historySource === "cli-local"
-    ? await readCliThreadById(threadId)
-    : await client.request("thread/read", { threadId, includeTurns: true }).then((result) => {
-        const thread = result.thread || result;
-        return { thread, turns: thread.turns || [] };
-      });
-  if (unconfirmedForkWrites.has(threadId)) {
+    ? await readCliThreadById(threadId, options)
+    : await readNativeThread(client, threadId, options);
+  rememberProvider(threadId, provider);
+  if (checkingWrite && ownedRunningThreads.get(threadId) === owned) {
     // Persisted CLI history can lag an accepted write. Ask the live peer only
-    // when opening an uncertain fork, without adding a background poll.
+    // when opening a thread with an uncertain write, without a background poll.
     const live = config.historySource === "cli-local"
       ? await client.request("thread/read", { threadId, includeTurns: false }).catch(() => null)
       : fullDetail;
-    if (["idle", "systemError"].includes(live?.thread?.status?.type)) resolveUnconfirmedForkWrite(threadId);
+    if (ownedRunningThreads.get(threadId) === owned && ["idle", "systemError"].includes(live?.thread?.status?.type)) {
+      resolveUnconfirmedWrite(threadId);
+    }
   }
-  const turns = fullDetail.turns || [];
-  const aroundIndex = around ? turns.findIndex((turn) => turn.id === around) : -1;
-  const beforeIndex = before ? turns.findIndex((turn) => turn.id === before) : turns.length;
-  let end = beforeIndex >= 0 ? beforeIndex : turns.length;
-  let start = Math.max(0, end - limit);
-  if (aroundIndex >= 0) {
-    start = Math.max(0, aroundIndex - Math.floor((limit - 1) / 2));
-    end = Math.min(turns.length, start + limit);
-    start = Math.max(0, end - limit);
-  }
-  const page = await mergeApprovalHistory(threadId, turns.slice(start, end).map(turn => ({
+  const { turns, hasMoreBefore } = fullDetail.hasMoreBefore === undefined
+    ? turnWindow(fullDetail.turns || [], options) : fullDetail;
+  const page = await mergeApprovalHistory(threadId, turns.map(turn => ({
     ...turn, items: (turn.items || []).map(withMediaReferences),
   })));
   const { turns: _allTurns, ...thread } = fullDetail.thread;
   const known = flattenThreads(latestThreadHierarchy).find(summary => summary.id === threadId);
-  const localHierarchy = known ? [] : threadsWithHierarchy(await listCliThreads({ archived: null, includeSubagents: true }).catch(() => []));
+  const localHierarchy = known || provider !== "codex" ? [] : threadsWithHierarchy(await listCliThreads({ archived: null, includeSubagents: true }).catch(() => []));
   const summary = known || flattenThreads(localHierarchy).find(summary => summary.id === threadId);
   const { isSubagent, ...relationship } = threadRelationship({ ...summary, ...thread, parentThreadId: thread.parentThreadId || summary?.parentThreadId });
-  const useKnownAgentStatus = summary && thread.status?.type !== "active" && (summary.updatedAt || 0) >= (thread.updatedAt || 0)
-    && summary.status?.type === thread.status?.type && !["unknown", "pending"].includes(summary.agentStatus);
+  // Only the exact rollout revision can inherit a parent-reported terminal state.
+  const useKnownAgentStatus = isSubagent && summary && !["unknown", "pending"].includes(summary.agentStatus)
+    && (thread._statusFromHistory && thread.syncRevision
+      ? summary.syncRevision === thread.syncRevision && summary.status?.type === "idle"
+      : thread.status?.type !== "active" && summary.status?.type === thread.status?.type && (summary.updatedAt || 0) >= (thread.updatedAt || 0));
+  if (useKnownAgentStatus && thread.status?.type === "active") thread.status = summary.status;
   delete thread._subagentStates;
   delete thread._agentStatusUpdatedAt;
   delete thread._statusFromHistory;
@@ -1066,8 +1317,8 @@ async function readThreadDetail(threadId, { limit = Number.MAX_SAFE_INTEGER, bef
       subagents: summary?.subagents || [],
     },
     turns: page,
-    hasMoreBefore: start > 0,
-    nextBefore: start > 0 ? page[0]?.id || null : null,
+    hasMoreBefore,
+    nextBefore: hasMoreBefore ? fullDetail.nextBefore || page[0]?.id || null : null,
   };
 }
 
@@ -1121,6 +1372,7 @@ async function searchConversationMessages(query) {
   if (!trimmed) return [];
   const threads = await listAllThreads(false);
   const results = new Array(threads.length);
+  const readLocalMessages = hasCodexProvider() && config.historySource === "cli-local" ? await cliMessageReader() : null;
   let next = 0;
   let count = 0;
   // Background search must leave disk capacity for opening the selected chat.
@@ -1130,8 +1382,9 @@ async function searchConversationMessages(query) {
       const thread = threads[index];
       try {
         const turns = Array.isArray(thread.turns) ? thread.turns
-          : config.historySource === "cli-local" && !await isQwenThread(thread.id) && !await isClaudeThread(thread.id)
-          ? (await readCliThreadById(thread.id)).turns : (await readThreadDetail(thread.id)).turns;
+          : readLocalMessages && (!thread.provider || thread.provider === "codex")
+          ? await readLocalMessages(thread.id)
+          : (await readThreadDetail(thread.id, { messagesOnly: true })).turns;
         results[index] = searchableConversationMessages(turns).flatMap((item) => {
           const snippet = searchSnippet(item.text, trimmed);
           if (!snippet) return [];
@@ -1153,7 +1406,7 @@ async function searchConversationMessages(query) {
   return results.flat().slice(0, 500);
 }
 
-function compactTurn(turn) {
+function compactTurn({ omitted = 0, ...turn }, includeChanges) {
   const items = turn.items || [];
   // An active turn has no stable "final" item yet. Compacting it to the last
   // assistant message makes a relaunched client lose all earlier commentary
@@ -1171,8 +1424,10 @@ function compactTurn(turn) {
   const finalAgentIndex = items.findLastIndex((item) => (item.type === "plan" || item.type === "agentMessage" && item.phase === "final_answer")) >= 0
     ? items.findLastIndex((item) => (item.type === "plan" || item.type === "agentMessage" && item.phase === "final_answer"))
     : items.findLastIndex((item) => ["agentMessage", "plan"].includes(item.type));
-  const visibleItems = items.filter((item, index) => item.type === "userMessage" || index === finalAgentIndex || item.attachments?.length);
-  const processItemCount = Math.max(0, items.length - visibleItems.length);
+  const visibleItems = items.filter((item, index) => item.type === "userMessage" || index === finalAgentIndex || item.attachments?.length
+    || item.activity === "approval" || ["failed", "declined"].includes(item.status) || Boolean(item.exitCode)
+    || (includeChanges && item.diff?.length) || (item.type === "agentMessage" && /\][(:]/.test(item.text)));
+  const processItemCount = omitted + Math.max(0, items.length - visibleItems.length);
   return {
     ...turn,
     items: visibleItems,
@@ -1181,10 +1436,10 @@ function compactTurn(turn) {
   };
 }
 
-function compactThreadDetail(detail) {
+function compactThreadDetail(detail, includeChanges) {
   return {
     thread: detail.thread,
-    turns: (detail.turns || []).map(compactTurn),
+    turns: (detail.turns || []).map(turn => compactTurn(turn, includeChanges)),
     hasMoreBefore: detail.hasMoreBefore,
     nextBefore: detail.nextBefore,
   };
@@ -1262,33 +1517,47 @@ function projectRootsFromThreads(threads) {
     .map((cwd) => path.resolve(cwd));
 }
 
-async function normalizeWorkspacePath(candidate) {
-  if (isUploadedImagePath(candidate)) return path.resolve(candidate);
-  if (candidate && path.dirname(path.resolve(candidate)) === INLINE_MEDIA_ROOT
-      && /^[a-f0-9]{64}\.(png|jpg|gif|webp)$/.test(path.basename(candidate))) return path.resolve(candidate);
-  try {
-    return normalizePath(candidate);
-  } catch (error) {
-    if (error.status !== 403) throw error;
+async function normalizeWorkspacePath(candidate, { threadCwd = false } = {}) {
+  const requested = path.resolve(candidate || config.defaultCwd);
+  const roots = [...config.fileRoots];
+  const inside = root => isPathInside(root, requested);
+  if (!threadCwd) {
+    if (isUploadedImagePath(requested)) roots.push(UPLOAD_ROOT);
+    if (path.dirname(requested) === INLINE_MEDIA_ROOT
+        && /^[a-f0-9]{64}\.(png|jpg|gif|webp)$/.test(path.basename(requested))) roots.push(INLINE_MEDIA_ROOT);
+    if (!roots.some(inside)) {
+      for (const { cwd } of latestProjectSnapshot?.projects || []) {
+        if (cwd && cwd !== NO_PROJECT_CWD) roots.push(cwd);
+      }
+    }
   }
+  const loadProjects = async () => {
+    const threads = await listAllThreads(false);
+    if (!threadCwd) return projectRootsFromThreads(threads);
+    // A new conversation outside FILE_ROOTS can only reuse an exact project cwd.
+    return threads.some(thread => thread.cwd && path.resolve(thread.cwd) === requested) ? [requested] : [];
+  };
+  const needsProjects = !roots.some(inside);
+  if (needsProjects) roots.push(...await loadProjects());
+  normalizeAllowedPath(requested, { roots });
+  await inlineMedia.wait(requested);
+  const target = await fs.realpath(requested);
+  if (target === requested) return { path: requested, target };
 
-  const cachedRoots = (latestProjectSnapshot?.projects || [])
-    .map((project) => project.cwd)
-    .filter((cwd) => cwd && cwd !== NO_PROJECT_CWD)
-    .map((cwd) => path.resolve(cwd));
-  try {
-    return normalizeAllowedPath(candidate, {
-      defaultPath: config.defaultCwd,
-      roots: cachedRoots,
-    });
-  } catch (error) {
-    if (error.status !== 403) throw error;
-  }
-
-  return normalizeAllowedPath(candidate, {
-    defaultPath: config.defaultCwd,
-    roots: projectRootsFromThreads(await listAllThreads(false)),
-  });
+  // Resolve the matching root first. On macOS even ordinary /var paths are
+  // aliases, and opening one file should not stat every project on the host.
+  const under = async values => {
+    for (const root of values) {
+      const realRoot = await fs.realpath(root).catch(() => null);
+      if (realRoot && isPathInside(realRoot, target)) {
+        return { path: path.resolve(root, path.relative(realRoot, target)), target };
+      }
+    }
+  };
+  const verified = await under(roots.filter(inside)) || await under(roots.filter(root => !inside(root)))
+    || (!needsProjects && await under(await loadProjects()));
+  if (!verified) throw Object.assign(new Error("File target is outside allowed file roots"), { status: 403 });
+  return verified;
 }
 
 function isUploadedImagePath(candidate) {
@@ -1305,6 +1574,12 @@ function threadSignature(threads) {
     preview: thread.preview || "",
     updatedAt: thread.updatedAt || 0,
     syncRevision: thread.syncRevision || "",
+    model: thread.model || "",
+    modelProvider: thread.modelProvider || "",
+    reasoningEffort: thread.reasoningEffort || "",
+    isPinned: Boolean(thread.isPinned),
+    recencyAt: thread.recencyAt || 0,
+    canAcceptDirectInput: thread.canAcceptDirectInput ?? null,
     status: thread.status?.type || "",
     activeFlags: thread.status?.activeFlags || [],
     parentThreadId: thread.parentThreadId || null,
@@ -1324,12 +1599,18 @@ function snapshotFromThreads(threads) {
   };
 }
 
-function scheduleThreadSync(reason = "manual", delay = 0) {
-  if (syncTimer) return;
+function scheduleThreadSync(reason, delay = changeBatchMs) {
+  // A pending metadata scan must not hold up a connection or a new turn.
+  const now = performance.now();
+  const due = delay ? Math.max(now + delay, nextListScan) : now;
+  if (syncTimer && syncDueAt <= due) return;
+  clearTimeout(syncTimer);
+  syncDueAt = due;
   syncTimer = setTimeout(() => {
     syncTimer = null;
+    if (!syncInterval && !globalSubscribers.size && !subscribers.size) return;
     syncThreads(reason).catch((error) => console.warn(`Cloudex sync failed: ${error.message}`));
-  }, delay);
+  }, Math.ceil(due - now));
 }
 
 async function syncThreads(reason = "manual") {
@@ -1338,6 +1619,7 @@ async function syncThreads(reason = "manual") {
     return;
   }
   syncInFlight = true;
+  nextListScan = performance.now() + minRefreshIntervalMs;
   try {
     void messageQueue.tick().catch(error => console.warn("Queue:", error.message));
     const revision = archiveRevision;
@@ -1357,28 +1639,32 @@ async function syncThreads(reason = "manual") {
     if (syncAgainReason) {
       const nextReason = syncAgainReason;
       syncAgainReason = null;
-      scheduleThreadSync(nextReason, 100);
+      scheduleThreadSync(nextReason);
     }
   }
 }
 
 export function notifyHistoryChanged(file) {
   const threadId = file ? threadIdFromPath(file) : null;
-  for (const id of threadId ? [threadId] : subscribers.keys()) changedHistoryThreads.add(id);
-  if (!historyChangeTimer) historyChangeTimer = setTimeout(() => {
+  for (const id of threadId ? [threadId] : subscribers.keys()) {
+    if (subscribers.has(id)) changedHistoryThreads.add(id);
+  }
+  if (changedHistoryThreads.size && !historyChangeTimer) historyChangeTimer = setTimeout(() => {
     historyChangeTimer = null;
+    nextHistoryNotice = performance.now() + minRefreshIntervalMs;
     for (const id of changedHistoryThreads) {
       for (const res of subscribers.get(id) || []) writeSse(res, "history/changed", { threadId: id });
     }
     changedHistoryThreads.clear();
-  }, 100);
-  scheduleThreadSync("session-changed", 100);
+  }, Math.max(changeBatchMs, Math.ceil(nextHistoryNotice - performance.now())));
+  scheduleThreadSync("session-changed");
 }
 
 function startThreadSync() {
   scheduleThreadSync("startup", 0);
   if (hasCodexProvider() && config.historySource === "cli-local") {
     stopWatchingSessions = watchCliSessions(notifyHistoryChanged, {
+      onMetadataChange: () => scheduleThreadSync("metadata-changed", 180),
       getObservedThreadIds: () => observedThreadIds((latestProjectSnapshot?.projects || []).flatMap(project => project.threads || []), subscribers.keys()),
     });
   }
@@ -1397,19 +1683,7 @@ function stopThreadSync() {
   changedHistoryThreads.clear();
 }
 
-async function normalizeThreadCwd(candidate) {
-  const resolved = path.resolve(candidate || config.defaultCwd);
-  try {
-    return normalizePath(resolved);
-  } catch (error) {
-    if (error.status !== 403) throw error;
-    const knownThreads = await listAllThreads(false);
-    if (knownThreads.some((thread) => thread.cwd && path.resolve(thread.cwd) === resolved)) return resolved;
-    throw error;
-  }
-}
-
-async function inputFrom(bodyData, { checkFiles = false, preserveWhitespace = false } = {}) {
+async function inputFrom(bodyData, { preserveWhitespace = false } = {}) {
   const rawMessage = typeof bodyData.message === "string" ? bodyData.message : "";
   const message = preserveWhitespace ? rawMessage : rawMessage.trim();
   if (bodyData.message != null && typeof bodyData.message !== "string") {
@@ -1440,13 +1714,15 @@ async function inputFrom(bodyData, { checkFiles = false, preserveWhitespace = fa
       input.push({ type: "image", url: candidate });
       continue;
     }
-    const filePath = await normalizeWorkspacePath(candidate);
-    if (checkFiles) {
-      const metadata = await fs.stat(filePath).catch(error => {
-        if (["ENOENT", "ENOTDIR"].includes(error.code)) throw Object.assign(new Error("Attachment is no longer available"), { status: 422 });
-        throw error;
-      });
+    let filePath;
+    try {
+      const file = await normalizeWorkspacePath(candidate);
+      const metadata = await fs.stat(file.target);
       if (!metadata.isFile()) throw Object.assign(new Error("Attachment path is not a file"), { status: 422 });
+      filePath = file.path;
+    } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes(error.code)) throw Object.assign(new Error("Attachment is no longer available"), { status: 422 });
+      throw error;
     }
     if (isImage(filePath)) input.push({ type: "localImage", path: filePath });
     else {
@@ -1463,124 +1739,224 @@ async function collaborationFor(data) {
   return collaborationModeParams(data, modes.data || []);
 }
 
-function isUnfinishedTurn(turn) {
-  if (!turn?.id) return false;
-  const status = String(turn.status || "").toLowerCase();
-  if (["completed", "failed", "interrupted", "cancelled", "canceled"].includes(status)) return false;
-  return status === "inprogress" || status === "in_progress" || status === "active" || !turn.completedAt;
-}
-
-function findActiveTurnId(thread) {
-  const turns = thread?.turns || [];
-  for (let index = turns.length - 1; index >= 0; index -= 1) {
-    if (isUnfinishedTurn(turns[index])) return turns[index].id;
+function assertWritableThread(thread) {
+  if (isInternalThread(thread) || thread.canAcceptDirectInput === false || threadRelationship(thread).isSubagent) {
+    throw Object.assign(new Error("Subagent conversations are read-only"), { status: 403 });
   }
-  return null;
 }
 
-async function resolveActiveTurn(threadId, { refresh = false } = {}) {
-  const cachedTurnId = client.getActiveTurn(threadId);
-  if (cachedTurnId && !refresh) return { turnId: cachedTurnId, source: "cache" };
-  const result = await readThreadDetail(threadId);
+async function writableThread(threadId, { live = false } = {}) {
+  if (await providerForThread(threadId) !== "codex") return null;
+  const known = flattenThreads(latestThreadHierarchy).find(summary => summary.id === threadId);
+  if (known) assertWritableThread(known);
+  const windows = usesWindowsCliFallback();
+  if (windows || config.historySource === "cli-local" || !known) {
+    const local = await readCliThreadById(threadId, { includeTurns: false }).catch(error => {
+      if (error.status !== 404 || windows) throw error;
+      return null;
+    });
+    if (local) {
+      assertWritableThread(local.thread);
+      if (windows || !live && config.historySource === "cli-local") return local.thread;
+    }
+  }
+  const result = await client.request("thread/read", { threadId, includeTurns: false });
   const thread = result.thread || result;
-  const turnId = thread?.status?.type === "idle" ? null : findActiveTurnId(result);
-  if (turnId) client.setActiveTurn(threadId, turnId);
-  else client.clearActiveTurn(threadId);
+  assertWritableThread(thread);
+  return thread;
+}
+
+function turnOptions(data) {
+  const { clientUserMessageId, serviceTierForTurn } = data;
+  for (const value of [clientUserMessageId, serviceTierForTurn]) {
+    if (value != null && (typeof value !== "string" || !value.trim() || value.length > 200)) {
+      throw Object.assign(new Error("Invalid client message ID or service tier"), { status: 422 });
+    }
+  }
   return {
-    turnId,
-    source: turnId ? (config.historySource === "cli-local" ? "cli-local" : "thread/read") : null,
-    thread,
+    clientUserMessageId: clientUserMessageId || null,
+    ...(serviceTierForTurn ? { serviceTierForTurn } : {}),
+    model: data.model || null,
+    effort: data.effort || null,
+    approvalPolicy: data.approvalPolicy || "on-request",
+    approvalsReviewer: data.approvalsReviewer || "user",
+    sandboxPolicy: sandboxPolicyFor(data.sandbox || "workspace-write"),
   };
+}
+
+function validateExpectedTurnId(id) {
+  if (id != null && (typeof id !== "string" || !id.trim() || id.length > 200)) {
+    throw Object.assign(new Error("Invalid expected turn ID"), { status: 422 });
+  }
+}
+
+async function createCodexThread(method, params, clientId) {
+  const result = await submitWrite(params.threadId ?? null, clientId, () => client.request(method, params));
+  const thread = result?.thread || result;
+  if (typeof thread?.id !== "string" || !thread.id.trim() || thread.id === params.threadId) {
+    throw new CodexError("Missing or invalid new thread ID in Codex response", { sendUnconfirmed: true });
+  }
+  assertWritableThread(thread);
+  // Both operations automatically subscribe this controller to the new thread.
+  rememberProvider(thread.id, "codex");
+  client.markThreadSubscribed(thread.id);
+  return thread;
+}
+
+async function startCodexTurn(threadId, input, settings, { resume = false } = {}) {
+  if (ownedRunningThreads.has(threadId)) {
+    throw Object.assign(new Error("此会话已有正在执行的 Cloudex 任务，请等待完成或使用引导对话。"), { status: 409 });
+  }
+  const owned = { submitted: false, turnId: null };
+  ownedRunningThreads.set(threadId, owned);
+  try {
+    const resumed = resume ? await client.subscribeThread(threadId) : null;
+    if (resumed?.thread) assertWritableThread(resumed.thread);
+    if (resumed?.thread?.status?.type === "active" || client.getActiveTurn(threadId)) {
+      throw Object.assign(new Error("此会话正在运行，请使用引导或排队发送"), { status: 409 });
+    }
+    const result = await submitWrite(threadId, settings.clientUserMessageId, () => {
+      owned.submitted = true;
+      return client.request("turn/start", { threadId, input, ...settings });
+    });
+    const turn = result?.turn || result;
+    if (typeof turn?.id !== "string" || !turn.id.trim()) throw new CodexError("Missing turn ID in Codex response");
+    if (ownedRunningThreads.get(threadId) === owned) {
+      owned.turnId = turn.id;
+      const status = owned.earlyTerminal?.get(turn.id);
+      if (status) turn.status = status;
+      if (["completed", "failed", "interrupted", "cancelled", "canceled"].includes(turn.status)) ownedRunningThreads.delete(threadId);
+    }
+    return { thread: resumed?.thread || resumed || null, turn };
+  } catch (error) {
+    error.sendUnconfirmed ??= owned.submitted && writeResultUnconfirmed(error);
+    if (ownedRunningThreads.get(threadId) === owned) {
+      if (owned.submitted && error.sendUnconfirmed) owned.unconfirmed = true;
+      else ownedRunningThreads.delete(threadId);
+    }
+    throw error;
+  } finally {
+    scheduleThreadUnsubscribe(threadId, 2000);
+  }
+}
+
+function isUnfinishedTurn(turn) {
+  if (typeof turn?.id !== "string" || !turn.id.trim()) return false;
+  const status = String(turn.status || "").toLowerCase();
+  return ["inprogress", "in_progress", "active"].includes(status) || (!status && !turn.completedAt);
+}
+
+async function resolveActiveTurn(threadId, expectedTurnId) {
+  validateExpectedTurnId(expectedTurnId);
+  const observed = client.getActiveTurn(threadId);
+  let thread = await writableThread(threadId, { live: true });
+  let latest;
+  let source = "thread/read";
+  if (!thread || usesWindowsCliFallback()) {
+    const detail = await readThreadDetail(threadId, { limit: 1, messagesOnly: true });
+    thread = detail.thread;
+    latest = detail.turns.at(-1);
+    source = "cli-local";
+  } else if (!thread.status?.type || thread.status.type === "active") {
+    if (thread.historyMode === "paginated") {
+      // Turn controls need only the latest header, never the entire item stream.
+      try {
+        const page = await client.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
+        latest = page.data[0];
+        source = "thread/turns/list";
+      } catch (error) {
+        if (error.error?.code !== -32601) throw error;
+      }
+    }
+    if (source === "thread/read") {
+      const result = thread.turns?.length ? thread : await client.request("thread/read", { threadId, includeTurns: true });
+      thread = result.thread || result;
+      assertWritableThread(thread);
+      latest = thread.turns?.at(-1);
+    }
+  }
+  const current = client.getActiveTurn(threadId);
+  if ((thread.status?.type && thread.status.type !== "active") || !isUnfinishedTurn(latest)) {
+    throw Object.assign(new Error("No active turn for this thread"), { status: 409 });
+  }
+  if ((expectedTurnId && expectedTurnId !== latest.id) || (current && current !== latest.id) || (observed && observed !== current)) {
+    throw Object.assign(new Error("任务已经切换，请确认当前回合后再试"), { status: 409 });
+  }
+  const { turns, ...summary } = thread;
+  return { turnId: latest.id, source, thread: summary };
 }
 
 function isStaleTurnError(error) {
   // A stale expectedTurnId can race with turn completion or a reconnect.
   // JSON-RPC method-not-found is a different failure and must remain visible.
-  if (error?.error?.code === -32601) return false;
+  if (!error?.error || error.error.code === -32601) return false;
   const message = String(error?.message || "").toLowerCase();
   return message.includes("not found")
     || message.includes("no active turn")
     || message.includes("expected turn");
 }
 
+async function localTurnOptions(data, message) {
+  const input = await inputFrom({ message, files: data.files }, { preserveWhitespace: true });
+  if (input.some(part => part.type === "image")) throw Object.assign(new Error("This CLI only supports local image files"), { status: 422 });
+  return {
+    prompt: input.find(part => part.type === "text")?.text || "",
+    files: input.filter(part => part.type === "localImage"),
+    model: data.model || null,
+    effort: data.effort || null,
+  };
+}
+
+async function submitCliTurn(provider, threadId, data, cwd) {
+  const { clientUserMessageId } = turnOptions(data);
+  const options = {
+    ...await localTurnOptions(data, threadId ? data.message : data.prompt),
+    permissionMode: data.claudePermissionMode || "manual",
+    onEvent: publish,
+  };
+  return submitWrite(threadId, clientUserMessageId, () => threadId
+    ? cliProviders[provider].sendMessage(threadId, options)
+    : cliProviders[provider].startThread({ ...options, cwd: cwd || config.defaultCwd }));
+}
+
+async function windowsTurnOptions(data, message) {
+  return {
+    ...await localTurnOptions(data, message),
+    sandbox: data.sandbox || "workspace-write",
+    approvalPolicy: data.approvalPolicy || "on-request",
+    approvalsReviewer: data.approvalsReviewer || "user",
+    onAppMessage: publish,
+  };
+}
+
 async function sendThreadMessage(threadId, data) {
-  if (data.collaborationMode && (await isQwenThread(threadId) || await isClaudeThread(threadId) || usesWindowsCliFallback())) {
+  // Reject a repeated submission before resuming the writer, even if the
+  // preceding turn is still active and its HTTP response has been lost.
+  if (typeof data.clientUserMessageId === "string") checkWriteKey(threadId, data.clientUserMessageId);
+  const provider = await providerForThread(threadId);
+  if (data.collaborationMode && (provider !== "codex" || usesWindowsCliFallback())) {
     throw Object.assign(new Error("This provider does not support Codex collaboration modes"), { status: 422 });
   }
-  let thread = null;
-  let turn = null;
-  const qwenThread = await isQwenThread(threadId);
-  if (qwenThread) {
-    const input = await inputFrom(data);
-    const prompt = input.map((part) => part.type === "text" ? part.text : "").join("\n").trim();
-    const result = await qwenProvider.sendMessage(threadId, {
-      prompt,
-      files: input.filter((part) => part.type === "localImage"),
-      model: data.model || null,
-      onEvent: (message) => publish(message),
-    });
-    thread = result.thread;
-    turn = result.turn;
-  } else if (await isClaudeThread(threadId)) {
-    const input = await inputFrom(data);
-    const prompt = input.map((part) => part.type === "text" ? part.text : "").join("\n").trim();
-    const result = await claudeProvider.sendMessage(threadId, {
-      prompt,
-      files: input.filter((part) => part.type === "localImage"),
-      model: data.model || null,
-      effort: data.effort || null,
-      permissionMode: data.claudePermissionMode || "manual",
-      onEvent: (message) => publish(message),
-    });
-    thread = result.thread;
-    turn = result.turn;
-  } else if (usesWindowsCliFallback()) {
-    const input = await inputFrom(data);
-    const prompt = input.map((part) => part.type === "text" ? part.text : "").join("\n").trim();
-    const images = input.filter((part) => part.type === "localImage");
-    const resumed = await resumeWindowsThread({
-      threadId,
-      prompt,
-      files: images,
-      model: data.model || null,
-      effort: data.effort || null,
-      sandbox: data.sandbox || "workspace-write",
-      approvalPolicy: data.approvalPolicy || "on-request",
-      approvalsReviewer: data.approvalsReviewer || "user",
-      onAppMessage: (message) => publish(message),
-    });
-    turn = { id: resumed.turnId, status: "inProgress" };
-  } else {
-    const collaboration = await collaborationFor(data);
-    if (ownedRunningThreads.has(threadId)) {
-      const error = new Error("此会话已有正在执行的 Cloudex 任务，请等待完成或使用引导对话。");
-      error.status = 409;
-      throw error;
-    }
-    ownedRunningThreads.add(threadId);
+  if (provider !== "codex") return submitCliTurn(provider, threadId, data);
+  if (usesWindowsCliFallback()) {
+    if (ownedRunningThreads.has(threadId)) throw Object.assign(new Error("此会话正在运行，请排队发送"), { status: 409 });
+    // A second resume must not race the first process before its rollout exists.
+    ownedRunningThreads.set(threadId, { submitted: false });
     try {
-      const resume = await client.subscribeThread(threadId);
-      const turnResult = await client.request("turn/start", {
-        threadId,
-        input: await inputFrom(data, { preserveWhitespace: true }),
-        clientUserMessageId: data.clientUserMessageId || null,
-        ...collaboration,
-        model: data.model || null,
-        effort: data.effort || null,
-        approvalPolicy: data.approvalPolicy || "on-request",
-        approvalsReviewer: data.approvalsReviewer || "user",
-        sandboxPolicy: sandboxPolicyFor(data.sandbox || "workspace-write"),
-      });
-      thread = resume?.thread || resume || null;
-      turn = turnResult.turn || turnResult;
-    } catch (error) {
-      ownedRunningThreads.delete(threadId);
-      throw error;
+      const source = await writableThread(threadId);
+      if (source?.status?.type === "active") throw Object.assign(new Error("此会话正在运行，请排队发送"), { status: 409 });
+      const options = await windowsTurnOptions(data, data.message);
+      const resumed = await submitWrite(threadId, turnOptions(data).clientUserMessageId, () => resumeWindowsThread({ threadId, ...options }));
+      return { thread: null, turn: { id: resumed.turnId, status: "inProgress" } };
     } finally {
-      scheduleThreadUnsubscribe(threadId, 2000);
+      ownedRunningThreads.delete(threadId);
     }
   }
-  return { thread, turn };
+  const input = await inputFrom(data, { preserveWhitespace: true });
+  const settings = { ...turnOptions(data), ...await collaborationFor(data) };
+  const source = await writableThread(threadId, { live: true });
+  if (source?.status?.type === "active") throw Object.assign(new Error("此会话正在运行，请使用引导或排队发送"), { status: 409 });
+  return startCodexTurn(threadId, input, settings, { resume: true });
 }
 
 export async function handle(req, res, url) {
@@ -1599,20 +1975,16 @@ export async function handle(req, res, url) {
       ok: true,
       controller: "cloudex-codex-control",
       codexConnected: hasCodexProvider() && Boolean(client.socket && !client.socket.closed),
-      qwenAvailable: usesBothProviders() || usesQwenProvider(),
-      claudeAvailable: usesClaudeProvider() || usesAllProviders(),
+      qwenAvailable: config.providers.includes("qwen"),
+      claudeAvailable: config.providers.includes("claude"),
       agentProvider: config.agentProvider,
       controlSocket: config.controlSocketPath,
-      mode: usesQwenProvider()
-        ? "qwen-cli"
-        : (usesClaudeProvider()
-          ? "claude-cli"
-          : (usesAllProviders()
-            ? "multi-provider"
-            : (usesBothProviders()
-              ? "multi-provider"
-              : (config.historySource === "cli-local" ? "cli-local-history" : "api-only")))),
+      mode: config.providers.length > 1 ? "multi-provider"
+        : !hasCodexProvider() ? config.agentProvider + "-cli"
+        : config.historySource === "cli-local" ? "cli-local-history" : "api-only",
       historySource: config.historySource,
+      compressedHistory: supportsCompressedHistory,
+      streamLeaseIds: true,
       codexSessionsDir: config.codexSessionsDir,
       host: config.host,
       port: config.port,
@@ -1632,15 +2004,18 @@ export async function handle(req, res, url) {
     if (req.method === "GET") return json(res, 200, await messageQueue.list(threadId));
     if (req.method === "POST") {
       const data = await body(req);
+      if (data.expectedTurnId != null) await resolveActiveTurn(threadId, data.expectedTurnId);
+      else await writableThread(threadId);
       if (data.action) return json(res, 200, await messageQueue.update(threadId, data));
-      await readThreadDetail(threadId, { limit: 1 });
-      await inputFrom(data);
+      if (usesWindowsCliFallback() || await providerForThread(threadId) !== "codex") await localTurnOptions(data, data.message);
+      else await inputFrom(data);
+      turnOptions(data);
       if (data.collaborationMode) await collaborationFor(data);
       return json(res, 202, await messageQueue.add(threadId, data));
     }
   }
   if (req.method === "GET" && url.pathname === "/api/collaboration-modes") {
-    if (!hasCodexProvider() || isWindowsPlatform()) return json(res, 200, { data: [], supported: false });
+    if (!hasCodexProvider() || usesWindowsCliFallback()) return json(res, 200, { data: [], supported: false });
     const result = await client.request("collaborationMode/list", {});
     return json(res, 200, { ...result, supported: true });
   }
@@ -1659,6 +2034,7 @@ export async function handle(req, res, url) {
     return json(res, 200, { data, nextCursor: null, total: data.length });
   }
   if (req.method === "GET" && url.pathname === "/api/events") {
+    res.cloudexMobile = url.searchParams.get("view") === "mobile";
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
@@ -1670,7 +2046,7 @@ export async function handle(req, res, url) {
     writeSse(res, "ready", { mode: "api-only" });
     if (latestProjectSnapshot) writeSse(res, "threads/changed", { reason: "replay", ...latestProjectSnapshot });
     for (const { approval } of pendingApprovals.values()) writeSse(res, "approval/requested", approval);
-    for (const input of pendingInputs.values()) writeSse(res, "input/requested", input);
+    for (const { input } of pendingInputs.values()) writeSse(res, "input/requested", input);
     scheduleThreadSync("client-connected", 0);
     const keepAlive = setInterval(() => res.write(": keep-alive\n\n"), 15000);
     res.on("close", () => { clearInterval(keepAlive); cleanup(); });
@@ -1693,14 +2069,18 @@ export async function handle(req, res, url) {
     return json(res, 200, { data: [...pendingApprovals.values()].map(({ approval }) => approval) });
   }
   if (req.method === "GET" && url.pathname === "/api/inputs") {
-    return json(res, 200, { data: [...pendingInputs.values()] });
+    return json(res, 200, { data: [...pendingInputs.values()].map(({ input }) => input) });
   }
   const inputMatch = url.pathname.match(/^\/api\/inputs\/([^/]+)\/respond$/);
   if (req.method === "POST" && inputMatch) {
     const id = decodeURIComponent(inputMatch[1]);
-    const input = pendingInputs.get(id);
-    if (!input) return json(res, 409, { error: "Input request is no longer pending" });
+    const pending = pendingInputs.get(id);
+    if (!pending) return json(res, 409, { error: "Input request is no longer pending" });
+    const { input, rpcId } = pending;
     const response = await body(req);
+    if (pendingInputs.get(id) !== pending || (response.requestKey != null && response.requestKey !== input.requestKey)) {
+      return json(res, 409, { error: "Input request has changed" });
+    }
     if (["item/tool/requestUserInput", "tool/requestUserInput"].includes(input.method)) {
       if (!response.answers || typeof response.answers !== "object" || Array.isArray(response.answers)) {
         return json(res, 422, { error: "answers must be an object" });
@@ -1711,7 +2091,7 @@ export async function handle(req, res, url) {
           return json(res, 422, { error: `Missing answer for ${question.id}` });
         }
       }
-      client.respondServerRequest(id, { answers: response.answers });
+      client.respondServerRequest(rpcId, { answers: response.answers });
     } else {
       if (!["accept", "decline", "cancel"].includes(response.action)) {
         return json(res, 422, { error: "Invalid elicitation action" });
@@ -1720,12 +2100,11 @@ export async function handle(req, res, url) {
         && (!response.content || typeof response.content !== "object" || Array.isArray(response.content))) {
         return json(res, 422, { error: "content must be an object" });
       }
-      client.respondServerRequest(id, response.action === "accept"
+      client.respondServerRequest(rpcId, response.action === "accept"
         ? { action: "accept", content: response.content || {} }
         : { action: response.action });
     }
-    pendingInputs.delete(id);
-    broadcastGlobal("input/resolved", { id });
+    resolveServerRequest(id);
     return json(res, 200, { ok: true });
   }
   const approvalMatch = url.pathname.match(/^\/api\/approvals\/([^/]+)\/respond$/);
@@ -1739,9 +2118,11 @@ export async function handle(req, res, url) {
     }
     const data = await body(req);
     const decision = String(data.decision || "");
-    const supported = new Set(["accept", "acceptForSession", "decline"]);
-    if (!supported.has(decision)) {
-      const error = new Error("decision must be accept, acceptForSession, or decline");
+    if (pendingApprovals.get(id) !== pendingApproval || (data.requestKey != null && data.requestKey !== pendingApproval.approval.requestKey)) {
+      return json(res, 409, { error: "Approval request has changed" });
+    }
+    if (!pendingApproval.approval.availableDecisions.includes(decision)) {
+      const error = new Error("This decision is unavailable for the current approval request");
       error.status = 422;
       throw error;
     }
@@ -1756,6 +2137,7 @@ export async function handle(req, res, url) {
     await recordApprovalResolution(pendingApproval.approval, decision);
     broadcastGlobal("approval/resolved", {
       id,
+      requestKey: pendingApproval.approval.requestKey,
       threadId: pendingApproval.approval.threadId,
       decision,
       approval: pendingApproval.approval,
@@ -1771,8 +2153,12 @@ export async function handle(req, res, url) {
     const limit = Number.isFinite(requestedLimit) ? Math.min(20, Math.max(1, requestedLimit)) : 12;
     const before = url.searchParams.get("before") || null;
     const around = url.searchParams.get("around") || null;
-    const result = await readThreadDetail(threadId, { limit, before, around });
-    return json(res, 200, url.searchParams.get("view") === "compact" ? compactThreadDetail(result) : result);
+    const compact = url.searchParams.get("view") === "compact";
+    const includeChanges = url.searchParams.get("includeChanges") === "1";
+    const result = await readThreadDetail(threadId, { limit, before, around, compact, includeChanges });
+    const page = compact ? compactThreadDetail(result, includeChanges) : result;
+    const sync = compact && !before && !around && url.searchParams.get("sync") === "1";
+    return json(res, 200, sync ? mobileHistoryPage(page, url.searchParams.get("base")) : page);
   }
   const turnDetailMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/turns\/([^/]+)$/);
   if (req.method === "GET" && turnDetailMatch) {
@@ -1790,19 +2176,23 @@ export async function handle(req, res, url) {
   const messageIndexMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/message-index$/);
   if (req.method === "GET" && messageIndexMatch) {
     const threadId = decodeURIComponent(messageIndexMatch[1]);
-    const detail = await readThreadDetail(threadId);
+    const detail = await readThreadDetail(threadId, { messagesOnly: true });
     return json(res, 200, messageIndexFromDetail(detail));
   }
   const streamMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/stream$/);
   const leaseMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/lease$/);
   if (req.method === "POST" && leaseMatch) {
-    renewThreadLease(decodeURIComponent(leaseMatch[1]));
+    renewThreadLease(decodeURIComponent(leaseMatch[1]), undefined, streamLeaseId(url));
     return json(res, 200, {});
   }
   if (req.method === "GET" && streamMatch) {
+    const leaseId = streamLeaseId(url);
+    const leased = url.searchParams.get("lease") === "1";
+    if (leaseId && !leased) return json(res, 422, { error: "leaseId requires lease=1" });
+    res.cloudexMobile = url.searchParams.get("view") === "mobile";
     const threadId = decodeURIComponent(streamMatch[1]);
-    const qwenThread = await isQwenThread(threadId);
-    const claudeThread = await isClaudeThread(threadId);
+    const provider = await providerForThread(threadId);
+    if (res.destroyed || res.writableEnded) return;
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
@@ -1810,13 +2200,11 @@ export async function handle(req, res, url) {
       connection: "keep-alive",
       "access-control-allow-origin": "*",
     });
-    const cleanup = subscribe(threadId, res, url.searchParams.get("lease") === "1");
+    subscribe(threadId, res, leased, leaseId);
     writeSse(res, "ready", { threadId, mode: "api-only" });
     replayEvents(threadId, res, req.headers["last-event-id"]);
-    if (qwenThread) {
-      writeSse(res, "subscribed", { threadId, provider: "qwen" });
-    } else if (claudeThread) {
-      writeSse(res, "subscribed", { threadId, provider: "claude" });
+    if (provider !== "codex") {
+      writeSse(res, "subscribed", { threadId, provider });
     } else if (usesWindowsCliFallback()) {
       // Windows runs the Codex CLI as a child process. Its JSONL events are
       // bridged into publish() below, so the SSE channel stays open and the
@@ -1826,58 +2214,38 @@ export async function handle(req, res, url) {
       // Viewing history must not claim the Codex writer; sending a turn resumes the thread.
       writeSse(res, "read-only", { threadId });
     }
-    const keepAlive = setInterval(() => res.write(": keep-alive\n\n"), 15000);
-    res.on("close", () => { clearInterval(keepAlive); cleanup(); });
     return;
   }
 
   if (req.method === "POST" && url.pathname === "/api/threads") {
     const data = await body(req);
-    if (data.collaborationMode && (usesQwenProvider() || usesClaudeProvider() || ["qwen", "claude"].includes(data.provider) || usesWindowsCliFallback())) {
+    if (typeof data.clientUserMessageId === "string") checkWriteKey(null, data.clientUserMessageId);
+    const provider = data.provider ?? config.providers[0];
+    if (!config.providers.includes(provider)) {
+      throw Object.assign(new Error("Requested provider is not enabled"), { status: 422 });
+    }
+    if (data.collaborationMode && (provider !== "codex" || usesWindowsCliFallback())) {
       throw Object.assign(new Error("This provider does not support Codex collaboration modes"), { status: 422 });
     }
     const collaboration = data.collaborationMode ? await collaborationFor(data) : {};
     const noProject = data.noProject === true || data.cwd === NO_PROJECT_CWD;
-    const cwd = noProject ? null : await normalizeThreadCwd(data.cwd || config.defaultCwd);
+    const cwd = noProject ? null : (await normalizeWorkspacePath(data.cwd, { threadCwd: true })).path;
     let thread = null;
     let turn = null;
-    if (usesQwenProvider() || (usesBothProviders() && data.provider === "qwen") || (usesAllProviders() && data.provider === "qwen")) {
-      const result = await qwenProvider.startThread({
-        cwd: cwd || config.defaultCwd,
-        prompt: data.prompt,
-        files: data.files || [],
-        model: data.model || null,
-        onEvent: (message) => publish(message),
-      });
-      thread = result.thread;
-      turn = result.turn;
-    } else if (usesClaudeProvider() || usesAllProviders() && data.provider === "claude") {
-      const result = await claudeProvider.startThread({
-        cwd: cwd || config.defaultCwd,
-        prompt: data.prompt,
-        files: data.files || [],
-        model: data.model || null,
-        effort: data.effort || null,
-        permissionMode: data.claudePermissionMode || "manual",
-        onEvent: (message) => publish(message),
-      });
-      thread = result.thread;
-      turn = result.turn;
+    if (provider !== "codex") {
+      ({ thread, turn } = await submitCliTurn(provider, null, data, cwd));
     } else if (usesWindowsCliFallback()) {
-      const threadId = await startWindowsThread({
-        cwd: cwd || config.defaultCwd,
-        prompt: data.prompt,
-        files: data.files,
-        model: data.model || null,
-        effort: data.effort || null,
-        sandbox: data.sandbox || "workspace-write",
-        approvalPolicy: data.approvalPolicy || "on-request",
-        approvalsReviewer: data.approvalsReviewer || "user",
-        onAppMessage: (message) => publish(message),
-      });
-      thread = (await readCliThreadById(threadId)).thread;
+      const options = await windowsTurnOptions(data, data.prompt);
+      const threadId = await submitWrite(null, turnOptions(data).clientUserMessageId,
+        () => startWindowsThread({ cwd: cwd || config.defaultCwd, ...options }));
+      try { thread = (await readCliThreadById(threadId)).thread; }
+      catch (error) { error.sendUnconfirmed = true; throw error; }
     } else {
+      const input = data.prompt != null || data.files != null
+        ? await inputFrom({ message: data.prompt, files: data.files }, { preserveWhitespace: true }) : null;
+      const settings = { ...turnOptions(data), ...collaboration };
       const params = {
+        historyMode: "paginated",
         model: data.model || null,
         sandbox: data.sandbox || "workspace-write",
         approvalPolicy: data.approvalPolicy || "on-request",
@@ -1885,34 +2253,17 @@ export async function handle(req, res, url) {
         personality: data.personality || null,
       };
       if (cwd) params.cwd = cwd;
-      const result = await client.request("thread/start", params);
-      thread = result.thread || result;
-      // thread/start automatically subscribes this app-server connection. Record
-      // that fact immediately so a phone opening the new thread does not issue a
-      // redundant thread/resume before its first rollout has been persisted.
-      client.markThreadSubscribed(thread.id);
-      try {
-        if (data.prompt) {
-          ownedRunningThreads.add(thread.id);
-          const turnResult = await client.request("turn/start", {
-            threadId: thread.id,
-            input: await inputFrom({ message: data.prompt, files: data.files }),
-            ...collaboration,
-            model: data.model || null,
-            effort: data.effort || null,
-            approvalPolicy: data.approvalPolicy || "on-request",
-            approvalsReviewer: data.approvalsReviewer || "user",
-            sandboxPolicy: sandboxPolicyFor(data.sandbox || "workspace-write"),
-          });
-          turn = turnResult.turn || turnResult;
+      thread = await createCodexThread("thread/start", params, settings.clientUserMessageId);
+      if (input) {
+        try { ({ turn } = await startCodexTurn(thread.id, input, settings)); }
+        catch (error) {
+          scheduleThreadSync("thread-created", 100);
+          if (!data.clientUserMessageId) throw error;
+          return json(res, 201, { thread, turn: null, sendError: error.message, sendUnconfirmed: error.sendUnconfirmed === true });
         }
-      } catch (error) {
-        ownedRunningThreads.delete(thread.id);
-        throw error;
-      } finally {
-        scheduleThreadUnsubscribe(thread.id, 2000);
-      }
+      } else scheduleThreadUnsubscribe(thread.id, 2000);
     }
+    rememberProvider(thread.id, provider);
     scheduleThreadSync("thread-created", 100);
     return json(res, 201, { thread, turn });
   }
@@ -1929,21 +2280,15 @@ export async function handle(req, res, url) {
       }
       let result;
       try { result = await sendThreadMessage(threadId, data); }
-      catch (error) { error.sendUnconfirmed = writeResultUnconfirmed(error); throw error; }
+      catch (error) { error.sendUnconfirmed ??= false; throw error; }
       const { thread, turn } = result;
       scheduleThreadSync("message-sent", 100);
       return json(res, 202, { thread, turn });
     }
     if (req.method === "POST" && action === "steer") {
-      if (await isQwenThread(threadId)) {
-        const error = new Error("Qwen Code provider does not support turn steering");
-        error.status = 501;
-        throw error;
-      }
-      if (await isClaudeThread(threadId)) {
-        const error = new Error("Claude Code provider does not support turn steering");
-        error.status = 501;
-        throw error;
+      const provider = await providerForThread(threadId);
+      if (provider !== "codex") {
+        throw Object.assign(new Error(`${provider} provider does not support turn steering`), { status: 501 });
       }
       if (usesWindowsCliFallback()) {
         const error = new Error("Codex turn steering is not supported by the Windows CLI fallback");
@@ -1951,32 +2296,26 @@ export async function handle(req, res, url) {
         throw error;
       }
       const data = await body(req);
-      let resolved = await resolveActiveTurn(threadId, { refresh: true });
-      if (!resolved.turnId) {
-        const status = resolved.thread?.status?.type ? ` (${resolved.thread.status.type})` : "";
-        const error = new Error(`No active turn for this thread${status}`);
-        error.status = 409;
-        throw error;
-      }
-      const input = await inputFrom(data);
+      const input = await inputFrom(data, { preserveWhitespace: true });
+      const { clientUserMessageId } = turnOptions(data);
+      const resolved = await resolveActiveTurn(threadId, data.expectedTurnId);
       let result;
       try {
-        result = await client.request("turn/steer", {
+        result = await submitWrite(threadId, clientUserMessageId, () => client.request("turn/steer", {
           threadId,
           input,
+          clientUserMessageId,
           expectedTurnId: resolved.turnId,
-        });
+        }));
       } catch (error) {
-        if (!isStaleTurnError(error)) throw error;
-        const previousTurnId = resolved.turnId;
-        client.clearActiveTurn(threadId);
-        resolved = await resolveActiveTurn(threadId, { refresh: true });
-        if (!resolved.turnId || resolved.turnId === previousTurnId) throw error;
-        result = await client.request("turn/steer", {
-          threadId,
-          input,
-          expectedTurnId: resolved.turnId,
-        });
+        if (isStaleTurnError(error)) {
+          if (client.getActiveTurn(threadId) === resolved.turnId) client.clearActiveTurn(threadId);
+          throw Object.assign(new Error("回合已结束或发生变化，引导内容已保留"), { status: 409, sendUnconfirmed: false });
+        }
+        throw error;
+      }
+      if (result?.turnId != null && result.turnId !== resolved.turnId) {
+        throw new CodexError("Unexpected turn ID in Codex steering response", { sendUnconfirmed: true });
       }
       scheduleThreadSync("turn-steered", 100);
       return json(res, 202, {
@@ -1987,15 +2326,9 @@ export async function handle(req, res, url) {
       });
     }
     if (req.method === "POST" && action === "fork") {
-      if (await isQwenThread(threadId)) {
-        const error = new Error("Qwen Code provider does not support thread forking");
-        error.status = 501;
-        throw error;
-      }
-      if (await isClaudeThread(threadId)) {
-        const error = new Error("Claude Code provider does not support thread forking");
-        error.status = 501;
-        throw error;
+      const provider = await providerForThread(threadId);
+      if (provider !== "codex") {
+        throw Object.assign(new Error(`${provider} provider does not support thread forking`), { status: 501 });
       }
       if (usesWindowsCliFallback()) {
         const error = new Error("Fork is not supported on Windows CLI mode");
@@ -2014,65 +2347,51 @@ export async function handle(req, res, url) {
         throw Object.assign(new Error("position must be before or through"), { status: 422 });
       }
       const hasEditedMessage = Object.hasOwn(data, "message");
-      const input = hasEditedMessage ? await inputFrom(data, { checkFiles: true, preserveWhitespace: true }) : null;
+      const input = hasEditedMessage ? await inputFrom(data, { preserveWhitespace: true }) : null;
       if (!hasEditedMessage && data.files != null && (!Array.isArray(data.files) || data.files.length)) {
         throw Object.assign(new Error("message is required with attachments"), { status: 422 });
       }
-      // Metadata is enough for API-only history: Codex validates the native
-      // turn boundary before creating a fork. Avoid hydrating a large thread.
-      const source = config.historySource === "cli-local"
-        ? await readCliThreadById(threadId, { includeTurns: false })
-        : await client.request("thread/read", { threadId, includeTurns: false });
-      const sourceThread = source.thread || source;
-      if (sourceThread.canAcceptDirectInput === false || threadRelationship(sourceThread).isSubagent) {
-        throw Object.assign(new Error("Subagent conversations are read-only"), { status: 403 });
+      const source = await writableThread(threadId);
+      if (hasEditedMessage && position === "before" && (source.historyMode === "paginated" || data.sourceItemId != null)) {
+        const options = { around: turnId, limit: 1, messagesOnly: true };
+        const items = source._statusFromHistory
+          ? (await readCliThreadById(threadId, options)).turns.find(t => t.id === turnId)?.items
+          : source.historyMode === "paginated"
+          ? await loadNativeItems(client, threadId, turnId)
+          : (await readNativeThread(client, threadId, options)).turns.find(t => t.id === turnId)?.items;
+        const users = items?.filter(item => item.type === "userMessage") || [];
+        if (users.length !== 1 || (data.sourceItemId != null && data.sourceItemId !== users[0].id)) {
+          throw Object.assign(new Error("原消息已变化或该轮含有追加消息，请刷新后确认"), { status: 409 });
+        }
       }
       const forkParams = { threadId, excludeTurns: true, ...(input ? { deferGoalContinuation: true } : {}) };
-      const collaboration = await collaborationFor(data);
+      const settings = { ...turnOptions(data), ...await collaborationFor(data) };
       if (position === "before") forkParams.beforeTurnId = turnId;
       else forkParams.lastTurnId = turnId;
-      let forkResult;
-      try { forkResult = await client.request("thread/fork", forkParams); }
-      catch (error) { error.sendUnconfirmed = writeResultUnconfirmed(error); throw error; }
-      const forkedThread = forkResult.thread || forkResult;
-      client.markThreadSubscribed(forkedThread.id);
+      const forkedThread = await createCodexThread("thread/fork", forkParams, settings.clientUserMessageId);
 
       let turn = null;
       let sendError;
       let sendUnconfirmed;
-      try {
-        if (input) {
-          ownedRunningThreads.add(forkedThread.id);
-          const turnResult = await client.request("turn/start", {
-            threadId: forkedThread.id,
-            input,
-            ...collaboration,
-            model: data.model || null,
-            effort: data.effort || null,
-            approvalPolicy: data.approvalPolicy || "on-request",
-            approvalsReviewer: data.approvalsReviewer || "user",
-            sandboxPolicy: sandboxPolicyFor(data.sandbox || "workspace-write"),
-          });
-          turn = turnResult.turn || turnResult;
+      if (input) {
+        try { ({ turn } = await startCodexTurn(forkedThread.id, input, settings)); }
+        catch (error) {
+          sendError = error.message || "Failed to send edited message";
+          sendUnconfirmed = error.sendUnconfirmed === true;
         }
-      } catch (error) {
-        sendError = error.message || "Failed to send edited message";
-        sendUnconfirmed = writeResultUnconfirmed(error);
-        if (sendUnconfirmed) {
-          unconfirmedForkWrites.add(forkedThread.id);
-          ownedRunningThreads.add(forkedThread.id);
-        } else {
-          ownedRunningThreads.delete(forkedThread.id);
-        }
-      } finally {
-        scheduleThreadUnsubscribe(forkedThread.id, 2000);
-      }
+      } else scheduleThreadUnsubscribe(forkedThread.id, 2000);
       scheduleThreadSync("thread-forked", 100);
       return json(res, 201, { thread: forkedThread, turn, ...(sendError ? { sendError, sendUnconfirmed } : {}) });
     }
     if (req.method === "POST" && action === "stop") {
+      const data = await body(req);
+      const provider = await providerForThread(threadId);
+      const windows = usesWindowsCliFallback();
+      const resolved = data.expectedTurnId != null || (provider === "codex" && !windows)
+        ? await resolveActiveTurn(threadId, data.expectedTurnId)
+        : await writableThread(threadId);
       await messageQueue.update(threadId, { action: "pause" });
-      if (await isQwenThread(threadId)) {
+      if (provider === "qwen") {
         const stopped = await qwenProvider.stopThread(threadId);
         if (!stopped) {
           const error = new Error("No active Qwen Code turn for this thread");
@@ -2082,7 +2401,7 @@ export async function handle(req, res, url) {
         scheduleThreadSync("turn-stopped", 100);
         return json(res, 200, { stopped: true, threadId, turnId: null, source: "qwen" });
       }
-      if (await isClaudeThread(threadId)) {
+      if (provider === "claude") {
         const stopped = await claudeProvider.stopThread(threadId);
         if (!stopped) {
           const error = new Error("No active Claude Code turn for this thread");
@@ -2092,7 +2411,7 @@ export async function handle(req, res, url) {
         scheduleThreadSync("turn-stopped", 100);
         return json(res, 200, { stopped: true, threadId, turnId: null, source: "claude" });
       }
-      if (usesWindowsCliFallback()) {
+      if (windows) {
         const stopped = stopWindowsThread(threadId);
         if (!stopped) {
           const error = new Error("No active turn for this thread");
@@ -2102,27 +2421,29 @@ export async function handle(req, res, url) {
         scheduleThreadSync("turn-stopped", 100);
         return json(res, 200, { stopped: true, threadId, turnId: null, source: "windows-cli" });
       }
-      const { turnId, source, thread } = await resolveActiveTurn(threadId, { refresh: true });
-      if (!turnId) {
-        const status = thread?.status?.type ? ` (${thread.status.type})` : "";
-        const error = new Error(`No active turn for this thread${status}`);
-        error.status = 409;
+      const { turnId, source } = resolved;
+      let result;
+      try {
+        result = await submitWrite(threadId, null, () => client.request("turn/interrupt", { threadId, turnId }));
+      } catch (error) {
+        if (isStaleTurnError(error)) error.status = 409;
         throw error;
       }
-      const result = await client.request("turn/interrupt", { threadId, turnId });
-      client.clearActiveTurn(threadId);
+      if (client.getActiveTurn(threadId) === turnId) client.clearActiveTurn(threadId);
       scheduleThreadSync("turn-stopped", 100);
       return json(res, 200, { stopped: true, threadId, turnId, source, result });
     }
     if (req.method === "POST" && action === "archive") {
+      await writableThread(threadId);
       await messageQueue.update(threadId, { action: "pause" });
-      if (await isQwenThread(threadId)) {
+      const provider = await providerForThread(threadId);
+      if (provider === "qwen") {
         const result = await qwenProvider.archiveThread(threadId);
         archiveRevision += 1;
         scheduleThreadSync("thread-archived", 100);
         return json(res, 200, result);
       }
-      if (await isClaudeThread(threadId)) {
+      if (provider === "claude") {
         const result = await claudeProvider.archiveThread(threadId);
         archiveRevision += 1;
         scheduleThreadSync("thread-archived", 100);
@@ -2149,8 +2470,12 @@ const server = http.createServer((req, res) => {
 });
 
 export async function startServer() {
+  validateProviderCommands();
   if (!config.isLoopback && !config.authToken) {
     throw new Error("HOST is not loopback; set AUTH_TOKEN before exposing the controller");
+  }
+  if (hasCodexProvider() && config.historySource === "cli-local" && !supportsCompressedHistory) {
+    console.warn("This Node.js runtime cannot read .jsonl.zst Codex sessions. Install Node.js 24 LTS to see compressed history.");
   }
   // Show pairing information immediately. Starting the Codex control client
   // can take a moment, but the phone can already capture the connection data.

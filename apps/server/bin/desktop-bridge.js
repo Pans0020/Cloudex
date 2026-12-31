@@ -70,8 +70,9 @@ server.listen(port, "127.0.0.1", async () => {
   if (process.platform === "darwin" && process.env.CLOUDEX_BRIDGE_SETENV !== "0") {
     try {
       await run("/bin/launchctl", ["setenv", "CODEX_APP_SERVER_WS_URL", url]);
-    } catch (error) {
-      console.error(`Desktop bridge could not set launch environment: ${error.message}`);
+    } catch {
+      // execFile's error message includes the bridge token passed to launchctl.
+      console.error("Desktop bridge could not set launch environment");
       process.exitCode = 1;
       server.close();
       return;

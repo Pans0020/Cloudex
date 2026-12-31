@@ -7,6 +7,68 @@ import net from "node:net";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { desktopApp, desktopStatus, probeDesktopBridge } from "../src/desktop-connection.js";
+
+test("Desktop connection requires an outbound loopback socket owned by the app or its framework helpers", async () => {
+  const root = `${desktopApp}/Contents`;
+  const helper = `${root}/Frameworks/Codex Framework.framework/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)`;
+  const cli = `${root}/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`;
+  const ps = [
+    `  12 11 ${helper}`,
+    `  10 1 ${root}/MacOS/ChatGPT`,
+    `  11 10 ${helper}`,
+    `  13 12 ${cli}`,
+    `  14 1 ${helper}`,
+    `  15 13 ${root}/Resources/cua_node/bin/node`,
+    "  16 10 /bin/zsh",
+  ].join("\n");
+  let command = `${cli} -c test=true app-server --analytics-default-enabled`;
+  let sockets = "n127.0.0.1:49100->127.0.0.1:3456\n";
+  const run = async (file, args) => {
+    if (file === "/bin/ps") {
+      if (!args.includes("-p")) return { stdout: ps };
+      assert.equal(args[1], "13");
+      return { stdout: command };
+    }
+    assert.equal(file, "/usr/sbin/lsof");
+    assert.equal(args[args.indexOf("-p") + 1], "10,11,12");
+    assert.ok(args.includes("-sTCP:ESTABLISHED") && args.includes("-iTCP:3456"));
+    if (!sockets) throw Object.assign(new Error("No results"), { code: 1 });
+    return { stdout: sockets };
+  };
+  assert.deepEqual(await desktopStatus(run, 3456), { running: true, connected: true, standalone: true });
+  sockets = "n127.0.0.1:3456->127.0.0.1:49000\nn127.0.0.1:49100->192.0.2.1:3456\n";
+  assert.deepEqual(await desktopStatus(run, 3456), { running: true, connected: false, standalone: true });
+  sockets = "";
+  for (const suffix of ["proxy --sock /tmp/mock", "daemon", "--listen unix://"]) {
+    command = `${cli} app-server ${suffix}`;
+    assert.deepEqual(await desktopStatus(run, 3456), { running: true, connected: false, standalone: false });
+  }
+  const noApp = async () => ({ stdout: `11 10 ${helper}\n12 11 ${cli}` });
+  assert.deepEqual(await desktopStatus(noApp, 3456), { running: false, connected: false, standalone: false });
+});
+
+test("Desktop probe completes initialization without thread calls and redacts upstream errors", async t => {
+  const methods = [];
+  let response = { id: 1, result: { userAgent: "test" } };
+  t.mock.method(globalThis, "WebSocket", function () {
+    const client = {
+      send(data) {
+        const { method } = JSON.parse(data);
+        methods.push(method);
+        if (method === "initialize") queueMicrotask(() => this.onmessage({ data: JSON.stringify(response) }));
+      },
+      close() {},
+    };
+    queueMicrotask(() => client.onopen());
+    return client;
+  });
+  await probeDesktopBridge("ws://127.0.0.1:3456/private");
+  assert.deepEqual(methods, ["initialize", "initialized"]);
+  for (response of [{ id: 1, error: { message: "private" } }, { id: 1, result: {} }]) {
+    await assert.rejects(probeDesktopBridge("ws://127.0.0.1:3456/private"), { message: "桥接 app-server 初始化失败。" });
+  }
+});
 
 for (const useCodexHome of [false, true]) {
 test(`desktop bridge authenticates and forwards using ${useCodexHome ? "CODEX_HOME" : "an explicit socket"}`, async () => {
