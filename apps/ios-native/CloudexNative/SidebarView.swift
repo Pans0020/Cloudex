@@ -430,7 +430,7 @@ struct CloudexRootView: View {
                     ForEach(projects) { project in
                         let open = searching || expandedProjectIDs.contains(project.id)
                         projectHeader(project, status: activity, expanded: open, searching: searching)
-                            .workspaceRow(tint: open ? 0.115 : 0)
+                            .workspaceRow(selected: open)
                         if open {
                             ForEach(project.threads) { thread in
                                 conversationRow(.init(project: project, thread: thread), activity: activity,
@@ -1192,7 +1192,7 @@ struct CloudexRootView: View {
                 searchMatchButton(match, thread: thread, projectCWD: projectCWD)
             }
         }
-        .workspaceRow(tint: selected ? 0.11 : 0)
+        .workspaceRow(selected: selected)
         .swipeActions(allowsFullSwipe: false) {
             threadActions(thread, host: host, local: local, needsAction: needsAction)
         }
@@ -2030,9 +2030,9 @@ private struct ArchivedConversations: View {
 
 private extension View {
     // Keep the padding inside each button so the whole native row stays tappable.
-    func workspaceRow(tint: Double = 0) -> some View {
+    func workspaceRow(selected: Bool = false) -> some View {
         listRowInsets(EdgeInsets())
-            .listRowBackground(CloudexTheme.surface.overlay(CloudexTheme.accent.opacity(tint)))
+            .listRowBackground(selected ? CloudexTheme.selectedFill : CloudexTheme.surface)
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + CloudexTheme.inset + CloudexTheme.iconSize + 12 }
             .alignmentGuide(.listRowSeparatorTrailing) { $0[.trailing] - CloudexTheme.inset }
     }
