@@ -64,6 +64,7 @@ const eventEpoch = crypto.randomUUID();
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const messageQueue = new MessageQueue({
   file: path.join(config.stateDir, "message-queue.json"),
+  scope: directoryScope,
   send: sendThreadMessage,
   inspect: async (threadId, turnId) => ({
     ...await readThreadDetail(threadId, { messagesOnly: true, limit: 1, around: turnId }),
@@ -92,6 +93,22 @@ let remoteDirectoryScope = crypto.randomUUID();
 function directoryScope() {
   return config.historySource !== "cli-local" && hasCodexProvider() ? remoteDirectoryScope : undefined;
 }
+// Keep the original request scope through every await, including the
+// app-server handshake. A dispatched write must never be retried blindly.
+function checkDirectoryScope(scope, sendUnconfirmed = false) {
+  if (scope !== directoryScope()) {
+    throw Object.assign(new Error("主机目录已变化，请刷新并核对发送结果"), { status: 409, sendUnconfirmed });
+  }
+}
+
+async function scopedWrite(method, params, scope) {
+  const check = () => checkDirectoryScope(scope);
+  check();
+  const reply = await client.request(method, params, check);
+  checkDirectoryScope(scope, true);
+  return reply;
+}
+
 const unsupportedThreadMethods = new Set();
 const metadataThreadId = /^[a-zA-Z0-9_.:-]{1,200}$/;
 let historyChangeTimer = null;
@@ -278,7 +295,9 @@ function supportsThreadMethod(method) {
 
 async function requestThreadMethod(method, params, revision) {
   try {
-    return await client.request(method, params);
+    return await client.request(method, params, () => {
+      if (accountRevision !== revision) throw Object.assign(new Error("Account changed"), { status: 409 });
+    });
   } catch (error) {
     if (error.error?.code === -32601 && revision === accountRevision) {
       unsupportedThreadMethods.add(method);
@@ -2167,7 +2186,10 @@ async function collaborationFor(data) {
   return collaborationModeParams(data, modes.data || []);
 }
 
-function assertWritableThread(thread) {
+function assertWritableThread(thread, expectedId) {
+  if (expectedId !== undefined && thread?.id !== expectedId) {
+    throw Object.assign(new Error("Thread identity changed"), { status: 409 });
+  }
   if (isInternalThread(thread) || thread.canAcceptDirectInput === false || threadRelationship(thread).isSubagent) {
     throw Object.assign(new Error("Subagent conversations are read-only"), { status: 403 });
   }
@@ -2189,8 +2211,8 @@ async function writableThread(threadId, { live = false } = {}) {
     }
   }
   const result = await client.request("thread/read", { threadId, includeTurns: false });
-  const thread = result.thread || result;
-  assertWritableThread(thread);
+  const thread = result?.thread || result;
+  assertWritableThread(thread, threadId);
   return thread;
 }
 
@@ -2371,8 +2393,8 @@ function validateExpectedTurnId(id) {
   }
 }
 
-async function createCodexThread(method, params, clientId) {
-  const result = await submitWrite(params.threadId ?? null, clientId, () => client.request(method, params));
+async function createCodexThread(method, params, clientId, scope) {
+  const result = await submitWrite(params.threadId ?? null, clientId, () => scopedWrite(method, params, scope));
   const thread = result?.thread || result;
   if (typeof thread?.id !== "string" || !thread.id.trim() || thread.id === params.threadId) {
     throw new CodexError("Missing or invalid new thread ID in Codex response", { sendUnconfirmed: true });
@@ -2384,21 +2406,26 @@ async function createCodexThread(method, params, clientId) {
   return thread;
 }
 
-async function startCodexTurn(threadId, input, settings, { resume = false } = {}) {
+async function startCodexTurn(threadId, input, settings, scope, resume = false) {
+  checkDirectoryScope(scope);
   if (ownedRunningThreads.has(threadId)) {
     throw Object.assign(new Error("此会话已有正在执行的 Cloudex 任务，请等待完成或使用引导对话。"), { status: 409 });
   }
   const owned = { submitted: false, turnId: null };
   ownedRunningThreads.set(threadId, owned);
   try {
-    const resumed = resume ? await client.subscribeThread(threadId) : null;
-    if (resumed?.thread) assertWritableThread(resumed.thread);
+    const checkResume = thread => {
+      checkDirectoryScope(scope);
+      if (thread !== undefined) assertWritableThread(thread, threadId);
+    };
+    const resumed = resume ? await client.subscribeThread(threadId, checkResume) : null;
+    checkResume(resumed?.thread);
     if (resumed?.thread?.status?.type === "active" || client.getActiveTurn(threadId)) {
       throw Object.assign(new Error("此会话正在运行，请使用引导或排队发送"), { status: 409 });
     }
     const result = await submitWrite(threadId, settings.clientUserMessageId, () => {
       owned.submitted = true;
-      return client.request("turn/start", { threadId, input, ...settings });
+      return scopedWrite("turn/start", { threadId, input, ...settings }, scope);
     });
     const turn = result?.turn || result;
     if (typeof turn?.id !== "string" || !turn.id.trim()) throw new CodexError("Missing turn ID in Codex response");
@@ -2510,7 +2537,8 @@ async function windowsTurnOptions(data, message) {
   };
 }
 
-async function sendThreadMessage(threadId, data) {
+async function sendThreadMessage(threadId, data, scope = directoryScope()) {
+  checkDirectoryScope(scope);
   // Reject a repeated submission before resuming the writer, even if the
   // preceding turn is still active and its HTTP response has been lost.
   if (typeof data.clientUserMessageId === "string") checkWriteKey(threadId, data.clientUserMessageId);
@@ -2537,19 +2565,22 @@ async function sendThreadMessage(threadId, data) {
   const settings = { ...turnOptions(data), ...await collaborationFor(data) };
   const source = await writableThread(threadId, { live: true });
   if (source?.status?.type === "active") throw Object.assign(new Error("此会话正在运行，请使用引导或排队发送"), { status: 409 });
-  return startCodexTurn(threadId, input, settings, { resume: true });
+  return startCodexTurn(threadId, input, settings, scope, true);
 }
 
 export async function handle(req, res, url) {
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "access-control-allow-origin": "*",
-      "access-control-allow-headers": "authorization, content-type",
+      "access-control-allow-headers": "authorization, content-type, x-cloudex-directory-scope",
       "access-control-allow-methods": "GET, POST, OPTIONS",
     });
     return res.end();
   }
   if (!authOk(req, url)) return json(res, 401, { error: "Unauthorized" });
+  const requestScope = directoryScope();
+  const expectedScope = req.headers["x-cloudex-directory-scope"];
+  if (expectedScope !== undefined) checkDirectoryScope(expectedScope);
 
   if (req.method === "GET" && url.pathname === "/api/health") {
     return json(res, 200, {
@@ -2587,17 +2618,33 @@ export async function handle(req, res, url) {
   const queueMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/queue$/);
   if (queueMatch) {
     const threadId = decodeURIComponent(queueMatch[1]);
-    if (req.method === "GET") return json(res, 200, await messageQueue.list(threadId));
+    const revision = accountRevision;
+    const queue = await messageQueue.list(threadId);
+    // A detached rollout can still answer thread/read. Before disclosing
+    // an old journal or letting it resume, verify current list membership.
+    if (messageQueue.requiresReview(threadId)) {
+      const provider = await providerForThread(threadId, true);
+      if (provider === "codex" && requestScope) {
+        assertWritableThread(await indexedMainThread(threadId, revision));
+      } else if (provider === "codex") {
+        assertWritableThread((await readCliThreadById(threadId, { includeTurns: false })).thread);
+      } else {
+        assertWritableThread((await cliProviders[provider].readThread(threadId)).thread);
+      }
+    }
+    checkDirectoryScope(requestScope);
+    if (req.method === "GET") return json(res, 200, queue);
     if (req.method === "POST") {
       const data = await body(req);
+      checkDirectoryScope(requestScope);
       if (data.expectedTurnId != null) await resolveActiveTurn(threadId, data.expectedTurnId);
       else await writableThread(threadId);
-      if (data.action) return json(res, 200, await messageQueue.update(threadId, data));
+      if (data.action) return json(res, 200, await messageQueue.update(threadId, data, requestScope));
       if (usesWindowsCliFallback() || await providerForThread(threadId) !== "codex") await localTurnOptions(data, data.message);
       else await inputFrom(data);
       turnOptions(data);
       if (data.collaborationMode) await collaborationFor(data);
-      return json(res, 202, await messageQueue.add(threadId, data));
+      return json(res, 202, await messageQueue.add(threadId, data, requestScope));
     }
   }
   if (req.method === "GET" && url.pathname === "/api/collaboration-modes") {
@@ -2653,7 +2700,9 @@ export async function handle(req, res, url) {
     return json(res, 200, await fileListing(url.searchParams.get("path")));
   }
   if (req.method === "POST" && url.pathname === "/api/uploads/image") {
-    const file = await saveUploadedImage(await imageBody(req), req.headers["content-type"]?.split(";")[0]);
+    const image = await imageBody(req);
+    checkDirectoryScope(requestScope);
+    const file = await saveUploadedImage(image, req.headers["content-type"]?.split(";")[0]);
     return json(res, 201, file);
   }
   if (req.method === "GET" && url.pathname === "/api/review") {
@@ -2870,10 +2919,11 @@ export async function handle(req, res, url) {
         personality: data.personality || null,
       };
       if (cwd) params.cwd = cwd;
-      thread = await createCodexThread("thread/start", params, settings.clientUserMessageId);
+      thread = await createCodexThread("thread/start", params, settings.clientUserMessageId, requestScope);
       if (input) {
-        try { ({ turn } = await startCodexTurn(thread.id, input, settings)); }
+        try { ({ turn } = await startCodexTurn(thread.id, input, settings, requestScope)); }
         catch (error) {
+          checkDirectoryScope(requestScope, true);
           scheduleThreadSync("thread-created", 100);
           if (!data.clientUserMessageId) throw error;
           return json(res, 201, { thread, turn: null, sendError: error.message, sendUnconfirmed: error.sendUnconfirmed === true });
@@ -2945,7 +2995,7 @@ export async function handle(req, res, url) {
         throw Object.assign(new Error("此会话已有排队消息，请加入队列或先处理现有队列"), { status: 409 });
       }
       let result;
-      try { result = await sendThreadMessage(threadId, data); }
+      try { result = await sendThreadMessage(threadId, data, requestScope); }
       catch (error) { error.sendUnconfirmed ??= false; throw error; }
       const { thread, turn } = result;
       scheduleThreadSync("message-sent", 100);
@@ -2967,12 +3017,12 @@ export async function handle(req, res, url) {
       const resolved = await resolveActiveTurn(threadId, data.expectedTurnId);
       let result;
       try {
-        result = await submitWrite(threadId, clientUserMessageId, () => client.request("turn/steer", {
+        result = await submitWrite(threadId, clientUserMessageId, () => scopedWrite("turn/steer", {
           threadId,
           input,
           clientUserMessageId,
           expectedTurnId: resolved.turnId,
-        }));
+        }, requestScope));
       } catch (error) {
         if (isStaleTurnError(error)) {
           if (client.getActiveTurn(threadId) === resolved.turnId) client.clearActiveTurn(threadId);
@@ -3034,15 +3084,16 @@ export async function handle(req, res, url) {
       const settings = { ...turnOptions(data), ...await collaborationFor(data) };
       if (position === "before") forkParams.beforeTurnId = turnId;
       else forkParams.lastTurnId = turnId;
-      const forkedThread = await createCodexThread("thread/fork", forkParams, settings.clientUserMessageId);
+      const forkedThread = await createCodexThread("thread/fork", forkParams, settings.clientUserMessageId, requestScope);
       registerFork(forkedThread.id, forkLineage(threadId));
 
       let turn = null;
       let sendError;
       let sendUnconfirmed;
       if (input) {
-        try { ({ turn } = await startCodexTurn(forkedThread.id, input, settings)); }
+        try { ({ turn } = await startCodexTurn(forkedThread.id, input, settings, requestScope)); }
         catch (error) {
+          checkDirectoryScope(requestScope, true);
           sendError = error.message || "Failed to send edited message";
           sendUnconfirmed = error.sendUnconfirmed === true;
         }
@@ -3057,7 +3108,7 @@ export async function handle(req, res, url) {
       const resolved = data.expectedTurnId != null || (provider === "codex" && !windows)
         ? await resolveActiveTurn(threadId, data.expectedTurnId)
         : await writableThread(threadId);
-      await messageQueue.update(threadId, { action: "pause" });
+      await messageQueue.update(threadId, { action: "pause" }, requestScope);
       if (provider === "qwen") {
         const stopped = await qwenProvider.stopThread(threadId);
         if (!stopped) {
@@ -3091,7 +3142,7 @@ export async function handle(req, res, url) {
       const { turnId, source } = resolved;
       let result;
       try {
-        result = await submitWrite(threadId, null, () => client.request("turn/interrupt", { threadId, turnId }));
+        result = await submitWrite(threadId, null, () => scopedWrite("turn/interrupt", { threadId, turnId }, requestScope));
       } catch (error) {
         if (isStaleTurnError(error)) error.status = 409;
         throw error;
@@ -3127,13 +3178,13 @@ export async function handle(req, res, url) {
         tree = [thread];
       }
       assertCanArchive(tree, await messageQueue.list(threadId), revision);
-      const paused = await messageQueue.update(threadId, { action: "pause" });
+      const paused = await messageQueue.update(threadId, { action: "pause" }, requestScope);
       let result;
       try {
         assertCanArchive(tree, paused, revision);
         result = provider !== "codex" ? await cliProviders[provider].archiveThread(threadId)
           : config.historySource === "cli-local" ? await archiveCliThread(threadId)
-          : await submitWrite(threadId, null, () => client.request("thread/archive", { threadId }));
+          : await submitWrite(threadId, null, () => scopedWrite("thread/archive", { threadId }, requestScope));
       } catch (error) {
         // Never auto-resume on a failed or ambiguous archive. That could
         // dispatch pending prompts before the user reconciles the outcome.

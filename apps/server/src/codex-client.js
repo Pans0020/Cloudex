@@ -393,8 +393,11 @@ export class CodexClient extends EventEmitter {
     }
   }
 
-  request(method, params = {}) {
-    return this.ensureConnected().then(() => this.sendRequest(method, params), error => {
+  request(method, params = {}, beforeSend) {
+    return this.ensureConnected().then(() => {
+      beforeSend?.();
+      return this.sendRequest(method, params);
+    }, error => {
       // No method was dispatched if the connection itself failed. Errors
       // from sendRequest still need reconciliation before a write can retry.
       throw Object.assign(error, { sendUnconfirmed: false });
@@ -436,13 +439,16 @@ export class CodexClient extends EventEmitter {
     this.pendingServerRequests.delete(key);
   }
 
-  async subscribeThread(threadId) {
+  async subscribeThread(threadId, checkCurrent) {
     await this.ensureConnected();
     await this.unsubscribeRequests.get(threadId)?.catch(() => {});
+    checkCurrent?.();
     if (this.subscribedThreads.has(threadId)) return;
     if (this.subscriptionRequests.has(threadId)) return this.subscriptionRequests.get(threadId);
-    const request = this.request("thread/resume", { threadId, excludeTurns: true })
+    const request = this.request("thread/resume", { threadId, excludeTurns: true }, checkCurrent)
       .then((result) => {
+        // Validate the resumed identity before an immediate retry can reuse it.
+        checkCurrent?.(result?.thread ?? result);
         this.subscribedThreads.add(threadId);
         return result;
       })

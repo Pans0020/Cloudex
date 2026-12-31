@@ -55,10 +55,11 @@ CodexClient.prototype.request = async function(method, params = {}) {
 };
 const { handle, errorResponse } = await import("../src/server.js");
 
-async function request(route, body, expected = 200) {
+async function request(route, body, expected = 200, scope) {
   const req = body instanceof Readable ? body : Readable.from(body === undefined ? [] : [JSON.stringify(body)]);
   req.method = body === undefined ? "GET" : "POST";
   req.headers = { authorization: "Bearer writes-only", "content-type": "application/json" };
+  if (scope) req.headers["x-cloudex-directory-scope"] = scope;
   const res = {
     writeHead(status) { this.status = status; },
     end(payload) { this.data = JSON.parse(payload); },
@@ -269,6 +270,7 @@ test("a child identified in the hierarchy or on resume stays read-only with inco
   const resumed = seed("resume-child");
   t.mock.method(rpc, "thread/resume", () => ({ thread: { ...resumed, canAcceptDirectInput: false } }));
   await request(`/api/threads/${resumed.id}/message`, { message: "blocked" }, 403);
+  await request(`/api/threads/${resumed.id}/message`, { message: "retry immediately" }, 403);
   assert.equal(paramsFor("turn/start", resumed.id).length, 0);
 });
 
@@ -565,4 +567,145 @@ test("an approval ID reused for an elicitation cannot receive the previous appro
   await request("/api/inputs/43/respond", { action: "decline", requestKey: approval.requestKey }, 409);
   await request("/api/inputs/43/respond", { action: "decline", requestKey: input.requestKey });
   assert.deepEqual(sent, [{ id: "43", result: { action: "decline" } }]);
+});
+
+const switchAccount = () => peer.emit("notification", { method: "account/updated", params: {} });
+
+test("a stale directory header rejects old requests before opening a thread or uploading a prompt", async () => {
+  const route = "/api/threads";
+  const old = (await request("/api/projects")).directoryScope;
+  switchAccount();
+  const current = (await request("/api/projects")).directoryScope;
+  assert.notEqual(current, old);
+  assert.equal((await request("/api/threads", undefined, 409, old)).data, undefined);
+  const count = calls.length;
+  const refused = await request(route, { prompt: "old", cwd: root }, 409, old);
+  assert.equal(refused.sendUnconfirmed, false);
+  assert.equal(calls.length, count);
+  const created = await request(route, { prompt: "new", cwd: root }, 201, current);
+  notify(created.thread.id, "turn/completed", { ...created.turn, status: "completed" });
+});
+
+test("a remote account switch during resume never delivers the old prompt", async t => {
+  const thread = seed("resume-switch");
+  t.mock.method(rpc, "thread/resume", () => {
+    switchAccount();
+    return { thread };
+  }, { times: 1 });
+  const result = await request("/api/threads/" + thread.id + "/message",
+    { message: "keep in draft", clientUserMessageId: "resume-switch-1" }, 409);
+  assert.equal(result.sendUnconfirmed, false);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+});
+
+test("an identity change during fork creation cannot submit an edit to the next account", async t => {
+  const thread = seed("edit-switch");
+  const branch = seed("retired-edit");
+  t.mock.method(rpc, "thread/fork", () => {
+    switchAccount();
+    return { thread: branch };
+  }, { times: 1 });
+  const result = await request("/api/threads/" + thread.id + "/fork",
+    { message: "private edit", turnId: "turn", position: "before", clientUserMessageId: "fork-switch-1" }, 409);
+  assert.equal(result.sendUnconfirmed, true);
+  assert.equal(result.thread, undefined);
+  assert.equal(paramsFor("turn/start", branch.id).length, 0);
+});
+
+test("a turn acknowledged after the directory changes is not replayed or returned to the new account", async t => {
+  const thread = seed("late-ack");
+  t.mock.method(rpc, "turn/start", () => {
+    switchAccount();
+    return { turn: { id: "retired", status: "inProgress" } };
+  }, { times: 1 });
+  const route = "/api/threads/" + thread.id + "/message";
+  const payload = { message: "once", clientUserMessageId: "late-ack-1" };
+  const result = await request(route, payload, 409);
+  assert.equal(result.sendUnconfirmed, true);
+  assert.equal(result.turn, undefined);
+  await request(route, payload, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 1);
+  notify(thread.id, "turn/completed", { id: "retired", status: "completed" });
+});
+
+test("after an account change, a detached queue requires a visible root and an explicit resume", async t => {
+  const thread = seed("held-queue", { cwd: "/example", status: { type: "active" } });
+  const route = "/api/threads/" + thread.id + "/queue";
+  const old = (await request("/api/projects")).directoryScope;
+  const body = { id: "held-queue-1", message: "held draft", directoryScope: "client supplied" };
+  await request(route, body, 202, old);
+  switchAccount();
+  thread.status = { type: "idle" };
+  notify(thread.id, "turn/completed", { id: "earlier", status: "completed" });
+  assert.equal((await request(route, undefined, 409)).items, undefined);
+  await request(route, { action: "resume" }, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+  t.mock.method(rpc, "thread/list", params => {
+    assert.equal(params.currentAccountOnly, true);
+    assert.deepEqual(params.includedThreadIds, [thread.id]);
+    assert.equal(params.archived, false);
+    return { data: [thread] };
+  });
+  const paused = await request(route);
+  assert.equal(paused.paused, true);
+  assert.equal(paused.items[0].body.message, "held draft");
+  assert.equal(paused.items[0].body.directoryScope, undefined);
+  await request(route, { ...body, id: "held-queue-2" }, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+  const result = await request(route, { action: "resume" });
+  assert.equal(result.paused, false);
+  for (let attempt = 0; attempt < 80; attempt++) {
+    if ((await request(route)).items[0].status === "running") break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(paramsFor("turn/start", thread.id).map(turn => turn.clientUserMessageId), [body.id]);
+  const active = (await request(route)).items[0];
+  assert.equal(active.status, "running");
+  notify(thread.id, "turn/completed", { id: active.turnId, status: "completed" });
+});
+
+test("a directory reset while an enqueue body uploads leaves the journal empty", async () => {
+  const thread = seed("slow-queue", { cwd: "/example" });
+  const route = "/api/threads/" + thread.id + "/queue";
+  const upload = Readable.from((async function*() {
+    yield '{"message":"old draft",';
+    switchAccount();
+    yield '"id":"old-queue-1"}';
+  })());
+  await request(route, upload, 409);
+  assert.deepEqual((await request(route)).items, []);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+});
+
+test("a queued prompt already claimed before a resume switches account never starts a turn", async t => {
+  const thread = seed("claimed-queue", { cwd: "/example" });
+  const route = "/api/threads/" + thread.id + "/queue";
+  t.mock.method(rpc, "thread/resume", () => {
+    switchAccount();
+    return { thread };
+  }, { times: 1 });
+  t.mock.method(rpc, "thread/list", () => ({ data: [thread] }));
+  await request(route, { id: "claimed-item", message: "held message" }, 202);
+  for (let attempt = 0; attempt < 80 && !paramsFor("thread/resume", thread.id).length; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(paramsFor("thread/resume", thread.id).length, 1);
+  const queue = await request(route);
+  assert.equal(queue.paused, true);
+  assert.equal(queue.items[0].body.message, "held message");
+  assert.equal(queue.items[0].status, "unconfirmed");
+  await request(route, { action: "resume" }, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+});
+test("a mismatched read or resume cannot authorize a write or a retry", async t => {
+  for (const method of ["thread/read", "thread/resume"]) {
+    const source = seed(method === "thread/read" ? "bad-read" : "bad-resume");
+    const mismatch = t.mock.method(rpc, method, () => ({ thread: { ...source, id: "another" } }));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await request("/api/threads/" + source.id + "/message", { message: "do not send" }, 409);
+      assert.equal(response.sendUnconfirmed, false);
+    }
+    assert.equal(paramsFor("turn/start", source.id).length, 0);
+    mismatch.mock.restore();
+  }
 });

@@ -3,11 +3,17 @@ import path from "node:path";
 
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
 const terminal = new Set(["completed", "failed", "interrupted", "cancelled", "canceled"]);
+const directoryChanged = "目录已变化，请先核对原队列后继续或移除旧消息";
+const stripScope = body => {
+  delete body?.scope;
+  delete body?.directoryScope;
+};
 
 // One journal per controller. Per-thread workers never dispatch two turns concurrently.
 export class MessageQueue {
-  constructor({ file, send, inspect, changed = () => {} }) {
+  constructor({ file, send, inspect, changed = () => {}, scope = () => undefined }) {
     this.file = file; this.send = send; this.inspect = inspect; this.changed = changed;
+    this.scope = scope;
     this.state = { threads: {} }; this.serial = Promise.resolve(); this.workers = new Map();
     this.loaded = null;
   }
@@ -18,19 +24,35 @@ export class MessageQueue {
         if (!state?.threads || typeof state.threads !== "object") throw new Error("Invalid queue journal");
         this.state = state;
         for (const thread of Object.values(this.state.threads)) {
-          for (const item of thread.items) if (item.status === "dispatching") {
+          for (const item of thread.items) {
+            stripScope(item.body);
+            if (item.status !== "dispatching") continue;
             item.status = "unconfirmed"; item.error = "服务器在发送期间重启，请先核对会话"; thread.paused = true;
           }
         }
       } catch (error) { if (error.code !== "ENOENT") throw error; }
     })();
   }
+  requiresReview(threadId) {
+    return Object.hasOwn(this.state.threads, threadId) && this.state.threads[threadId].scope !== this.scope();
+  }
+  copyThread(threadId, scope) {
+    if (!Object.hasOwn(this.state.threads, threadId)) return { paused: false, items: [], scope };
+    const thread = structuredClone(this.state.threads[threadId]);
+    if (thread.scope !== scope) {
+      for (const item of thread.items) if (["dispatching", "running"].includes(item.status)) {
+        item.status = "unconfirmed"; item.error = directoryChanged;
+      }
+    }
+    return thread;
+  }
   async mutate(threadId, change) {
     if (typeof threadId !== "string" || !/^[a-zA-Z0-9_.:-]{1,200}$/.test(threadId) || threadId in Object.prototype || threadId === "prototype") throw fail("Invalid thread ID", 422);
     await this.load();
     const operation = this.serial.then(async () => {
-      const thread = structuredClone(this.state.threads[threadId] ?? { paused: false, items: [] });
-      change(thread);
+      const scope = this.scope();
+      const thread = this.copyThread(threadId, scope);
+      if (change(thread) === false) return;
       thread.revision = (thread.revision || 0) + 1;
       const next = { ...this.state, threads: { ...this.state.threads, [threadId]: thread } };
       await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
@@ -39,32 +61,51 @@ export class MessageQueue {
       await fs.rename(temporary, this.file);
       this.state = next;
       const snapshot = this.snapshot(threadId);
-      this.changed(threadId, snapshot);
+      if (scope === this.scope() && thread.scope === scope) this.changed(threadId, snapshot);
       return snapshot;
     });
     this.serial = operation.catch(() => {});
     return operation;
   }
   snapshot(threadId) {
-    return Object.hasOwn(this.state.threads, threadId) ? structuredClone(this.state.threads[threadId]) : { paused: false, items: [] };
+    const scope = this.scope();
+    const thread = this.copyThread(threadId, scope);
+    // Project the safety pause without overwriting a deliberate user pause.
+    if (thread.scope !== scope) thread.paused = true;
+    delete thread.scope;
+    return thread;
   }
   async list(threadId) { await this.load(); await this.serial; return this.snapshot(threadId); }
-  async add(threadId, data) {
-    if (typeof data.id !== "string" || !/^[a-zA-Z0-9-]{8,80}$/.test(data.id)) throw fail("A stable message ID is required", 422);
-    if (typeof data.message !== "string" || !data.message.trim() || data.message.length > 100000) throw fail("Invalid queued message", 422);
+  async write(threadId, scope, change) {
+    if (scope !== this.scope()) throw fail(directoryChanged);
     const snapshot = await this.mutate(threadId, thread => {
-      if (thread.items.some(item => item.id === data.id)) return; // Retry acknowledges the original snapshot.
-      if (thread.items.filter(item => !["completed", "cancelled"].includes(item.status)).length >= 100) throw fail("Queue limit is 100 messages", 422);
-      thread.items.push({ id: data.id, body: structuredClone(data), status: "pending", createdAt: Date.now(), turnId: null, error: null });
+      if (scope !== this.scope()) throw fail(directoryChanged);
+      change(thread);
     });
+    if (scope !== this.scope()) throw fail(directoryChanged);
     this.kick(threadId);
     return snapshot;
   }
-  async update(threadId, data) {
-    const result = await this.mutate(threadId, thread => {
+  async add(threadId, data, scope = this.scope()) {
+    return this.write(threadId, scope, thread => {
+      if (typeof data.id !== "string" || !/^[a-zA-Z0-9-]{8,80}$/.test(data.id)) throw fail("A stable message ID is required", 422);
+      if (typeof data.message !== "string" || !data.message.trim() || data.message.length > 100000) throw fail("Invalid queued message", 422);
+      if (thread.items.some(item => item.id === data.id)) return; // Retry acknowledges the original snapshot.
+      const unfinished = thread.items.filter(item => !["completed", "cancelled"].includes(item.status)).length;
+      if (thread.scope !== scope && unfinished) throw fail(directoryChanged);
+      if (unfinished >= 100) throw fail("Queue limit is 100 messages", 422);
+      thread.scope = scope;
+      const body = structuredClone(data);
+      stripScope(body);
+      thread.items.push({ id: data.id, body, status: "pending", createdAt: Date.now(), turnId: null, error: null });
+    });
+  }
+  async update(threadId, data, scope = this.scope()) {
+    return this.write(threadId, scope, thread => {
       if (data.action === "pause") { thread.paused = true; return; }
       if (data.action === "resume") {
         if (thread.items.some(item => item.status === "unconfirmed")) throw fail("先核对待确认消息；不能自动重发");
+        thread.scope = scope;
         thread.paused = false;
         for (const item of thread.items) if (item.status === "blocked") { item.status = "pending"; item.error = null; }
         return;
@@ -89,7 +130,6 @@ export class MessageQueue {
         if (previous >= 0) [thread.items[index], thread.items[previous]] = [thread.items[previous], thread.items[index]];
       } else throw fail("Unsupported queue action", 422);
     });
-    this.kick(threadId); return result;
   }
   kick(threadId) {
     if (this.workers.has(threadId)) return this.workers.get(threadId);
@@ -98,56 +138,67 @@ export class MessageQueue {
   }
   async tick() {
     await this.load();
-    const active = Object.entries(this.state.threads).filter(([, thread]) =>
+    const scope = this.scope();
+    const active = Object.entries(this.state.threads).filter(([, thread]) => thread.scope === scope &&
       thread.items.some(item => item.status === "running" || (!thread.paused && item.status === "pending")));
     await Promise.all(active.map(([id]) => this.kick(id)));
   }
   async step(threadId) {
-    let thread = await this.list(threadId);
+    const scope = this.scope();
+    const thread = await this.list(threadId);
+    if (scope !== this.scope() || this.requiresReview(threadId)) return;
     if (!thread.items.some(item => ["pending", "running"].includes(item.status))) return;
     const running = thread.items.find(item => item.status === "running");
     if (!running && (thread.paused || thread.items.some(item => ["dispatching", "unconfirmed", "blocked"].includes(item.status)))) return;
     const detail = await this.inspect(threadId, running?.turnId);
+    if (scope !== this.scope()) return;
     if (running) {
       const turn = detail.turns?.find(turn => turn.id === running.turnId);
       if (turn && terminal.has(turn.status)) await this.finish(threadId, turn.id, turn.status);
       return;
     }
-    if (thread.paused || thread.items.some(item => ["dispatching", "unconfirmed", "blocked"].includes(item.status))) return;
     if (detail.busy || detail.thread?.status?.type === "active" || detail.turns?.at(-1)?.status === "inProgress") return;
     let claimed;
     await this.mutate(threadId, current => {
-      if (current.paused || current.items.some(item => ["running", "dispatching", "unconfirmed", "blocked"].includes(item.status))) return;
+      if (scope !== this.scope() || current.scope !== scope || current.paused) return false;
+      if (current.items.some(item => ["running", "dispatching", "unconfirmed", "blocked"].includes(item.status))) return false;
       const item = current.items.find(item => item.status === "pending");
-      if (!item) return;
+      if (!item) return false;
       item.status = "dispatching"; claimed = structuredClone(item);
     });
-    if (!claimed) return;
+    if (!claimed || scope !== this.scope()) return;
     try {
-      const result = await this.send(threadId, { ...claimed.body, clientUserMessageId: claimed.id });
+      const result = await this.send(threadId, { ...claimed.body, clientUserMessageId: claimed.id }, scope);
       const turn = result.turn;
       if (!turn?.id) throw new Error("发送结果缺少轮次 ID，请核对会话");
       await this.mutate(threadId, current => {
         const item = current.items.find(item => item.id === claimed.id);
-        item.status = "running"; item.turnId = turn.id;
+        if (current.scope !== scope || !["dispatching", "unconfirmed"].includes(item?.status)) return false;
+        item.turnId = turn.id;
+        if (item.status === "dispatching") item.status = "running";
       });
-      if (terminal.has(turn.status)) await this.finish(threadId, turn.id, turn.status);
+      if (scope === this.scope() && terminal.has(turn.status)) await this.finish(threadId, turn.id, turn.status);
     } catch (error) {
       await this.mutate(threadId, current => {
         const item = current.items.find(item => item.id === claimed.id);
+        if (current.scope !== scope || item?.status !== "dispatching") return false;
         // Transport errors can happen after Codex accepted the turn. Never retry them automatically.
-        item.status = error.sendUnconfirmed === false || error.error?.code != null
-          || (error.status >= 400 && error.status < 500) || /active writer/i.test(error.message) ? "blocked" : "unconfirmed";
+        const rejected = error.sendUnconfirmed === false || error.error?.code != null
+          || (error.status >= 400 && error.status < 500) || /active writer/i.test(error.message);
+        item.status = error.sendUnconfirmed === true || !rejected ? "unconfirmed" : "blocked";
         item.error = error.message; current.paused = true;
       });
     }
   }
   async finish(threadId, turnId, status) {
+    const scope = this.scope();
     await this.load();
-    if (!turnId || !terminal.has(status) || !this.state.threads[threadId]?.items.some(item => item.turnId === turnId && item.status === "running")) return;
+    if (scope !== this.scope() || this.requiresReview(threadId) || !turnId || !terminal.has(status)) return;
+    if (!this.state.threads[threadId]?.items?.some(item => item.turnId === turnId && item.status === "running")) return;
     await this.mutate(threadId, thread => {
+      if (scope !== this.scope() || thread.scope !== scope) return false;
       const item = thread.items.find(item => item.turnId === turnId && item.status === "running");
-      if (!item) return;
+      if (!item) return false;
       item.status = status === "completed" ? "completed" : "failed";
       if (status !== "completed") { item.error = `任务${status}，后续队列已暂停`; thread.paused = true; }
     });

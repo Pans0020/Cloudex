@@ -7,14 +7,14 @@ import { MessageQueue } from "../src/message-queue.js";
 import { collaborationModeParams } from "../src/collaboration-mode.js";
 import { mediaAttachments } from "../src/media-attachments.js";
 
-async function fixture(t, send) {
+async function fixture(t, send, extra = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cloudex-queue-unit-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const calls = [];
   let busy = true;
   let turns = [];
   const options = { file: path.join(dir, "queue.json"), inspect: async () => ({ busy, turns }),
-    send: async (thread, body) => { calls.push([thread, body]); return send ? send(thread, body) : { turn: { id: body.id, status: "inProgress" } }; } };
+    send: async (thread, body, scope) => { calls.push([thread, body, scope]); return send ? send(thread, body, scope) : { turn: { id: body.id, status: "inProgress" } }; }, ...extra };
   const queue = new MessageQueue(options);
   return { queue, calls, options, idle: () => { busy = false; }, turns: value => { turns = value; } };
 }
@@ -163,4 +163,188 @@ test("retrying cancellation after a lost response remains idempotent", async t =
   const retry = await f.queue.update("a", { action: "cancel", id: "cancel-retry" });
   assert.equal(retry.items[0].status, "cancelled");
   f.idle(); await f.queue.tick(); assert.equal(f.calls.length, 0);
+});
+
+const changedDirectory = { status: 409, message: "目录已变化，请先核对原队列后继续或移除旧消息" };
+const queued = { id: "directory-001", message: "original", files: [{ path: "/one.png" }] };
+const nextMessage = { id: "directory-002", message: "next" };
+
+test("directory binding is server-owned, private and requires explicit review across restarts", async t => {
+  const notifications = [];
+  const f = await fixture(t, null, { scope: () => "A", changed: (_, value) => notifications.push(value) });
+  const initial = await f.queue.add("a", { ...queued, scope: "B", directoryScope: "B" });
+  await f.queue.tick();
+  assert.deepEqual(initial.items[0].body, queued);
+  assert.ok(!("scope" in initial) && !("scope" in notifications[0]));
+  assert.equal(JSON.parse(await fs.readFile(f.options.file, "utf8")).threads.a.scope, "A");
+  notifications.length = 0;
+  let inspections = 0;
+  const remote = new MessageQueue({ ...f.options, scope: () => "B", inspect: async () => { inspections++; return { busy: false }; } });
+  await remote.tick();
+  assert.equal(remote.requiresReview("a"), true);
+  assert.equal(remote.requiresReview("missing"), false);
+  const retry = await remote.add("a", { ...queued, message: "retry" });
+  assert.equal(retry.paused, true);
+  assert.deepEqual(retry.items[0].body, queued);
+  await remote.update("a", { action: "edit", id: queued.id, message: "reviewed" });
+  await assert.rejects(remote.add("a", nextMessage), changedDirectory);
+  await remote.kick("a");
+  assert.equal(remote.requiresReview("a"), true);
+  assert.equal(inspections, 0);
+  assert.equal(notifications.length, 0);
+  assert.equal(f.calls.length, 0);
+  await remote.update("a", { action: "resume" });
+  await remote.tick();
+  assert.equal(remote.requiresReview("a"), false);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.calls[0], ["a", { ...queued, message: "reviewed", clientUserMessageId: queued.id }, "B"]);
+  assert.equal(JSON.parse(await fs.readFile(f.options.file, "utf8")).threads.a.scope, "B");
+  assert.ok(notifications.every(snapshot => !("scope" in snapshot)));
+});
+
+test("legacy queues rebind only on a new ID after unfinished items are removed and keep manual pauses", async t => {
+  const f = await fixture(t);
+  for (const id of ["a", "b"]) await f.queue.add(id, queued);
+  await f.queue.update("b", { action: "pause" });
+  await f.queue.tick();
+  f.idle();
+  const legacy = JSON.parse(await fs.readFile(f.options.file, "utf8"));
+  legacy.threads.a.items[0].body.scope = "remote";
+  await fs.writeFile(f.options.file, JSON.stringify(legacy));
+  const remote = new MessageQueue({ ...f.options, scope: () => "remote" });
+  await remote.tick();
+  assert.equal(f.calls.length, 0);
+  for (const id of ["a", "b"]) {
+    const original = await remote.list(id);
+    assert.equal(original.paused, true);
+    assert.deepEqual(original.items[0].body, queued);
+    await remote.update(id, { action: "cancel", id: queued.id });
+    await remote.add(id, queued);
+    assert.equal(remote.requiresReview(id), true);
+    const rebound = await remote.add(id, nextMessage);
+    assert.equal(remote.requiresReview(id), false);
+    assert.equal(rebound.paused, id === "b");
+  }
+  await remote.tick();
+  assert.deepEqual(f.calls.map(([id, body]) => [id, body.id]), [["a", nextMessage.id]]);
+});
+
+test("old requests cannot mutate a queue even when a directory changes inside the serial wait", async t => {
+  let scope = "A";
+  const f = await fixture(t, null, { scope: () => scope });
+  await f.queue.add("a", queued);
+  await f.queue.tick();
+  await assert.rejects(f.queue.add("a", nextMessage, "stale"), changedDirectory);
+  await assert.rejects(f.queue.update("a", { action: "resume" }, "stale"), changedDirectory);
+  const gate = Promise.withResolvers();
+  f.queue.serial = gate.promise;
+  const enqueued = f.queue.add("a", nextMessage, scope);
+  const edited = f.queue.update("a", { action: "edit", id: queued.id, message: "bad edit" }, scope);
+  await Promise.resolve();
+  scope = "B";
+  gate.resolve();
+  await assert.rejects(enqueued, changedDirectory);
+  await assert.rejects(edited, changedDirectory);
+  const result = await f.queue.list("a");
+  assert.equal(result.revision, 1);
+  assert.deepEqual(result.items.map(item => item.body), [queued]);
+  assert.equal(f.calls.length, 0);
+});
+
+test("switching during inspection or after claiming prevents dispatch", async t => {
+  let scope = "A";
+  const started = Promise.withResolvers(), inspection = Promise.withResolvers();
+  const f = await fixture(t, null, { scope: () => scope, inspect: () => { started.resolve(); return inspection.promise; } });
+  await f.queue.add("a", queued);
+  await started.promise;
+  scope = "B";
+  inspection.resolve({ busy: false });
+  await f.queue.kick("a");
+  assert.equal((await f.queue.list("a")).items[0].status, "pending");
+  f.queue.changed = (_, value) => { if (value.items[0].status === "dispatching") scope = "C"; };
+  await f.queue.update("a", { action: "resume" });
+  await f.queue.kick("a");
+  assert.equal(scope, "C");
+  assert.equal((await f.queue.list("a")).items[0].status, "unconfirmed");
+  await assert.rejects(f.queue.update("a", { action: "resume" }), /核对/);
+  assert.equal(f.calls.length, 0);
+});
+
+test("a late receipt keeps its turn ID without reviving a quarantined item or broadcasting it", async t => {
+  let scope = "A";
+  const notifications = [];
+  const started = Promise.withResolvers(), receipt = Promise.withResolvers();
+  const f = await fixture(t, () => { started.resolve(); return receipt.promise; }, {
+    scope: () => scope, changed: (_, value) => notifications.push(value),
+  });
+  f.idle();
+  await f.queue.add("a", queued);
+  await started.promise;
+  scope = "B";
+  notifications.length = 0;
+  await assert.rejects(f.queue.update("a", { action: "resume" }), /核对/);
+  receipt.resolve({ turn: { id: "received-late", status: "completed" } });
+  await f.queue.kick("a");
+  await f.queue.finish("a", "received-late", "completed");
+  const restarted = new MessageQueue(f.options);
+  await restarted.tick();
+  const snapshot = await restarted.list("a");
+  assert.equal(snapshot.paused, true);
+  assert.equal(snapshot.items[0].status, "unconfirmed");
+  assert.equal(snapshot.items[0].turnId, "received-late");
+  assert.equal(notifications.length, 0);
+  assert.equal(f.calls.length, 1);
+});
+
+test("running messages require review in a new directory and cannot finish against its turns", async t => {
+  let scope = "A";
+  const f = await fixture(t, null, { scope: () => scope });
+  f.idle();
+  await f.queue.add("a", queued);
+  await f.queue.tick();
+  scope = "B";
+  const restarted = new MessageQueue(f.options);
+  await restarted.finish("a", queued.id, "completed");
+  await restarted.tick();
+  const item = (await restarted.list("a")).items[0];
+  assert.equal(item.status, "unconfirmed");
+  assert.equal(item.turnId, queued.id);
+  await assert.rejects(restarted.update("a", { action: "resume" }), /核对/);
+  await restarted.update("a", { action: "cancel", id: queued.id });
+  assert.equal((await restarted.list("a")).items[0].status, "cancelled");
+  assert.equal(f.calls.length, 1);
+});
+
+test("a cancelled send cannot be revived after the queue binds to the next directory", async t => {
+  let scope = "A";
+  const started = Promise.withResolvers(), receipt = Promise.withResolvers();
+  const f = await fixture(t, (_, body) => {
+    if (body.id === nextMessage.id) return { turn: { id: "current-turn" } };
+    started.resolve();
+    return receipt.promise;
+  }, { scope: () => scope });
+  f.idle();
+  await f.queue.add("a", queued);
+  await started.promise;
+  const worker = f.queue.kick("a");
+  scope = "B";
+  await f.queue.update("a", { action: "cancel", id: queued.id });
+  const rebound = await f.queue.add("a", nextMessage);
+  receipt.resolve({ turn: { id: "stale-turn" } });
+  await worker;
+  assert.deepEqual(await f.queue.list("a"), rebound);
+  await f.queue.tick();
+  const current = await f.queue.list("a");
+  assert.equal(current.items[0].status, "cancelled");
+  assert.equal(current.items[1].turnId, "current-turn");
+  assert.deepEqual(f.calls.map(call => call[2]), ["A", "B"]);
+});
+
+test("an explicitly uncertain send outranks a 409 writer conflict", async t => {
+  const f = await fixture(t, () => { throw Object.assign(new Error("active writer"), { status: 409, sendUnconfirmed: true }); });
+  f.idle();
+  await f.queue.add("a", queued);
+  await f.queue.tick();
+  assert.equal((await f.queue.list("a")).items[0].status, "unconfirmed");
+  await assert.rejects(f.queue.update("a", { action: "resume" }), /核对/);
 });

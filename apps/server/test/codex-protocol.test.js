@@ -224,3 +224,17 @@ test("large split proxy frames copy linearly and preserve a following frame", t 
   socket.receive(head);
   assert.ok(socket.closed);
 });
+
+test("the write guard runs after reconnecting and before sending anything", async () => {
+  const client = new CodexClient({});
+  let scope = 1, sent = 0;
+  client.ensureConnected = async () => { scope++; };
+  client.sendRequest = async () => { sent++; };
+  const current = () => {
+    if (scope !== 1) throw Object.assign(new Error("Stale directory"), { status: 409 });
+  };
+  await assert.rejects(client.request("turn/start", {}, current), { status: 409 });
+  await assert.rejects(client.subscribeThread("old", current), { status: 409 });
+  assert.equal(sent, 0);
+  assert.equal(client.subscribedThreads.size, 0);
+});
