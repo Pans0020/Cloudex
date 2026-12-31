@@ -2221,6 +2221,29 @@ final class AppViewModel: ObservableObject {
         actions.handleGlobalEvent(SSEEvent(id: nil, name: "approval/resolved",
             data: Data(#"{"id":"7","requestKey":"stale"}"#.utf8)))
         precondition(actions.visibleApprovals.map(\.id) == ["7"])
+        var each = actions.visibleApprovals[0]
+        precondition(actions.approvalDestination(for: each, in: cachedProjects)?.0.id == "parent")
+        precondition(actions.approvalDestination(for: actions.pendingApprovals[1], in: cachedProjects) == nil)
+        precondition(each.allowsQuickResponse)
+        each.kind = "humanCommand"
+        precondition(!each.supports(.acceptForSession) && !each.allowsQuickResponse)
+        each.requestKey = nil
+        precondition(each.decisions.isEmpty)
+        each.kind = "writeStdin"
+        each.requestKey = "fresh"
+        precondition(!each.allowsQuickResponse && each.isTerminalInput)
+        each.kind = "command"
+        each.permissionDetails = [ApprovalPermission(access: "future-access")]
+        precondition(!each.allowsQuickResponse && each.decisions == [.decline])
+        for key in ["receipt-one", "receipt-two"] {
+            actions.handleGlobalEvent(SSEEvent(id: nil, name: "approval/resolved",
+                data: Data("""
+                    {"id":"42","decision":"accept","approval":{"id":"42","method":"item/commandExecution/requestApproval",
+                    "threadId":"parent","turnId":"review","receiptId":"\(key)","command":"PRIVATE","redactedCommand":"MASKED"}}
+                    """.utf8)))
+        }
+        precondition(actions.liveMessages.map(\.id) == ["receipt-one", "receipt-two"])
+        precondition(actions.liveMessages.allSatisfy { $0.text.contains("MASKED") && !$0.text.contains("PRIVATE") })
         actions.pendingInputs = try! JSONDecoder().decode([InputRequest].self, from: Data(
             #"[{"id":"8","method":"tool/requestUserInput","threadId":"nested","requestKey":"new"}]"#.utf8))
         actions.handleGlobalEvent(SSEEvent(id: nil, name: "input/resolved",
@@ -2837,6 +2860,15 @@ final class AppViewModel: ObservableObject {
                 reason: "需要下载最新路网，更新离线地图。", command: "npm run maps:update", cwd: "/ui/City Atlas",
                 grantRoot: nil, networkApprovalContext: nil, availableDecisions: ["accept", "decline"],
                 permissionSummary: nil, requestedAt: nil, requestKey: "ui-only")]
+            if ProcessInfo.processInfo.arguments.contains("--ui-human-review") {
+                pendingApprovals = [ApprovalRequest(id: "review", method: "item/commandExecution/requestApproval",
+                    threadId: "workspace-1-0", turnId: "workspace-turn", itemId: "workspace-check",
+                    reason: "需要下载最新路网，更新离线地图。", command: "npm run maps:update", cwd: "/ui/City Atlas",
+                    grantRoot: nil, networkApprovalContext: nil, availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+                    permissionSummary: nil, requestedAt: nil, requestKey: "ui-review", kind: "humanCommand",
+                    permissionDetails: [.init(access: "network"), .init(access: "write", targets: ["/ui/City Atlas/Maps"]),
+                                        .init(access: "deny", targets: ["[glob] **/.env"])])]
+            }
             let now = Date().timeIntervalSince1970
             let workspace = [
                 ("Cloudex", ["断线后恢复对话", "优化长对话的滚动手感", "调整附件预览", "同步桌面端的模型选择"]),
@@ -5077,7 +5109,7 @@ final class AppViewModel: ObservableObject {
     private var respondingApprovals: Set<String> = []
     func respondToApproval(_ approval: ApprovalRequest, decision: ApprovalDecision, fromNotification: Bool = false) async {
         guard !isReadOnlyConversation, pendingApprovals.contains(approval),
-              fromNotification || ownsRequest(for: approval.threadId) else { return }
+              fromNotification ? approval.allowsQuickResponse : ownsRequest(for: approval.threadId) else { return }
         guard approval.supports(decision) else {
             status = cloudexLocalized("当前审批不支持这个选项")
             return
@@ -5124,19 +5156,45 @@ final class AppViewModel: ObservableObject {
         defaults.set(taskFailure, forKey: "cloudex.notifyTaskFailure")
     }
 
-    func respondToApproval(id: String, requestKey: String, decision: ApprovalDecision) async {
+    private func approvalDestination(for approval: ApprovalRequest, in projects: [CloudexProject]) -> (CloudexThread, String?)? {
+        guard let id = approval.threadId else { return nil }
+        for project in projects {
+            if let root = project.threads.first(where: { !$0.isSubagent && ($0.id == id || $0.descendant(withID: id) != nil) }) {
+                return (root, project.isNoProjectLike ? nil : project.cwd)
+            }
+        }
+        return nil
+    }
+
+    func handleApprovalNotification(id: String, requestKey: String, decision: ApprovalDecision?) async {
         guard await loadProfilesIfNeeded(), activeServerProfile != nil else { return }
         let generation = connectionGeneration
         let revision = approvalEventRevision
-        if let approval = pendingApprovals.first(where: { $0.id == id && $0.requestKey == requestKey }) {
+        let opening = threadOpenGeneration
+        // A notification can outlive a proxy, a host switch or the request.
+        // A tap only navigates. A quick decision must match a fresh request.
+        guard let response: ApprovalsResponse = try? await routedGet("/api/approvals"),
+              generation == connectionGeneration else { return }
+        if revision == approvalEventRevision {
+            approvalEventRevision += 1
+            pendingApprovals = response.data
+        }
+        guard let approval = response.data.first(where: { $0.id == id && $0.requestKey == requestKey }),
+              pendingApprovals.contains(approval) else { return }
+        if let decision {
             await respondToApproval(approval, decision: decision, fromNotification: true)
             return
         }
-        if let response: ApprovalsResponse = try? await client.get("/api/approvals"),
-           generation == connectionGeneration, revision == approvalEventRevision,
-           let approval = response.data.first(where: { $0.id == id && $0.requestKey == requestKey }) {
-            pendingApprovals = response.data
-            await respondToApproval(approval, decision: decision, fromNotification: true)
+        var destination = approvalDestination(for: approval, in: projects)
+        let projectRevision = projectEventRevision
+        if destination == nil, let response: ProjectsResponse = try? await routedGet("/api/projects") {
+            destination = approvalDestination(for: approval, in: projectRevision == projectEventRevision ? response.data : projects)
+        }
+        guard generation == connectionGeneration, opening == threadOpenGeneration, !isBusy,
+              pendingApprovals.contains(approval), let (root, cwd) = destination else { return }
+        threadNavigationRequest = ThreadNavigationRequest(threadID: root.id, reviewingApproval: true)
+        if selectedThreadID != root.id {
+            await openThread(root, projectCWD: cwd)
         }
     }
 
@@ -5341,7 +5399,7 @@ final class AppViewModel: ObservableObject {
         guard let threadID = approval.threadId, !threadID.isEmpty else { return }
         let turnID = approval.turnId ?? activeTurnNotificationKeys[threadID]
         if approval.threadId == selectedThreadID, let turnID {
-            let id = "approval-\(approval.id)-\(decision.rawValue)"
+            let id = approval.receiptId ?? "approval-\(approval.id)-\(decision.rawValue)"
             let existingIndex = liveMessages.firstIndex { $0.id == id }
             let createdAt = existingIndex.flatMap { liveMessages[$0].createdAt } ?? nextLiveCreatedAt()
             let message = ChatMessage(
@@ -5364,6 +5422,7 @@ final class AppViewModel: ObservableObject {
         }
         appendApprovalSystemMessage(
             approvalID: approval.id,
+            receiptID: approval.receiptId,
             threadID: approval.threadId,
             decision: decision,
             requestedAt: approval.requestedAt,
@@ -5373,13 +5432,14 @@ final class AppViewModel: ObservableObject {
 
     private func appendApprovalSystemMessage(
         approvalID: String,
+        receiptID: String? = nil,
         threadID: String?,
         decision: ApprovalDecision,
         requestedAt: Double?,
         text: String? = nil
     ) {
         guard let threadID, !threadID.isEmpty else { return }
-        let id = "approval-\(approvalID)-\(decision.rawValue)"
+        let id = receiptID ?? "approval-\(approvalID)-\(decision.rawValue)"
         systemMessages.removeAll { $0.id == id }
         systemMessages.append(ChatMessage(
             id: id,
@@ -5402,11 +5462,11 @@ final class AppViewModel: ObservableObject {
             let port = context.port.map { ":\($0)" } ?? ""
             details.append(cloudexLocalized("网络：%@", scheme + host + port))
         }
-        if let permissionSummary = approval.permissionSummary, !permissionSummary.isEmpty {
+        if let permissionSummary = approval.displayedPermissions, !permissionSummary.isEmpty {
             details.append(cloudexLocalized("权限：%@", permissionSummary))
         }
-        if let command = approval.command, !command.isEmpty {
-            details.append(cloudexLocalized("命令：%@", command))
+        if let command = approval.redactedCommand ?? approval.command, !command.isEmpty {
+            details.append(cloudexLocalized(approval.isTerminalInput ? "终端输入：%@" : "命令：%@", command))
         }
         if let path = approval.grantRoot ?? approval.cwd, !path.isEmpty {
             details.append(cloudexLocalized("路径：%@", path))

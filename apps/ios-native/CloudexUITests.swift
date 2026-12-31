@@ -584,6 +584,26 @@ final class CloudexUITests: XCTestCase {
         snapshot("workspace-chat-dark")
     }
 
+    func testHumanReviewShowsScopeWithoutSessionChoice() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-workspace-fixture", "--ui-human-review",
+                               "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let pending = app.buttons.containing(.staticText, identifier: "更新离线地图资源").firstMatch
+        XCTAssertTrue(pending.waitForExistence(timeout: 10))
+        pending.tap()
+        XCTAssertTrue(app.staticTexts["此操作需单独确认"].waitForExistence(timeout: 8))
+        let permissions = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@ AND label CONTAINS %@",
+            "访问网络", "/ui/City Atlas/Maps", "**/.env")).firstMatch
+        XCTAssertTrue(permissions.isHittable)
+        XCTAssertTrue(app.buttons["仅允许本次"].isHittable)
+        XCTAssertTrue(app.buttons["禁止"].isHittable)
+        XCTAssertTrue(app.buttons["取消任务"].isHittable)
+        XCTAssertFalse(app.buttons["本会话允许"].exists)
+        snapshot("workspace-human-review")
+    }
+
     func testWorkspacePendingSearchAndNewConversation() {
         continueAfterFailure = false
         let app = XCUIApplication()

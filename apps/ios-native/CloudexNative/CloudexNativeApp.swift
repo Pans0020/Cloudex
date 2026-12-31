@@ -58,6 +58,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
 
     private weak var viewModel: AppViewModel?
     private var appIsInForeground = true
+    private var pendingReview: (id: String, key: String)?
 
     func configure() {
         #if DEBUG
@@ -80,12 +81,20 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         center.requestAuthorization(options: [.alert, .sound, .badge, .providesAppNotificationSettings]) { _, _ in }
     }
 
-    func attach(viewModel: AppViewModel) {
+    @MainActor func attach(viewModel: AppViewModel) {
         self.viewModel = viewModel
+        openPendingReview()
     }
 
-    func setAppIsInForeground(_ value: Bool) {
+    @MainActor func setAppIsInForeground(_ value: Bool) {
         appIsInForeground = value
+        if value { openPendingReview() }
+    }
+
+    @MainActor private func openPendingReview() {
+        guard appIsInForeground, let viewModel, let review = pendingReview else { return }
+        pendingReview = nil
+        Task { await viewModel.handleApprovalNotification(id: review.id, requestKey: review.key, decision: nil) }
     }
 
     func scheduleApproval(_ approval: ApprovalRequest) {
@@ -94,8 +103,8 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         content.title = cloudexLocalized("Cloudex 需要你的确认")
         content.body = approval.notificationSummary
         content.sound = .default
-        if let requestKey = approval.requestKey, approval.decisions == [.accept, .acceptForSession, .decline] {
-            content.categoryIdentifier = Self.approvalCategory
+        if let requestKey = approval.requestKey {
+            if approval.allowsQuickResponse { content.categoryIdentifier = Self.approvalCategory }
             content.userInfo = ["approvalID": approval.id, "requestKey": requestKey]
         }
         let request = UNNotificationRequest(
@@ -152,10 +161,17 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        guard response.notification.request.content.categoryIdentifier == Self.approvalCategory,
-              let approvalID = response.notification.request.content.userInfo["approvalID"] as? String,
+        guard let approvalID = response.notification.request.content.userInfo["approvalID"] as? String,
               let requestKey = response.notification.request.content.userInfo["requestKey"] as? String else {
             completionHandler()
+            return
+        }
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            Task { @MainActor [weak self] in
+                self?.pendingReview = (approvalID, requestKey)
+                self?.openPendingReview()
+                completionHandler()
+            }
             return
         }
         let decision: ApprovalDecision?
@@ -165,12 +181,12 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         case Self.denyAction: decision = .decline
         default: decision = nil
         }
-        guard let decision else {
+        guard let decision, response.notification.request.content.categoryIdentifier == Self.approvalCategory else {
             completionHandler()
             return
         }
         Task { @MainActor [weak self] in
-            await self?.viewModel?.respondToApproval(id: approvalID, requestKey: requestKey, decision: decision)
+            await self?.viewModel?.handleApprovalNotification(id: approvalID, requestKey: requestKey, decision: decision)
             completionHandler()
         }
     }
@@ -178,12 +194,8 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
 
 private extension ApprovalRequest {
     var notificationSummary: String {
+        if !allowsQuickResponse { return cloudexLocalized("请在 Cloudex 中查看完整请求") }
         if let command, !command.isEmpty { return cloudexLocalized("命令：%@", command) }
-        if let permissionSummary, !permissionSummary.isEmpty { return cloudexLocalized("权限：%@", permissionSummary) }
-        if let context = networkApprovalContext, let host = context.host, !host.isEmpty {
-            let address = "\(context.protocolName.map { "\($0)://" } ?? "")\(host)\(context.port.map { ":\($0)" } ?? "")"
-            return cloudexLocalized("网络：%@", address)
-        }
         if let reason, !reason.isEmpty { return reason }
         return cloudexLocalized("有一项操作等待确认")
     }

@@ -404,6 +404,29 @@ enum ApprovalDecision: String, CaseIterable {
     }
 }
 
+struct ApprovalPermission: Codable, Equatable {
+    let access: String
+    var targets: [String]? = nil
+
+    var title: String? {
+        switch access {
+        case "network": return "访问网络"
+        case "offline": return "禁止网络访问"
+        case "read": return "读取"
+        case "write": return "写入"
+        case "deny": return "禁止访问"
+        case "depth": return "最大扫描深度"
+        default: return nil
+        }
+    }
+
+    var description: String {
+        let label = cloudexLocalized(title ?? "无法完整显示请求的权限")
+        guard let targets, !targets.isEmpty else { return label }
+        return targets.map { label + "  " + $0 }.joined(separator: "\n")
+    }
+}
+
 struct ApprovalRequest: Codable, Identifiable, Equatable {
     let id: String
     let method: String
@@ -419,16 +442,43 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
     let permissionSummary: String?
     let requestedAt: Double?
     var requestKey: String? = nil
+    var kind: String? = nil
+    var receiptId: String? = nil
+    var redactedCommand: String? = nil
+    var permissionDetails: [ApprovalPermission]? = nil
 
     var isFileChange: Bool { method == "item/fileChange/requestApproval" }
     var isPermissionRequest: Bool { method == "item/permissions/requestApproval" }
+    var isHumanCheckpoint: Bool { kind == "humanCommand" }
+    var isTerminalInput: Bool { kind == "writeStdin" }
+
+    var displayedPermissions: String? {
+        guard let permissionDetails, !permissionDetails.isEmpty else { return permissionSummary }
+        return permissionDetails.map(\.description).joined(separator: "\n")
+    }
+
+    var allowsQuickResponse: Bool {
+        requestKey != nil && method == "item/commandExecution/requestApproval"
+            && (kind == nil || kind == "command") && redactedCommand == nil
+            && displayedPermissions == nil && networkApprovalContext == nil && grantRoot == nil
+            && decisions == [.accept, .acceptForSession, .decline]
+    }
 
     func supports(_ decision: ApprovalDecision) -> Bool {
-        availableDecisions?.contains(decision.rawValue) ?? (decision != .cancel)
+        decisions.contains(decision)
     }
 
     var decisions: [ApprovalDecision] {
-        availableDecisions?.compactMap(ApprovalDecision.init(rawValue:)) ?? [.accept, .acceptForSession, .decline]
+        let defaults: [ApprovalDecision] = isHumanCheckpoint ? [.accept, .decline, .cancel] : [.accept, .acceptForSession, .decline]
+        let choices = availableDecisions?.compactMap(ApprovalDecision.init(rawValue:)) ?? defaults
+        let unknown = permissionDetails?.contains { $0.title == nil } == true
+        var seen = Set<ApprovalDecision>()
+        return choices.filter { decision in
+            if isHumanCheckpoint && (decision == .acceptForSession || requestKey == nil) { return false }
+            if isPermissionRequest && decision == .cancel { return false }
+            if unknown && (decision == .accept || decision == .acceptForSession) { return false }
+            return seen.insert(decision).inserted
+        }
     }
 }
 
@@ -725,6 +775,7 @@ struct PendingMessageJump: Equatable {
 struct ThreadNavigationRequest: Equatable {
     let id = UUID()
     let threadID: String
+    var reviewingApproval = false
 }
 
 struct CloudexTurn: Codable, Equatable {

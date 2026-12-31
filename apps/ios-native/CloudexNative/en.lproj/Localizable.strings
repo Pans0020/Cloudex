@@ -532,3 +532,17 @@
 "读取 %@" = "Read %@";
 "在 %@ 中搜索 %@" = "Search %1$@ for %2$@";
 "%@，另有 %lld 项" = "%@ and %lld more";
+"访问网络" = "Access the network";
+"禁止网络访问" = "Block network access";
+"读取" = "Read";
+"写入" = "Write";
+"禁止访问" = "Deny access";
+"最大扫描深度" = "Maximum scan depth";
+"无法完整显示请求的权限" = "Some requested permissions can’t be displayed";
+"此操作需单独确认" = "One-time approval required";
+"向终端输入需要审批" = "Terminal input needs approval";
+"终端输入" = "Terminal input";
+"终端输入：%@" = "Terminal input: %@";
+"仅允许本次" = "Allow once";
+"允许本轮" = "Allow for this turn";
+"请在 Cloudex 中查看完整请求" = "Open Cloudex to review the full request";

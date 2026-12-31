@@ -476,6 +476,10 @@ struct ContentView: View {
             if !opening { fulfillPendingMessageJumpIfPossible() }
         }
         .onChange(of: viewModel.pendingMessageJump) { _, _ in fulfillPendingMessageJumpIfPossible() }
+        .onReceive(viewModel.$threadNavigationRequest) { request in
+            if let request, request.reviewingApproval, request.threadID == expectedThreadID,
+               request.threadID == viewModel.selectedThreadID { showLatestChatContent() }
+        }
     }
 
     private var liquidBackground: some View {
@@ -3332,23 +3336,26 @@ private struct ApprovalBubble: View {
                 if let destination = networkDestination {
                     detailRow(title: "网络", value: destination)
                 }
-                if let permissionSummary = approval.permissionSummary, !permissionSummary.isEmpty {
+                if let permissionSummary = approval.displayedPermissions, !permissionSummary.isEmpty {
                     detailRow(title: "权限", value: permissionSummary)
                 }
                 if let command = approval.command, !command.isEmpty {
-                    detailRow(title: "命令", value: command)
+                    detailRow(title: approval.isTerminalInput ? "终端输入" : "命令", value: command)
                 }
                 if let path = approval.grantRoot ?? approval.cwd, !path.isEmpty {
                     detailRow(title: approval.isFileChange ? "路径" : "目录", value: path)
                 }
 
-                if approval.decisions.isEmpty {
+                let decisions = approval.decisions
+                if decisions.isEmpty {
                     Text("请在电脑端确认此请求").font(.subheadline).foregroundStyle(.secondary)
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? 200 : 122), spacing: 8)], spacing: 8) {
-                        ForEach(approval.decisions, id: \.self) { decision in
+                    let stack = typeSize.isAccessibilitySize || (decisions.count == 3 && typeSize > .large)
+                    let count = stack ? 1 : decisions.count == 4 ? 2 : decisions.count
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: count), spacing: 8) {
+                        ForEach(decisions, id: \.self) { decision in
                             switch decision {
-                            case .accept: approvalButton("允许", decision: decision, color: CloudexTheme.accent)
+                            case .accept: approvalButton(allowTitle, decision: decision, color: CloudexTheme.accent)
                             case .acceptForSession: approvalButton("本会话允许", decision: decision, color: CloudexTheme.accent)
                             case .decline: approvalButton("禁止", decision: decision, color: CloudexTheme.failure)
                             case .cancel: approvalButton("取消任务", decision: decision, color: CloudexTheme.failure)
@@ -3372,9 +3379,17 @@ private struct ApprovalBubble: View {
     }
 
     private var cardTitle: String {
+        if approval.isHumanCheckpoint { return "此操作需单独确认" }
+        if approval.isTerminalInput { return "向终端输入需要审批" }
         if approval.isPermissionRequest { return "额外权限需要审批" }
         if approval.isFileChange { return "文件修改需要审批" }
         return "操作需要审批"
+    }
+
+    private var allowTitle: String {
+        if approval.isHumanCheckpoint { return "仅允许本次" }
+        if approval.isPermissionRequest { return "允许本轮" }
+        return "允许"
     }
 
     private func detailRow(title: String, value: String) -> some View {
