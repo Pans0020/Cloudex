@@ -389,7 +389,11 @@ export class CodexClient extends EventEmitter {
   }
 
   request(method, params = {}) {
-    return this.ensureConnected().then(() => this.sendRequest(method, params));
+    return this.ensureConnected().then(() => this.sendRequest(method, params), error => {
+      // No method was dispatched if the connection itself failed. Errors
+      // from sendRequest still need reconciliation before a write can retry.
+      throw Object.assign(error, { sendUnconfirmed: false });
+    });
   }
 
   sendRequest(method, params = {}) {

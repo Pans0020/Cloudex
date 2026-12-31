@@ -390,7 +390,7 @@ export function errorResponse(res, error) {
 function writeResultUnconfirmed(error) {
   // A JSON-RPC rejection is a confirmed failure; a lost transport reply may
   // have followed an accepted write and must never cause an automatic retry.
-  return !error.error && !(error.status >= 400 && error.status < 500);
+  return error.sendUnconfirmed ?? (!error.error && !(error.status >= 400 && error.status < 500));
 }
 
 function checkWriteKey(threadId, clientId) {
@@ -2002,7 +2002,7 @@ export async function handle(req, res, url) {
     return json(res, 200, {
       ok: true,
       controller: "cloudex-codex-control",
-      codexConnected: hasCodexProvider() && Boolean(client.socket && !client.socket.closed),
+      codexConnected: hasCodexProvider() && !client.connecting && Boolean(client.socket && !client.socket.closed),
       qwenAvailable: config.providers.includes("qwen"),
       claudeAvailable: config.providers.includes("claude"),
       agentProvider: config.agentProvider,
@@ -2505,18 +2505,24 @@ export async function startServer() {
   if (hasCodexProvider() && config.historySource === "cli-local" && !supportsCompressedHistory) {
     console.warn("This Node.js runtime cannot read .jsonl.zst Codex sessions. Install Node.js 24 LTS to see compressed history.");
   }
-  // Show pairing information immediately. Starting the Codex control client
-  // can take a moment, but the phone can already capture the connection data.
-  printConnectionQRCode({ host: config.host, port: config.port, authToken: config.authToken });
-  try {
-    if (hasCodexProvider()) await client.start();
-  } catch (error) {
-    if (config.historySource !== "cli-local" && hasCodexProvider()) throw error;
-    console.warn(`Codex app-server control unavailable; local history will still be served: ${error.message}`);
+  if (hasCodexProvider()) {
+    const control = client.start();
+    if (config.historySource !== "cli-local") await control;
+    else {
+      // Local history and SSE do not depend on the proxy. RPCs already
+      // await its shared handshake. Windows must decide its CLI fallback first.
+      const ready = control.catch(error => {
+        console.warn(`Codex app-server control unavailable; local history will still be served: ${error.message}`);
+      });
+      if (isWindowsPlatform()) await ready;
+    }
   }
-  startThreadSync();
-  server.listen(config.port, config.host, () => {
-    console.log(`Cloudex controller listening on http://${config.host}:${config.port}`);
+  server.once("close", stopThreadSync);
+  return server.listen(config.port, config.host, () => {
+    startThreadSync();
+    const { port } = server.address();
+    printConnectionQRCode({ host: config.host, port, authToken: config.authToken });
+    console.log(`Cloudex controller listening on http://${config.host}:${port}`);
     console.log(`Agent provider: ${config.agentProvider}`);
     console.log(`History source: ${config.historySource}`);
     if (config.historySource === "cli-local") console.log(`Codex sessions: ${config.codexSessionsDir}`);

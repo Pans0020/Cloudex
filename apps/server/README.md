@@ -38,7 +38,9 @@ npm run cli -- stop
 
 默认 `CLOUDEX_HISTORY_SOURCE=cli-local`。历史目录取自 `CODEX_SESSIONS_DIR`，默认 `$CODEX_HOME/sessions`，其中 `CODEX_HOME` 默认 `~/.codex`。支持普通 JSONL、Zstandard 压缩记录和分段历史。Node 22.15+、23.8+ 或 24+ 内置 Zstandard 解压。缺少解压能力时普通 JSONL 仍可用，服务启动时会提示升级。可用时读取本地 SQLite 索引，索引失效时回退到文件。Cloudex 不改写 Codex 的历史或索引。
 
-`CLOUDEX_HISTORY_SOURCE=api-only` 改为通过 app-server 获取历史。控制套接字默认 `~/.codex/app-server-control/app-server-control.sock`，可用 `CODEX_CONTROL_SOCKET` 覆盖。
+在 macOS 和 Linux 上，本地模式启动时可先读项目、对话和 SSE。Codex 控制通道在后台连接，完成初始化后 `codexConnected` 才为真。模型和写入请求会等待同一次初始化。握手失败、请求尚未发出时可以重试，已发出但未收到回执时仍需核对。Windows 会先确定是否使用 CLI 回退。
+
+`CLOUDEX_HISTORY_SOURCE=api-only` 改为通过 app-server 获取历史，控制通道建立后才对外服务。控制套接字默认 `~/.codex/app-server-control/app-server-control.sock`，可用 `CODEX_CONTROL_SOCKET` 覆盖。
 
 订阅只读历史不会接管已有会话。服务直接控制的回合可接收流式事件。其他进程独立持有的会话，在它们发布事件或写入文件后通过增量读取更新。桌面客户端未写出的内容、其他进程持有的审批以及对话写入权无法通过文件同步转移。
 
@@ -79,6 +81,8 @@ unset token
 ### 断线恢复和写入
 
 单会话重连使用 `Last-Event-ID`。按 `replay-start` 和 `replay-complete` 确认重放边界。收到 `history/changed` 或 `resetRequired` 时重读历史。重放在内存中按会话保留，单会话最多 250 条或 2 MiB。代理应关闭 SSE 缓冲并保持长连接。
+
+工具生成的图片使用独立的 `imageArtifact` 记录，ID 通常为原工具 ID 加 `-images`。历史页与事件流使用同一标识。收到 `item/removed` 时同步清除对应记录和本地缓存。若原记录和图片分别收到移除事件，等带事件 ID 的通知到达后再推进重放游标。服务端保留的移除信息受内存窗口限制，重启后以源历史的展示状态为准。移除展示记录不会删除原文件。
 
 支持 `streamLeaseIds` 时，每条手机订阅生成独立 UUID，在流地址添加 `lease=1&leaseId=<uuid>`，20 秒内周期性请求 `POST /threads/:id/lease?leaseId=<uuid>` 续租。旧客户端省略 ID 时仅共用旧式租期。普通无租期订阅无需续租。
 
