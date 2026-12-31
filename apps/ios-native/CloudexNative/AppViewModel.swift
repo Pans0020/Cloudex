@@ -2542,6 +2542,17 @@ final class AppViewModel: ObservableObject {
         compact.turns[0].detailsLoaded = false
         let restored = model.mergingLatestPage(compact, into: completed)
         precondition(restored.turns[0].items == completed.turns[0].items, "Refresh reordered the approval")
+        var changed = compact
+        changed.thread.syncRevision = "revised"
+        precondition(!model.mergingLatestPage(changed, into: restored).turns[0].processDetailsAreLoaded)
+        changed.thread = try! JSONDecoder().decode(CloudexThread.self, from: Data(#"{"id":"history","updatedAt":99}"#.utf8))
+        precondition(!model.mergingLatestPage(changed, into: restored).turns[0].processDetailsAreLoaded)
+        var expanded = restored
+        expanded.turns[0].processRevision = "one"
+        changed.turns[0].processRevision = "one"
+        precondition(model.mergingLatestPage(changed, into: expanded).turns[0].processDetailsAreLoaded)
+        changed.turns[0].processRevision = "two"
+        precondition(!model.mergingLatestPage(changed, into: expanded).turns[0].processDetailsAreLoaded)
         compact.turns[0].processItemCount = 3
         precondition(!model.mergingLatestPage(compact, into: restored).turns[0].processDetailsAreLoaded)
 
@@ -5383,7 +5394,8 @@ final class AppViewModel: ObservableObject {
                   result.turn.id == turnID, let latest = detail,
                   let latestIndex = latest.turns.firstIndex(where: { $0.id == turnID }) else { return false }
             // The compact view may have advanced while the detail request was in flight.
-            if latest.turns[latestIndex] != current.turns[index] {
+            if latest.turns[latestIndex] != current.turns[index] ||
+                (current.turns[index].processRevision == nil && !latest.thread.hasSameHistoryVersion(as: current.thread)) {
                 guard retry, !isTurnInProgress(latest.turns[latestIndex]) else { return false }
                 return await loadTurnDetails(turnID: turnID, expanding: summaryID, retry: false)
             }
@@ -5395,7 +5407,7 @@ final class AppViewModel: ObservableObject {
                 error: loaded.error, startedAt: loaded.startedAt, completedAt: loaded.completedAt,
                 durationMs: loaded.durationMs, compressed: loaded.compressed, itemsView: "full",
                 processItemCount: max(latest.turns[latestIndex].processItemCount ?? 0, loaded.processItemCount ?? 0),
-                detailsLoaded: true)
+                detailsLoaded: true, processRevision: latest.turns[latestIndex].processRevision)
             // Publish content and expansion in the same row update, including an empty result.
             expandedProcessIDs.insert(summaryID)
             detail = ThreadDetail(
@@ -5467,11 +5479,7 @@ final class AppViewModel: ObservableObject {
                           known.renderedText.hasPrefix(item.renderedText) else { return item }
                     return known
                 }
-                compactTurn = CloudexTurn(id: incomingTurn.id, items: items, status: incomingTurn.status,
-                    error: incomingTurn.error, startedAt: incomingTurn.startedAt, completedAt: incomingTurn.completedAt,
-                    durationMs: incomingTurn.durationMs, compressed: incomingTurn.compressed,
-                    itemsView: incomingTurn.itemsView, processItemCount: incomingTurn.processItemCount,
-                    detailsLoaded: incomingTurn.detailsLoaded)
+                compactTurn.items = items
             }
             guard existing.processDetailsAreLoaded else { return compactTurn }
             // Active compact responses intentionally contain the complete,
@@ -5482,9 +5490,12 @@ final class AppViewModel: ObservableObject {
                 return compactTurn
             }
             guard !compactTurn.processDetailsAreLoaded else { return compactTurn }
-            // A late command changes the compact page's omitted count. Don't
-            // advertise the old, shorter list as complete or reorder a failure
-            // or receipt that was interleaved with the hidden steps.
+            // The host can correct hidden items without changing their IDs or count.
+            // With a per-turn revision, unrelated updates don't collapse an open process.
+            guard compactTurn.processRevision == existing.processRevision,
+                  compactTurn.processRevision != nil || latest.thread.hasSameHistoryVersion(as: current.thread)
+            else { return compactTurn }
+            // Keep visible failures and approval receipts in their original positions.
             let visible = compactTurn.items ?? []
             var full = existing.items ?? []
             guard let missing = compactTurn.processItemCount, missing > 0,

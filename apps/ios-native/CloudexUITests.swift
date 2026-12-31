@@ -729,6 +729,38 @@ final class CloudexUITests: XCTestCase {
         XCTAssertTrue(latest.waitForExistence(timeout: 5))
     }
 
+    func testLiveExpandedProcessReplacesCorrectedCommand() {
+        continueAfterFailure = false
+        previewFixture(["history": "reset"])
+        previewFixture(["history": "complete"])
+        let app = XCUIApplication()
+        defer { app.terminate(); previewFixture(["history": "reset"]) }
+        app.launchArguments = ["--ui-live-history", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let parent = conversationRow("优化离线地图", in: app)
+        XCTAssertTrue(parent.waitForExistence(timeout: 10))
+        parent.tap()
+        let summary = app.buttons["subagent-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        summary.tap()
+        let child = app.buttons["subagent-row-10000000-0000-4000-8000-000000000001"]
+        XCTAssertTrue(child.waitForExistence(timeout: 5))
+        child.tap()
+        let process = app.buttons["process-toggle-map"]
+        XCTAssertTrue(process.waitForExistence(timeout: 6))
+        process.tap()
+        let original = app.staticTexts["npm test -- offline-map"]
+        let corrected = app.staticTexts["npm test -- offline-gpx"]
+        XCTAssertTrue(original.waitForExistence(timeout: 5))
+        XCTAssertTrue(original.isHittable)
+        XCTAssertFalse(corrected.exists)
+        // No collapse, manual refresh or navigation between the two versions.
+        verifyLiveUpdate("correct-command", timeout: .seconds(4)) { corrected.exists && corrected.isHittable }
+        XCTAssertFalse(original.exists, "The corrected step still shows the previous command")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "正在模拟网络中断")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "只下载缺失的地图切片")).firstMatch.exists)
+    }
+
     func testLiveSubagentFilterKeepsDetailThroughCompletionAndRestart() throws {
         continueAfterFailure = false
         previewFixture(["history": "reset"])

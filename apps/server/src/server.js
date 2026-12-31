@@ -1893,7 +1893,11 @@ async function searchConversationMessages(query, res) {
   return results.flat().filter(item => !wasRemoved(item.threadId, item.turnId, item.messageId, undefined, sources.get(item.threadId))).slice(0, 500);
 }
 
-function compactTurn({ omitted = 0, ...turn }, includeChanges) {
+// Keep revisions opaque even for short, guessable commands. A controller
+// restart can safely invalidate a previously expanded copy.
+const processRevisionKey = crypto.randomBytes(32);
+
+function compactTurn({ omitted = 0, processRevision: _revision, ...turn }, includeChanges) {
   const items = turn.items || [];
   // An active turn has no stable "final" item yet. Compacting it to the last
   // assistant message makes a relaunched client lose all earlier commentary
@@ -1909,14 +1913,24 @@ function compactTurn({ omitted = 0, ...turn }, includeChanges) {
     };
   }
   const finalAgentIndex = finalAnswerIndex(items, turn.status);
-  const visibleItems = items.filter((item, index) => item.type === "userMessage" || index === finalAgentIndex || item.attachments?.length
-    || item.activity === "approval" || ["failed", "declined"].includes(item.status) || Boolean(item.exitCode)
-    || (includeChanges && item.diff?.length) || (item.type === "agentMessage" && /\][(:]/.test(item.text)));
+  let processHash;
+  const visibleItems = items.filter((item, index) => {
+    const visible = item.type === "userMessage" || index === finalAgentIndex || item.attachments?.length
+      || item.activity === "approval" || ["failed", "declined"].includes(item.status) || Boolean(item.exitCode)
+      || (includeChanges && item.diff?.length) || (item.type === "agentMessage" && /\][(:]/.test(item.text));
+    // A count alone cannot identify items skipped by the history source.
+    if (!visible && !omitted) {
+      processHash ??= crypto.createHmac("sha256", processRevisionKey);
+      processHash.update(JSON.stringify([index, item]));
+    }
+    return visible;
+  });
   const processItemCount = omitted + Math.max(0, items.length - visibleItems.length);
   return {
     ...turn,
     items: visibleItems,
     processItemCount,
+    ...(processHash ? { processRevision: processHash.digest("base64url").slice(0, 22) } : {}),
     detailsLoaded: processItemCount === 0,
   };
 }

@@ -237,6 +237,57 @@ test('real compact HTTP pages keep cursors and plans without embedding the compl
     { status: 409 }, 'a missing anchor must not return the latest page as older history');
   assert.equal(thread.turns.length, 30, 'pagination must not mutate the stored history');
 });
+test('compact process revisions track equal-size edits without disclosing hidden items or invalidating visible prefixes', async t => {
+  const question = { id: 'q', type: 'userMessage', content: [{ type: 'text', text: 'Question' }] };
+  const progress = { id: 'note', type: 'agentMessage', phase: 'commentary', text: 'PRIVATE progress A' };
+  const command = { id: 'tool', type: 'commandExecution', command: 'echo PRIVATE_A', status: 'completed',
+    diff: [{ name: 'file', lines: ['+PRIVATE output A'] }] };
+  const answer = { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'Answer' };
+  const turn = { id: 'turn', status: 'completed', items: [question, progress, command, answer] };
+  t.mock.method(CodexClient.prototype, 'request', async () => ({ thread: { ...thread, turns: [turn] } }));
+  async function read(query = 'view=compact') {
+    const res = response();
+    await handle(req, res, new URL('http://localhost/api/threads/example?' + query));
+    return JSON.parse(res.chunks.join(''));
+  }
+  const base = await read('view=compact&sync=1');
+  const first = base.turns[0].processRevision;
+  assert.match(first, /^[A-Za-z0-9_-]+$/);
+  assert.equal((await read()).turns[0].processRevision, first);
+  const revisions = new Set([first]);
+  for (const change of [
+    () => { command.command = 'echo PRIVATE_B'; },
+    () => { command.diff[0].lines[0] = '+PRIVATE output B'; },
+    () => { command.status = 'cancelled'; },
+    () => { progress.text = 'PRIVATE progress B'; },
+    () => { turn.items = [question, command, progress, answer]; },
+  ]) {
+    change();
+    const delta = await read('view=compact&sync=1&base=' + base.syncToken);
+    const row = delta.turns[0];
+    assert.equal(row.processItemCount, 2);
+    assert.equal(row.detailsLoaded, false);
+    assert.equal(delta.retained.turn, 2);
+    assert.deepEqual(row.items, []);
+    assert.doesNotMatch(JSON.stringify(delta), /PRIVATE/);
+    assert.ok(row.processRevision && !revisions.has(row.processRevision));
+    revisions.add(row.processRevision);
+  }
+  const visible = await read('view=compact&includeChanges=1');
+  question.content[0].text += ' revised';
+  answer.text += ' revised';
+  command.diff[0].lines[0] = '+new visible diff';
+  assert.equal((await read('view=compact&includeChanges=1')).turns[0].processRevision, visible.turns[0].processRevision);
+  assert.equal((await read('')).turns[0].processRevision, undefined);
+  turn.status = 'inProgress';
+  assert.equal((await read()).turns[0].processRevision, undefined);
+  turn.status = 'completed';
+  turn.items = [question, answer];
+  assert.equal((await read()).turns[0].processRevision, undefined);
+  turn.items.push(progress, { type: 'reasoning', id: 'omitted', content: ['PRIVATE raw'] });
+  assert.equal((await read()).turns[0].processRevision, undefined, 'a partial process cannot certify an expanded copy');
+});
+
 test('directory search returns both sides of matching turns beyond page and snippet limits', async t => {
   const old = { id: 'earlier', status: 'completed', items: [
     { type: 'userMessage', id: 'u', content: [{ type: 'text', text: 'Original prompt' }] },

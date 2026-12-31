@@ -220,6 +220,13 @@ async function updateHistory(action) {
         command: "cat Tests/OfflineMap.log", exit_code: 0 },
     }));
   }
+  if (action === "correct-command") {
+    // Same turn, ID, status and command length as the original offline-map step.
+    return fs.appendFile(rollout(1), event("item_completed", {
+      item: { id: "command", type: "CommandExecution", status: "completed",
+        command: "npm test -- offline-gpx", exit_code: 0 },
+    }));
+  }
   if (action === "restart") {
     return fs.appendFile(rollout(1), event("task_started", {}, "second") +
       event("user_message", { message: "再测一次切换网络的情况。" }, "second"));

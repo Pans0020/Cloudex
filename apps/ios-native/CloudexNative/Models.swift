@@ -688,6 +688,12 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         return nil
     }
 
+    // Older hosts and compact indexes may only version the whole conversation.
+    func hasSameHistoryVersion(as other: Self) -> Bool {
+        if syncRevision != other.syncRevision { return false }
+        return syncRevision?.isEmpty == false || updatedAt == other.updatedAt
+    }
+
     var agentProvider: AgentProvider {
         AgentProvider(rawValue: provider ?? "") ?? .codex
     }
@@ -927,6 +933,7 @@ struct CloudexTurn: Codable, Equatable {
     let itemsView: String?
     var processItemCount: Int? = nil
     var detailsLoaded: Bool? = nil
+    var processRevision: String? = nil
 
     var failureDescription: String? { Self.failureDescription(for: status) }
 
