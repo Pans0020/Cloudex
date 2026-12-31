@@ -84,6 +84,9 @@ private struct ComposerTextInput: UIViewRepresentable {
         view.backgroundColor = .clear
         view.isScrollEnabled = true
         view.clipsToBounds = true
+        // Keep CLI flags and quoted strings verbatim in the composer.
+        view.smartDashesType = .no
+        view.smartQuotesType = .no
         view.textContainerInset = UIEdgeInsets(top: 10, left: 8, bottom: 10, right: 8)
         view.textContainer.lineFragmentPadding = 0
         view.accessibilityIdentifier = "message-input"
@@ -142,8 +145,7 @@ struct ContentView: View {
     @State private var showingFilePicker = false
     @State private var attachmentGeneration: Int?
     @State private var filePreview: FilePreviewRequest?
-    @State private var editingQueueItem: QueuedMessage?
-    @State private var queueEditText = ""
+    @State private var editingQueueItem: QueuedMessageEdit?
     @State private var showingPhotosPicker = false
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var latestVisible = true
@@ -287,6 +289,7 @@ struct ContentView: View {
         .sheet(item: $filePreview) { FilePreviewSheet(request: $0) }
         .sheet(item: $editingUserMessage) { context in
             SentMessageEditor(viewModel: viewModel, context: context)
+                .protectEdits(viewModel)
         }
         .sheet(isPresented: $showingSubagents) {
             SubagentDirectoryView(parent: viewModel)
@@ -388,20 +391,8 @@ struct ContentView: View {
             async let modes: Void = viewModel.loadCollaborationModes()
             _ = await (queue, modes)
         }
-        .sheet(item: $editingQueueItem) { item in
-            NavigationStack {
-                TextEditor(text: $queueEditText).padding()
-                    .navigationTitle("修改排队消息")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) { Button("取消") { editingQueueItem = nil } }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("保存") {
-                                Task { await viewModel.changeQueue("edit", id: item.id, message: queueEditText) }
-                                editingQueueItem = nil
-                            }
-                        }
-                    }
-            }
+        .sheet(item: $editingQueueItem) { edit in
+            QueuedMessageEditor(viewModel: viewModel, edit: edit)
         }
         .alert("语音输入", isPresented: Binding(
             get: { speechInput.errorMessage != nil },
@@ -435,7 +426,7 @@ struct ContentView: View {
                     return
                 }
                 let jpeg = await Task.detached(priority: .userInitiated) {
-                    UIImage(data: data)?.jpegData(compressionQuality: 0.85)
+                    CloudexPhoto.jpeg(from: data)
                 }.value
                 guard generation == viewModel.conversationGeneration, selectedPhoto == item, !Task.isCancelled else { return }
                 guard let jpeg else { viewModel.status = cloudexLocalized("无法读取所选照片"); return }
@@ -445,6 +436,7 @@ struct ContentView: View {
         .sheet(item: $viewModel.presentedInput) { input in
             InputRequestSheet(input: input)
                 .environmentObject(viewModel)
+                .protectEdits(viewModel)
         }
         .sheet(isPresented: $showingConversationInfo) {
             ConversationInfoSheet()
@@ -566,7 +558,7 @@ struct ContentView: View {
             if message.id == footerID {
                 ChatFooter(viewModel: viewModel, onQuickFill: fillComposer,
                            onSendPendingSteer: { submit { await $0.sendPendingSteer() } },
-                           editingQueueItem: $editingQueueItem, queueEditText: $queueEditText)
+                           editingQueueItem: $editingQueueItem)
             } else {
                 MessageBubble(
                     viewModel: viewModel, client: viewModel.client, isActive: viewModel.active,
@@ -1323,12 +1315,98 @@ struct ContentView: View {
     }
 }
 
+private struct QueuedMessageEdit: Identifiable {
+    let id: String
+    let generation: Int
+    var text: String
+}
+
+private struct QueuedMessageEditor: View {
+    let viewModel: AppViewModel
+    @State var edit: QueuedMessageEdit
+    @State private var saving = false
+    @State private var saveError: String?
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+
+    private var tooLong: Bool { edit.text.utf16.count > 100_000 }
+    private var canSave: Bool { !saving && !tooLong && edit.text.contains { !$0.isWhitespace } }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if let warning = tooLong ? cloudexLocalized("消息太长，请缩短后再保存。") : saveError {
+                        Text(warning)
+                            .font(.subheadline)
+                            .foregroundStyle(CloudexTheme.attention)
+                            .accessibilityIdentifier("queue-edit-error")
+                    }
+                    TextEditor(text: $edit.text)
+                        .frame(minHeight: 160)
+                        .focused($focused)
+                        .disabled(saving)
+                        .accessibilityLabel(cloudexLocalized("修改消息内容"))
+                        .accessibilityIdentifier("queue-edit-input")
+                }
+                .listRowBackground(CloudexTheme.surface)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .scrollContentBackground(.hidden)
+            .background(CloudexTheme.homeCanvas)
+            .tint(CloudexTheme.accent)
+            .navigationTitle("修改排队消息")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(saving)
+                        .accessibilityIdentifier("queue-edit-cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(action: save) {
+                        if saving { ProgressView().controlSize(.small).accessibilityLabel("正在保存…") }
+                        else { Text(cloudexLocalized(saveError == nil ? "保存" : "重试")) }
+                    }
+                    .disabled(!canSave)
+                    .accessibilityIdentifier("queue-edit-save")
+                }
+            }
+            .task { focused = true }
+        }
+        .interactiveDismissDisabled(saving)
+        .protectEdits(viewModel)
+    }
+
+    private func save() {
+        guard canSave else { return }
+        saving = true
+        focused = false
+        saveError = nil
+        Task { [edit] in
+            guard edit.generation == viewModel.conversationGeneration else { return }
+            let result = await viewModel.changeQueue("edit", id: edit.id, message: edit.text)
+            guard edit.generation == viewModel.conversationGeneration else { return }
+            switch result {
+            case .success:
+                dismiss()
+            case .failure(let error):
+                saving = false
+                if let api = error as? APIClientError, case .server(let status, _) = api {
+                    saveError = [404, 409].contains(status) ? cloudexLocalized("这条消息已无法修改。") : error.localizedDescription
+                } else {
+                    saveError = cloudexLocalized("尚未确认保存，请检查连接后重试。")
+                }
+            }
+        }
+    }
+}
+
 private struct ChatFooter: View {
     @ObservedObject var viewModel: AppViewModel
     let onQuickFill: (String) -> Void
     let onSendPendingSteer: () -> Void
-    @Binding var editingQueueItem: QueuedMessage?
-    @Binding var queueEditText: String
+    @Binding var editingQueueItem: QueuedMessageEdit?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1379,7 +1457,10 @@ private struct ChatFooter: View {
                                         Button("取消入队", role: .destructive) { Task { await viewModel.cancelLocalQueueDraft(id: item.id) } }
                                     } else if !["running", "dispatching"].contains(item.status) {
                                         if !["unconfirmed", "failed"].contains(item.status) {
-                                            Button("修改") { queueEditText = item.body.message; editingQueueItem = item }
+                                            Button("修改") {
+                                                editingQueueItem = QueuedMessageEdit(id: item.id,
+                                                    generation: viewModel.conversationGeneration, text: item.body.message)
+                                            }
                                             Button("上移") { Task { await viewModel.changeQueue("up", id: item.id) } }
                                         }
                                         Button(cloudexLocalized(item.status == "unconfirmed" ? "已核对，停止追踪此消息" : "删除"), role: .destructive) {
@@ -1410,7 +1491,7 @@ private struct ChatFooter: View {
             if viewModel.isBusy || (viewModel.active && !viewModel.awaitingAction && !viewModel.isReceivingReply && viewModel.visibleApprovals.isEmpty) {
                 HStack(spacing: 8) {
                     Image(systemName: "waveform")
-                        .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !reduceMotion)
+                        .symbolEffect(.variableColor.iterative, options: .nonRepeating, isActive: !reduceMotion)
                         .foregroundStyle(CloudexTheme.accent)
                         .accessibilityHidden(true)
                     Text(cloudexLocalized(viewModel.isBusy ? "正在发送…" : "正在处理…")).font(.footnote)

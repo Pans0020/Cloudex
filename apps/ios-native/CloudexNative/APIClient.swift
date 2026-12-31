@@ -236,14 +236,25 @@ final class RouteHandoffFixture: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.events.continuation.yield(request)
+        if request.url?.host == "sleeping.invalid" { return } // Hangs until the page cancels it.
         guard let url = request.url, url.host == "alternate.invalid" else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
         let reply = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
-        let body = url.path == "/api/threads/route-thread"
-            ? #"{"thread":{"id":"route-thread"},"turns":[],"syncToken":"home"}"# : #"{"data":[]}"#
+        let body: String
+        switch url.path {
+        case "/api/threads/route-thread":
+            body = #"{"thread":{"id":"route-thread"},"turns":[],"syncToken":"home"}"#
+        case "/api/projects":
+            body = #"{"data":[{"id":"one","name":"First","cwd":"/sample","threads":[{"id":"route-thread","subagents":[{"id":"worker","parentThreadId":"route-thread"}]},{"id":"question-thread","subagents":[{"id":"helper","parentThreadId":"question-thread"}]}]}]}"#
+        case "/api/inputs":
+            body = #"{"data":[{"id":"question","method":"item/tool/requestUserInput","threadId":"helper"}]}"#
+        case "/api/approvals":
+            body = #"{"data":[{"id":"approval","method":"item/commandExecution/requestApproval","kind":"humanCommand","threadId":"worker","requestKey":"new-key"}]}"#
+        default: body = #"{"data":[]}"#
+        }
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }

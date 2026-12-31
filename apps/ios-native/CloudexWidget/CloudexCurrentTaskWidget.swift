@@ -43,6 +43,12 @@ struct CurrentTaskWidgetView: View {
 
     private var medium: Bool { family == .systemMedium }
     private var accessory: Bool { family == .accessoryRectangular }
+    private var shortLabels: Bool { accessory || typeSize >= .xxLarge }
+    private var titleStyle: Font {
+        if accessory { return .caption.weight(.semibold) }
+        if typeSize.isAccessibilitySize { return medium ? .headline : .subheadline.weight(.semibold) }
+        return medium ? .title3.weight(.semibold) : .headline
+    }
     private var accent: Color {
         guard renderingMode == .fullColor else { return .primary }
         return scheme == .dark ? Color(red: 0.49, green: 0.83, blue: 0.77) : Color(red: 0.08, green: 0.40, blue: 0.37)
@@ -64,9 +70,9 @@ struct CurrentTaskWidgetView: View {
                 }
                 Spacer(minLength: accessory ? 0 : 4)
                 Text(verbatim: title(snapshot))
-                    .font(accessory ? .caption.weight(.semibold) : medium ? .title3.weight(.semibold) : .headline)
-                    .lineLimit(accessory || typeSize >= .xxLarge ? 1 : 2)
-                    .minimumScaleFactor(0.85)
+                    .font(titleStyle)
+                    .lineLimit(accessory ? 1 : 2)
+                    .minimumScaleFactor(0.8)
                     .privacySensitive()
                 Spacer(minLength: accessory ? 0 : 5)
                 ViewThatFits(in: .horizontal) {
@@ -80,7 +86,7 @@ struct CurrentTaskWidgetView: View {
                 host("Cloudex")
                 if !accessory { Spacer(minLength: 6) }
                 Text("打开 Cloudex 同步对话")
-                    .font(accessory ? .caption : .headline)
+                    .font(titleStyle)
                     .lineLimit(accessory ? 2 : 3)
                     .minimumScaleFactor(0.85)
             }
@@ -95,13 +101,16 @@ struct CurrentTaskWidgetView: View {
     private func host(_ name: String) -> some View {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(spacing: 5) {
-            Image(systemName: "server.rack")
-                .foregroundStyle(accent)
-                .widgetAccentable()
-                .accessibilityHidden(true)
+            if !shortLabels || medium {
+                Image(systemName: "server.rack")
+                    .foregroundStyle(accent)
+                    .widgetAccentable()
+                    .accessibilityHidden(true)
+            }
             Text(verbatim: trimmed.isEmpty ? "Cloudex" : trimmed)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .minimumScaleFactor(0.8)
                 .privacySensitive(!trimmed.isEmpty && entry.snapshot != nil)
         }
         .font(accessory ? .caption2.weight(.medium) : .caption.weight(.semibold))
@@ -131,7 +140,7 @@ struct CurrentTaskWidgetView: View {
         return HStack(alignment: .firstTextBaseline, spacing: 4) {
             if compact || medium { Image(systemName: symbol) }
             Text(number, format: .number.notation(.compactName))
-                .font(accessory ? .caption.bold() : medium ? .title2.bold() : .subheadline.bold())
+                .font(accessory ? .caption.bold() : medium && !typeSize.isAccessibilitySize ? .title2.bold() : .subheadline.bold())
                 .monospacedDigit()
             if !compact { Text(label).foregroundStyle(.primary) }
         }
@@ -147,16 +156,18 @@ struct CurrentTaskWidgetView: View {
         // A clock alone would make yesterday's snapshot look current.
         let today = Calendar.current.isDate(date, inSameDayAs: entry.date)
         return HStack(spacing: 4) {
-            if accessory { Image(systemName: "clock") }
+            if shortLabels { Image(systemName: "clock") }
             else { Text("上次同步") }
             if today { Text(date, style: .time) }
-            else { Text(verbatim: date.formatted(date: .numeric, time: medium ? .shortened : .omitted)) }
+            else if shortLabels && Calendar.current.isDate(date, equalTo: entry.date, toGranularity: .year) {
+                Text(date, format: .dateTime.month(.defaultDigits).day())
+            } else { Text(verbatim: date.formatted(date: .numeric, time: medium && !shortLabels ? .shortened : .omitted)) }
         }
         .font(.caption2)
         .monospacedDigit()
         .lineLimit(1)
         .minimumScaleFactor(0.8)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.primary.opacity(0.64))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("上次同步")
         .accessibilityValue(Text(date, format: .dateTime.month().day().hour().minute()))

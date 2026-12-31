@@ -130,6 +130,7 @@ final class CloudexUITests: XCTestCase {
         element.tap()
         let current = element.value as? String ?? ""
         element.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count) + text)
+        XCTAssertEqual(element.value as? String ?? "", text)
     }
 
     func testSubagentsStayInsideParentAndOpenReadOnlyHistory() {
@@ -304,31 +305,154 @@ final class CloudexUITests: XCTestCase {
     func testWidgetLinkOpensVerifiedParentAndRejectsModifiedURL() {
         continueAfterFailure = false
         previewFixture(["history": "reset"])
+        let splitView = UIDevice.current.userInterfaceIdiom == .pad
+        if splitView { previewFixture(["history": "directory"]) }
+        defer { if splitView { previewFixture(["history": "reset"]) } }
         let app = XCUIApplication()
         app.launchArguments = ["--ui-live-history", "--ui-widget-tap", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["CLOUDEX_TEST_PROFILE_ID"] = UUID().uuidString
         app.launch()
         let parent = conversationRow("优化离线地图", in: app)
         XCTAssertTrue(parent.waitForExistence(timeout: 10))
         let summary = app.buttons["subagent-summary"]
         let link = "com.cloudex.native://task/B8EE9091-A59C-4B4F-940D-3F40A9DE657B"
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            // The split view can restore the only conversation automatically.
-            // Start elsewhere so a no-op URL handler would fail this test.
+        let otherReply = app.staticTexts["第 16 轮检查通过。"]
+        if splitView {
+            // Opening a URL can relaunch the app. Only an existing conversation
+            // survives iPad selection restoration, so an empty composer is ambiguous.
+            parent.tap()
             XCTAssertTrue(summary.waitForExistence(timeout: 6))
-            app.buttons["new-conversation-menu"].tap()
-            app.buttons["无项目"].tap()
+            conversationRow("地图发布记录", in: app).tap()
             XCTAssertTrue(summary.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(otherReply.isHittable)
+            XCUIDevice.shared.press(.home)
         }
         app.open(URL(string: link + "?threadID=10000000-0000-4000-8000-000000000001")!)
         XCTAssertTrue(parent.waitForExistence(timeout: 4))
         XCTAssertFalse(summary.exists)
+        if splitView { XCTAssertTrue(otherReply.isHittable) }
+        snapshot("live-widget-modified-rejected")
         XCUIDevice.shared.press(.home)
         app.open(URL(string: link)!)
         XCTAssertTrue(summary.waitForExistence(timeout: 6))
+        XCTAssertFalse(otherReply.exists)
         XCTAssertTrue(app.textViews["message-input"].exists)
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "收藏的路线保存在本机")).firstMatch.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["subagent-row-10000000-0000-4000-8000-000000000001"].exists)
         snapshot("live-widget-destination")
+
+        // Also exercise delivery to a suspended process, without a relaunch.
+        let draft = app.textViews["message-input"]
+        draft.tap()
+        draft.typeText("warm draft")
+        if splitView {
+            conversationRow("地图发布记录", in: app).tap()
+            XCTAssertTrue(otherReply.waitForExistence(timeout: 5))
+        } else { returnToConversationList(in: app) }
+        XCTAssertTrue(summary.waitForNonExistence(timeout: 5))
+        XCUIDevice.shared.press(.home)
+        XCUIDevice.shared.system.open(URL(string: link)!)
+        XCTAssertTrue(summary.waitForExistence(timeout: 6))
+        XCTAssertEqual(draft.value as? String, "warm draft")
+        XCTAssertFalse(otherReply.exists)
+    }
+
+    func testSharingToAnotherHostOnlyFillsSelectedMainConversation() {
+        continueAfterFailure = false
+        previewFixture(["history": "reset"])
+        previewFixture(["history": "directory"])
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-live-history", "--ui-share-inbox", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let picker = app.navigationBars["选择会话"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["检查下载进度"].exists)
+        app.buttons["稍后"].tap()
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        app.buttons["切换服务器"].tap()
+        app.buttons["主机概览"].tap()
+        let inbox = app.buttons["host-pending-shares"]
+        XCTAssertTrue(inbox.waitForExistence(timeout: 5))
+        snapshot("workspace-hosts")
+        inbox.tap()
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        app.buttons["刷新主机"].tap()
+        let prefix = "share-destination-10000000-0000-4000-8000-00000000000"
+        let destinations = app.buttons.matching(identifier: prefix + "5")
+        XCTAssertTrue(destinations.element(boundBy: 1).waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons[prefix + "1"].exists)
+        snapshot("workspace-share")
+        let search = app.searchFields["搜索主机、项目或对话"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("studio")
+        XCTAssertTrue(destinations.element(boundBy: 1).waitForNonExistence(timeout: 5))
+        XCTAssertEqual(destinations.count, 1)
+        destinations.firstMatch.tap()
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["第 16 轮检查通过。"].waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["subagent-summary"].exists)
+        XCTAssertEqual(app.textViews["message-input"].value as? String, "检查下载进度")
+        snapshot("workspace-shared-draft")
+        if UIDevice.current.userInterfaceIdiom != .pad { returnToConversationList(in: app) }
+        let server = app.buttons["切换服务器"]
+        XCTAssertTrue(server.waitForExistence(timeout: 5))
+        XCTAssertTrue((server.value as? String)?.contains("Studio") == true)
+        XCTAssertFalse(app.buttons["待分享 1"].exists)
+    }
+
+    func testSharedImagesRequirePreviewAndCanSkipOrRemoveMissingItems() {
+        continueAfterFailure = false
+        previewFixture(["history": "reset"])
+        previewFixture(["history": "directory"])
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-live-history", "--ui-share-inbox", "--ui-share-stack",
+                               "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let picker = app.navigationBars["选择会话"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        let preview = app.descendants(matching: .any)["share-image-preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["地铁线路图"].exists)
+        snapshot("workspace-share-photo")
+        let main = app.buttons.matching(identifier: "share-destination-10000000-0000-4000-8000-000000000000").firstMatch
+        XCTAssertTrue(main.waitForExistence(timeout: 6))
+        main.tap()
+        let prompt = app.alerts["上传图片并加入草稿？"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        XCTAssertTrue(prompt.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Mac", "优化离线地图")).firstMatch.exists)
+        prompt.buttons["取消"].tap()
+        app.buttons["上一条分享"].tap()
+        let badImage = app.descendants(matching: .any)["share-image-error"].firstMatch
+        XCTAssertTrue(badImage.waitForExistence(timeout: 5))
+        XCTAssertFalse(main.isEnabled)
+        XCTAssertFalse(preview.exists)
+        app.buttons["上一条分享"].tap()
+        XCTAssertTrue(app.staticTexts["检查下载进度"].waitForExistence(timeout: 5))
+        XCTAssertTrue(main.isEnabled)
+        app.buttons["下一条分享"].tap()
+        XCTAssertTrue(badImage.waitForExistence(timeout: 5))
+        app.buttons["discard-share"].tap()
+        app.alerts.firstMatch.buttons["取消"].tap()
+        XCTAssertTrue(badImage.exists)
+        app.buttons["discard-share"].tap()
+        app.alerts.firstMatch.buttons["移除"].tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["2 / 2"].exists)
+        main.tap()
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        // The loopback preview server intentionally has no upload route.
+        prompt.buttons["上传图片"].tap()
+        let error = app.alerts["未能导入分享内容，请重新选择目标对话。"]
+        XCTAssertTrue(error.waitForExistence(timeout: 8))
+        error.buttons["好"].tap()
+        XCTAssertTrue(preview.exists)
+        app.buttons["稍后"].tap()
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["subagent-summary"].waitForExistence(timeout: 5))
+        XCTAssertFalse((app.textViews["message-input"].value as? String)?.contains("地铁线路图") == true)
+        if UIDevice.current.userInterfaceIdiom != .pad { returnToConversationList(in: app) }
+        XCTAssertTrue(app.buttons["待分享 2"].waitForExistence(timeout: 5))
     }
 
     func testHostDiagnosticsSeparateSubscriptionFromControlAndRecover() {
@@ -512,6 +636,69 @@ final class CloudexUITests: XCTestCase {
             app.terminate()
         }
     }
+    func testQueueEditLostReplyKeepsChangesUntilManualRetry() throws {
+        continueAfterFailure = false
+        previewFixture(["reset": true])
+        defer { previewFixture(["dropQueueReplies": false]) }
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-queue-fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["展开CV"].waitForExistence(timeout: 10))
+        app.buttons["展开CV"].tap()
+        conversationRow("布局回归 CV", in: app).tap()
+        let input = app.textViews["message-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("original")
+        app.buttons["等待发送"].tap()
+        XCTAssertTrue(app.staticTexts["排队中"].waitForExistence(timeout: 5))
+        let items = previewFixture(["dropQueueReplies": true])["items"] as? [[String: Any]]
+        let id = try XCTUnwrap(items?.first?["id"] as? String)
+        let menu = app.buttons["queue-actions-" + id]
+        menu.tap()
+        app.buttons["修改"].tap()
+        let editor = app.textViews["queue-edit-input"]
+        let save = app.buttons["queue-edit-save"]
+        let cancel = app.buttons["queue-edit-cancel"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertEqual(editor.value as? String, "original")
+        replaceText(editor, with: "")
+        XCTAssertFalse(save.isEnabled)
+        editor.typeText("revised")
+        save.tap()
+        XCTAssertTrue(app.staticTexts["queue-edit-error"].waitForExistence(timeout: 10))
+        XCTAssertEqual(editor.value as? String, "revised")
+        XCTAssertTrue(save.isEnabled && cancel.isEnabled)
+        snapshot("queue-edit-unconfirmed")
+
+        // The controller committed the first edit before dropping its reply.
+        let committed = previewFixture(["dropQueueReplies": false])["items"] as? [[String: Any]]
+        XCTAssertEqual((committed?.first?["body"] as? [String: Any])?["message"] as? String, "revised")
+        // Refocusing can place the caret at either end. Insert text, then
+        // require the exact value the user saw to be persisted to the same ID.
+        editor.tap()
+        editor.typeText("!")
+        let confirmed = try XCTUnwrap(editor.value as? String)
+        XCTAssertEqual(confirmed.count, "revised!".count)
+        XCTAssertEqual(confirmed.replacingOccurrences(of: "!", with: ""), "revised")
+        save.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts[confirmed].waitForExistence(timeout: 5))
+        menu.tap()
+        app.buttons["修改"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertEqual(editor.value as? String, confirmed)
+        editor.tap()
+        editor.typeText(" discard")
+        XCTAssertTrue((editor.value as? String)?.contains("discard") == true)
+        cancel.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 5))
+        let final = try XCTUnwrap(previewFixture()["items"] as? [[String: Any]])
+        XCTAssertEqual(final.count, 1)
+        XCTAssertEqual(final.first?["id"] as? String, id)
+        XCTAssertEqual((final.first?["body"] as? [String: Any])?["message"] as? String, confirmed)
+    }
+
     func testSlowFirstEnqueueKeepsTapOrder() {
         continueAfterFailure = false
         previewFixture(["reset": true, "delayFirstEnqueue": true])

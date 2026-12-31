@@ -153,6 +153,7 @@ struct CloudexRootView: View {
     @State private var expandedProjectIDs: Set<String> = []
     @State private var conversationFilter: ConversationFilter?
     @State private var showingHosts = false
+    @State private var showShareAfterHosts = false
     @State private var directoryAction: DirectoryAction?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSize
@@ -173,6 +174,20 @@ struct CloudexRootView: View {
         .onChange(of: navigationPath) { _, _ in
             // Do not leave the keyboard attached while transitioning to a chat.
             searchFieldFocused = false
+        }
+        .onChange(of: viewModel.selectedServerProfileID) { oldValue, newValue in
+            // The first profile binding can arrive alongside a cold-start notification route.
+            guard oldValue != nil, oldValue != newValue else { return }
+            if viewModel.threadNavigationRequest == nil {
+                navigationPath = []
+                iPadSelectedThreadRoute = nil
+                restoredIPadSelection = false
+                lastOpenedThreadID = ""
+            }
+            expandedProjectIDs = []
+            conversationFilter = nil
+            searchQuery = ""
+            searchMatches = []
         }
         .onChange(of: viewModel.threadNavigationRequest) { _, request in
             guard let request else { return }
@@ -214,17 +229,6 @@ struct CloudexRootView: View {
                 iPadSelectedThreadRoute = nil
             }
         }
-        .onChange(of: viewModel.selectedServerProfileID) { oldValue, newValue in
-            guard oldValue != newValue else { return }
-            navigationPath = []
-            iPadSelectedThreadRoute = nil
-            restoredIPadSelection = false
-            expandedProjectIDs = []
-            conversationFilter = nil
-            searchQuery = ""
-            searchMatches = []
-            if oldValue != nil { lastOpenedThreadID = "" }
-        }
         .onChange(of: viewModel.directoryGeneration) { _, _ in
             directoryAction = nil
             conversationFilter = nil
@@ -240,8 +244,11 @@ struct CloudexRootView: View {
         .onChange(of: searchFieldFocused) { _, focused in
             if focused { conversationFilter = nil }
         }
-        .onChange(of: viewModel.pendingShares) { _, shares in
-            if presentingSharedItem == nil, !viewModel.serverProfiles.isEmpty { presentingSharedItem = shares.first }
+        .onChange(of: viewModel.pendingShares) { old, shares in
+            guard presentingSharedItem == nil, !showingHosts, !showingSettings,
+                  directoryAction == nil, !viewModel.serverProfiles.isEmpty else { return }
+            let previous = Set(old.map(\.id))
+            presentingSharedItem = shares.last { !previous.contains($0.id) }
         }
         .onChange(of: searchQuery) { _, query in
             if !query.isEmpty { conversationFilter = nil }
@@ -256,18 +263,25 @@ struct CloudexRootView: View {
         .sheet(isPresented: $showingSettings) {
             SettingsView(isPresented: $showingSettings)
                 .environmentObject(viewModel)
+                .protectEdits(viewModel)
         }
         .sheet(item: $directoryAction) { action in
             DirectoryActionSheet(viewModel: viewModel, action: action)
+                .protectEdits(viewModel)
         }
-        .sheet(isPresented: $showingHosts) {
+        .sheet(isPresented: $showingHosts, onDismiss: {
+            if showShareAfterHosts {
+                showShareAfterHosts = false
+                presentingSharedItem = viewModel.pendingShares.last
+            }
+        }) {
             NavigationStack {
                 List { serverOverviewSection }
                     .scrollContentBackground(.hidden)
                     .background(CloudexTheme.homeCanvas)
                     .navigationTitle("主机")
                     .navigationBarTitleDisplayMode(.inline)
-                    .task { await viewModel.refreshServerOverviews() }
+                    .modifier(HostOverviewRefresh(model: viewModel))
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完成") { showingHosts = false }
@@ -275,21 +289,12 @@ struct CloudexRootView: View {
                     }
             }
         }
-        .sheet(item: $presentingSharedItem) { item in
-            SharedDestinationSheet(item: item) { profile, project, thread in
-                guard await viewModel.acceptSharedItem(item, thread: thread, project: project,
-                                                       profile: profile) else { return false }
-                presentingSharedItem = nil
-                lastOpenedThreadID = thread.id
-                if usesIPadLayout {
-                    iPadSelectedThreadRoute = thread.id
-                    iPadPreferredCompactColumn = .detail
-                } else {
-                    navigationPath = [thread.id]
-                }
-                return true
-            }
-            .environmentObject(viewModel)
+        .sheet(item: $presentingSharedItem, onDismiss: {
+            if usesIPadLayout { Task { await restoreIPadSelectionIfNeeded() } }
+        }) { item in
+            SharedDestinationSheet(item: item)
+                .environmentObject(viewModel)
+                .protectEdits(viewModel)
         }
     }
 
@@ -347,7 +352,7 @@ struct CloudexRootView: View {
             }
 
             if !searching, !viewModel.serverProfiles.isEmpty, !viewModel.pendingShares.isEmpty {
-                Button { presentingSharedItem = viewModel.pendingShares.first } label: {
+                Button { presentingSharedItem = viewModel.pendingShares.last } label: {
                     Label("待分享 \(viewModel.pendingShares.count)", systemImage: "square.and.arrow.down")
                 }
             }
@@ -459,19 +464,19 @@ struct CloudexRootView: View {
     }
 
     private func recentConversations(in projects: [CloudexProject], activity: DirectoryActivity,
-                                     expanded: Bool) -> [PinnedConversation] {
-        func precedes(_ lhs: PinnedConversation, _ rhs: PinnedConversation) -> Bool {
+                                     expanded: Bool) -> [DirectoryConversation] {
+        func precedes(_ lhs: DirectoryConversation, _ rhs: DirectoryConversation) -> Bool {
             let left = lhs.thread, right = rhs.thread
             if activity.pending.contains(left.id) != activity.pending.contains(right.id) { return activity.pending.contains(left.id) }
             if activity.running.contains(left.id) != activity.running.contains(right.id) { return activity.running.contains(left.id) }
             return (left.updatedAt ?? 0) > (right.updatedAt ?? 0)
         }
         let rows = projects.lazy.flatMap { project in
-            project.threads.lazy.map { PinnedConversation(project: project, thread: $0) }
+            project.threads.lazy.map { DirectoryConversation(project: project, thread: $0) }
         }
         if expanded { return rows.sorted(by: precedes) }
         // Keep only the visible three. Strict comparisons preserve input order on ties.
-        var top = [PinnedConversation]()
+        var top = [DirectoryConversation]()
         for row in rows {
             if top.count == 3 {
                 guard precedes(row, top[2]) else { continue }
@@ -776,13 +781,15 @@ struct CloudexRootView: View {
         Section("主机") {
             if !viewModel.pendingShares.isEmpty {
                 Button {
-                    presentingSharedItem = viewModel.pendingShares.first
+                    showShareAfterHosts = true
+                    showingHosts = false
                 } label: {
                     Label("待分享 \(viewModel.pendingShares.count)", systemImage: "square.and.arrow.down")
                 }
+                .accessibilityIdentifier("host-pending-shares")
             }
             ForEach(viewModel.serverProfiles) { profile in
-                let overview = viewModel.serverOverviews.first { $0.id == profile.id }
+                let overview = viewModel.serverOverview(for: profile.id)
                 Button {
                     showingHosts = false
                     guard viewModel.selectedServerProfileID != profile.id else { return }
@@ -824,8 +831,8 @@ struct CloudexRootView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(cloudexLocalized("%@，%@", profile.name,
-                                                     cloudexLocalized(overview?.isOnline == true ? "在线" : "离线")))
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(viewModel.selectedServerProfileID == profile.id ? .isSelected : [])
             }
         }
         }
@@ -879,11 +886,11 @@ struct CloudexRootView: View {
                                              cloudexLocalized(viewModel.isConnected ? "已连接" : "未连接")))
     }
 
-    private func pinnedConversations(in projects: [CloudexProject], query: String, matches: Set<String>) -> [PinnedConversation] {
+    private func pinnedConversations(in projects: [CloudexProject], query: String, matches: Set<String>) -> [DirectoryConversation] {
         guard !viewModel.pinnedThreadIDs.isEmpty else { return [] }
         return projects
             .flatMap { project in
-                project.threads.filter { viewModel.isPinned($0.id) }.map { PinnedConversation(project: project, thread: $0) }
+                project.threads.filter { viewModel.isPinned($0.id) }.map { DirectoryConversation(project: project, thread: $0) }
             }
             .filter { pinned in
                 query.isEmpty
@@ -914,7 +921,7 @@ struct CloudexRootView: View {
 
     private func restoreIPadSelectionIfNeeded() async {
         guard usesIPadLayout, !restoredIPadSelection, iPadSelectedThreadRoute == nil,
-              !viewModel.isCreatingNew, viewModel.resolvingTask == nil,
+              presentingSharedItem == nil, !viewModel.isCreatingNew, viewModel.resolvingTask == nil,
               viewModel.threadNavigationRequest == nil else { return }
 
         let projectThreads: [(project: CloudexProject, thread: CloudexThread)] = viewModel.agentProjects.flatMap { project in
@@ -1368,77 +1375,244 @@ struct CloudexRootView: View {
 
 }
 
+// Keep both automatic and manual reads scoped to the visible sheet.
+private struct HostOverviewRefresh: ViewModifier {
+    let model: AppViewModel
+    var showButton = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var manual: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: scenePhase) {
+                if scenePhase == .active { await model.monitorOtherHosts() }
+                else { manual?.cancel() }
+            }
+            .onDisappear { manual?.cancel() }
+            .refreshable { await refresh().value }
+            .toolbar {
+                if showButton {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { _ = refresh() } label: {
+                            if manual == nil { Image(systemName: "arrow.clockwise") }
+                            else { ProgressView() }
+                        }
+                        .disabled(manual != nil)
+                        .accessibilityLabel("刷新主机")
+                    }
+                }
+            }
+    }
+
+    private func refresh() -> Task<Void, Never> {
+        if let manual { return manual }
+        let task = Task {
+            defer { manual = nil }
+            guard scenePhase == .active, !Task.isCancelled else { return }
+            await model.refreshServerOverviews()
+        }
+        manual = task
+        return task
+    }
+}
+
 private struct SharedDestinationSheet: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
-    let item: SharedItem
-    let onSelect: (ServerProfile, CloudexProject, CloudexThread) async -> Bool
+    @State var item: SharedItem
     @State private var importing = false
-    @State private var importFailed = false
+    @State private var error: String?
+    @State private var search = ""
+    @State private var preview: AppViewModel.SharedPhoto?
+    @State private var failedPreviewID: String?
+    @State private var confirmingDiscard = false
+    @State private var upload: (profile: ServerProfile, entry: DirectoryConversation)?
+
+    private var index: Int? { viewModel.pendingShares.firstIndex(of: item) }
+    private var photo: AppViewModel.SharedPhoto? { preview?.itemID == item.id ? preview : nil }
+
+    private func select(_ newIndex: Int) {
+        guard !importing, viewModel.pendingShares.indices.contains(newIndex) else { return }
+        item = viewModel.pendingShares[newIndex]
+        preview = nil
+        failedPreviewID = nil
+    }
+
+    private func discard() {
+        guard !importing, let index else { return }
+        importing = true
+        Task {
+            let removed = await viewModel.discardShare(item)
+            importing = false
+            if !removed { error = cloudexLocalized("未能移除待分享内容。") }
+            else if viewModel.pendingShares.isEmpty { dismiss() }
+            else { select(min(index, viewModel.pendingShares.count - 1)) }
+        }
+    }
+
+    private func importDraft(_ entry: DirectoryConversation, profile: ServerProfile) {
+        guard !importing else { return }
+        importing = true
+        Task {
+            let success = await viewModel.acceptSharedItem(item, photo: photo, thread: entry.thread,
+                                                           project: entry.project, profile: profile)
+            importing = false
+            if success { dismiss() }
+            else { error = cloudexLocalized("未能导入分享内容，请重新选择目标对话。") }
+        }
+    }
+
+    @ViewBuilder
+    private var shareContent: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                if item.imageName != nil {
+                    if let photo {
+                        Image(decorative: photo.preview, scale: 1)
+                            .resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 132)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .privacySensitive()
+                            .accessibilityElement()
+                            .accessibilityLabel("图片")
+                            .accessibilityIdentifier("share-image-preview")
+                    } else if failedPreviewID == item.id {
+                        Label("无法读取图片，请重新分享或切换到其他内容。", systemImage: "photo.badge.exclamationmark")
+                            .font(.subheadline).foregroundStyle(CloudexTheme.attention)
+                            .accessibilityIdentifier("share-image-error")
+                    } else { ProgressView().frame(maxWidth: .infinity) }
+                }
+                if !item.text.isEmpty { Text(verbatim: item.text).lineLimit(3).privacySensitive() }
+                HStack(spacing: 6) {
+                    Text(item.createdAt, format: .dateTime.month().day().hour().minute())
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button(role: .destructive) { confirmingDiscard = true } label: {
+                        Image(systemName: "trash").frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("移除这条分享")
+                    .accessibilityIdentifier("discard-share")
+                }
+            }
+        } header: {
+            HStack(spacing: 0) {
+                Text("分享内容")
+                Spacer(minLength: 0)
+                if let index, viewModel.pendingShares.count > 1 {
+                    Button { select(index - 1) } label: { Image(systemName: "chevron.backward").frame(width: 44, height: 44) }
+                        .accessibilityLabel("上一条分享").disabled(index == 0)
+                    Text(verbatim: "\(index + 1) / \(viewModel.pendingShares.count)").monospacedDigit()
+                    Button { select(index + 1) } label: { Image(systemName: "chevron.forward").frame(width: 44, height: 44) }
+                        .accessibilityLabel("下一条分享").disabled(index + 1 >= viewModel.pendingShares.count)
+                }
+            }
+        } footer: {
+            if item.imageName != nil { Text("确认上传后，图片会保存到对应主机，消息将保留在草稿中。") }
+            else { Text("内容会填入草稿，确认后再发送。") }
+        }
+        .listRowBackground(CloudexTheme.surface)
+        .task(id: item.id) {
+            guard item.imageName != nil, photo == nil else { return }
+            let selection = item
+            let loaded = await viewModel.previewSharedPhoto(selection)
+            guard !Task.isCancelled, selection == item else { return }
+            preview = loaded
+            failedPreviewID = loaded == nil ? item.id : nil
+        }
+    }
+
+    private func destinations(_ overview: ServerOverview, host: String, query: String) -> [DirectoryConversation] {
+        let hostMatches = query.isEmpty || host.localizedCaseInsensitiveContains(query)
+        return overview.projects.flatMap { project in
+            let projectMatches = hostMatches || project.displayName.localizedCaseInsensitiveContains(query)
+            return project.threads.compactMap { thread -> DirectoryConversation? in
+                guard !thread.isSubagent, thread.canAcceptDirectInput != false,
+                      projectMatches || thread.title.localizedCaseInsensitiveContains(query) else { return nil }
+                return DirectoryConversation(project: project, thread: thread)
+            }
+        }
+    }
+
+    private func destinationRow(_ entry: DirectoryConversation, profile: ServerProfile) -> some View {
+        Button {
+            if item.imageName != nil { upload = (profile, entry) }
+            else { importDraft(entry, profile: profile) }
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.thread.title).lineLimit(2)
+                    Text(entry.project.displayName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "arrow.right").font(.footnote.weight(.medium))
+                    .foregroundStyle(CloudexTheme.accent).accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(index == nil || (item.imageName != nil && photo == nil))
+        .accessibilityIdentifier("share-destination-" + entry.id)
+    }
 
     var body: some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         NavigationStack {
             List {
-                if !item.text.isEmpty || item.imageName != nil {
-                    Section("分享内容") {
-                        if let imageName = item.imageName {
-                            Label(imageName, systemImage: "photo")
-                        }
-                        if !item.text.isEmpty { Text(item.text).lineLimit(4) }
-                    }
-                }
+                shareContent
                 ForEach(viewModel.serverProfiles) { profile in
-                    let overview = viewModel.serverOverviews.first { $0.id == profile.id }
+                    let overview = viewModel.serverOverview(for: profile.id)
                     Section(profile.name) {
                         if let overview, overview.isOnline {
-                            ForEach(overview.projects) { project in
-                                ForEach(project.threads.filter { !$0.isSubagent && $0.canAcceptDirectInput != false }) { thread in
-                                    Button {
-                                        guard !importing else { return }
-                                        importing = true
-                                        Task {
-                                            importFailed = !(await onSelect(profile, project, thread))
-                                            importing = false
-                                        }
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(thread.title).lineLimit(2)
-                                            Text(project.displayName)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
+                            let rows = destinations(overview, host: profile.name, query: query)
+                            if rows.isEmpty {
+                                Text(cloudexLocalized(query.isEmpty ? "没有可接收分享的会话" : "没有找到匹配的对话"))
+                                    .foregroundStyle(.secondary)
                             }
+                            ForEach(rows) { destinationRow($0, profile: profile) }
                         } else {
                             Text(cloudexLocalized(overview == nil ? "正在检查连接" : "主机离线"))
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .listRowBackground(CloudexTheme.surface)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(CloudexTheme.homeCanvas)
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("选择会话")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "搜索主机、项目或对话")
             .overlay { if importing { ProgressView().padding(18).cloudexSurface() } }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("稍后") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { Task { await viewModel.refreshServerOverviews(force: true) } } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .accessibilityLabel("刷新主机")
-                }
             }
-            .task { await viewModel.refreshServerOverviews() }
+            .modifier(HostOverviewRefresh(model: viewModel, showButton: true))
         }
         .disabled(importing)
         .interactiveDismissDisabled(importing)
-        .alert("未能导入分享内容，请重新选择目标对话。", isPresented: $importFailed) {
+        .alert("移除这条分享？", isPresented: $confirmingDiscard) {
+            Button("移除", role: .destructive) { discard() }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("上传图片并加入草稿？", isPresented: Binding(get: { upload != nil }, set: { if !$0 { upload = nil } }),
+               presenting: upload) { target in
+            Button("上传图片") { importDraft(target.entry, profile: target.profile) }
+            Button("取消", role: .cancel) {}
+        } message: { target in
+            Text(verbatim: [target.profile.name, target.entry.project.displayName, target.entry.thread.title].joined(separator: " · "))
+        }
+        .alert(Text(verbatim: error ?? ""), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("好", role: .cancel) {}
         }
     }
 }
 
-private struct PinnedConversation: Identifiable, Equatable {
+private struct DirectoryConversation: Identifiable, Equatable {
     let project: CloudexProject
     let thread: CloudexThread
 

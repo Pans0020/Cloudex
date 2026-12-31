@@ -21,12 +21,12 @@ const code = [
   extract(models, "enum AgentProvider:", "struct HealthResponse:"),
   extract(models, "struct CloudexProject:", "struct ThreadDetail:"),
   extract(sidebar, "private enum ConversationFilter:", "struct CloudexRootView:"),
-  extract(sidebar, "private struct PinnedConversation:", "private struct DirectoryAction:"),
+  extract(sidebar, "private struct DirectoryConversation:", "private struct DirectoryAction:"),
   extract(sidebar, "    private func recentConversations(", "    private func recentHeading("),
   String.raw`
-private func sortedRecent(in projects: [CloudexProject], activity: DirectoryActivity) -> [PinnedConversation] {
+private func sortedRecent(in projects: [CloudexProject], activity: DirectoryActivity) -> [DirectoryConversation] {
     projects.flatMap { project in
-        project.threads.map { PinnedConversation(project: project, thread: $0) }
+        project.threads.map { DirectoryConversation(project: project, thread: $0) }
     }.sorted { lhs, rhs in
         let left = lhs.thread, right = rhs.thread
         if activity.pending.contains(left.id) != activity.pending.contains(right.id) { return activity.pending.contains(left.id) }
@@ -74,7 +74,7 @@ for size in [50,500,5000] {
     let status = DirectoryActivity(projects:all,requests:[],draftIDs:nil)
     let iterations = max(10, 10000 / size)
     var checksum = 0
-    func time(_ action: () -> ArraySlice<PinnedConversation>) -> Double {
+    func time(_ action: () -> ArraySlice<DirectoryConversation>) -> Double {
         let start = DispatchTime.now().uptimeNanoseconds
         for _ in 0..<iterations { checksum += action().first!.id.utf8.count }
         return Double(DispatchTime.now().uptimeNanoseconds-start)/Double(iterations)/1e6

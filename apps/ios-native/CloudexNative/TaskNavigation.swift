@@ -1,4 +1,35 @@
-import Foundation
+import SwiftUI
+
+enum ConversationRoute {
+    case review(id: String, key: String, profileID: String?)
+    case task(TaskDestination)
+
+    var profileID: String? {
+        switch self {
+        case .review(_, _, let profile): profile
+        case .task(let target): target.profileID
+        }
+    }
+}
+
+// A notification can arrive with a sheet still on screen. Do not replace
+// its presenter (or its unsaved text) until that sheet closes.
+private struct ProtectedEditor: ViewModifier {
+    let model: AppViewModel
+    @State private var id = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { model.beginEditing(id) }
+            .onDisappear { model.endEditing(id) }
+    }
+}
+
+extension View {
+    func protectEdits(_ model: AppViewModel) -> some View {
+        modifier(ProtectedEditor(model: model))
+    }
+}
 
 // The widget URL never contains a host address, credential or conversation ID.
 // Delayed WidgetKit timelines can still point to a few recent conversations.

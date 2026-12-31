@@ -8,7 +8,7 @@ extension Notification.Name {
 @main
 struct CloudexNativeApp: App {
     @UIApplicationDelegateAdaptor(CloudexAppDelegate.self) private var appDelegate
-    @StateObject private var viewModel = AppViewModel()
+    @StateObject private var viewModel = CloudexAppDelegate.applicationModel
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -25,7 +25,6 @@ struct CloudexNativeApp: App {
                     }
                 }
                 .onAppear {
-                    CloudexAppDelegate.notifications.attach(viewModel: viewModel)
                     CloudexAppDelegate.notifications.setAppIsInForeground(scenePhase == .active)
                 }
                 .onChange(of: scenePhase) { _, phase in
@@ -35,7 +34,7 @@ struct CloudexNativeApp: App {
                     } else if phase == .background {
                         viewModel.suspendForBackground()
                         for approval in viewModel.pendingApprovals {
-                            CloudexAppDelegate.notifications.scheduleApproval(approval)
+                            CloudexAppDelegate.notifications.scheduleApproval(approval, profileID: viewModel.selectedServerProfileID)
                         }
                     }
                 }
@@ -44,12 +43,15 @@ struct CloudexNativeApp: App {
 }
 
 final class CloudexAppDelegate: NSObject, UIApplicationDelegate {
+    // An authenticated action can launch the app before a scene appears.
+    static let applicationModel = AppViewModel()
     static let notifications = CloudexNotificationManager()
 
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        Self.notifications.attach(viewModel: Self.applicationModel)
         Self.notifications.configure()
         return true
     }
@@ -62,12 +64,8 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
     static let denyAction = "CLOUDEX_APPROVAL_DENY"
 
     private weak var viewModel: AppViewModel?
-    private var appIsInForeground = true
-    private enum Route {
-        case review(String, String)
-        case task(TaskDestination)
-    }
-    private var pendingRoute: Route?
+    private var appIsInForeground = false
+    private var pendingRoute: ConversationRoute?
 
     func configure() {
         #if DEBUG
@@ -81,7 +79,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
                 actions: [
                     UNNotificationAction(identifier: Self.allowAction, title: cloudexLocalized("允许"), options: [.authenticationRequired]),
                     UNNotificationAction(identifier: Self.sessionAction, title: cloudexLocalized("本会话允许"), options: [.authenticationRequired]),
-                    UNNotificationAction(identifier: Self.denyAction, title: cloudexLocalized("禁止"), options: [.destructive])
+                    UNNotificationAction(identifier: Self.denyAction, title: cloudexLocalized("禁止"), options: [.destructive, .authenticationRequired])
                 ],
                 intentIdentifiers: [],
                 options: [.customDismissAction]
@@ -108,15 +106,10 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
     @MainActor private func openPendingRoute() {
         guard appIsInForeground, let viewModel, let route = pendingRoute else { return }
         pendingRoute = nil
-        switch route {
-        case let .review(id, key):
-            Task { await viewModel.handleApprovalNotification(id: id, requestKey: key, decision: nil) }
-        case let .task(destination):
-            Task { await viewModel.openTask(destination) }
-        }
+        Task { await viewModel.openFromSystem(route) }
     }
 
-    func scheduleApproval(_ approval: ApprovalRequest) {
+    func scheduleApproval(_ approval: ApprovalRequest, profileID: String?) {
         guard UserDefaults.standard.object(forKey: "cloudex.notifyApprovals") as? Bool ?? true else { return }
         let content = UNMutableNotificationContent()
         content.title = cloudexLocalized("Cloudex 需要你的确认")
@@ -125,6 +118,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         if let requestKey = approval.requestKey {
             if approval.allowsQuickResponse { content.categoryIdentifier = Self.approvalCategory }
             content.userInfo = ["approvalID": approval.id, "requestKey": requestKey]
+            if let profileID { content.userInfo["profileID"] = profileID }
         }
         let request = UNNotificationRequest(
             identifier: "approval-\(approval.id)",
@@ -196,9 +190,10 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
             completionHandler()
             return
         }
+        let profileID = content.userInfo["profileID"] as? String
         if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
             Task { @MainActor [weak self] in
-                self?.pendingRoute = .review(approvalID, requestKey)
+                self?.pendingRoute = .review(id: approvalID, key: requestKey, profileID: profileID)
                 self?.openPendingRoute()
                 completionHandler()
             }
@@ -216,7 +211,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
             return
         }
         Task { @MainActor [weak self] in
-            await self?.viewModel?.handleApprovalNotification(id: approvalID, requestKey: requestKey, decision: decision)
+            await self?.viewModel?.handleApprovalDecision(id: approvalID, key: requestKey, profileID: profileID, decision: decision)
             completionHandler()
         }
     }

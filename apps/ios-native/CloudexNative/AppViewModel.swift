@@ -292,7 +292,8 @@ final class AppViewModel: ObservableObject {
     private var taskSnapshotScheduled = false
     var widgetLinks: WidgetLinks {
         #if DEBUG
-        if Self.usingLocalFixtures { return WidgetLinks(defaults: Self.fixtureDraftDefaults) }
+        // The composer is reset at launch. Widget links must survive a cold launch.
+        if Self.usingLocalFixtures { return WidgetLinks(defaults: UserDefaults(suiteName: "cloudex.ui.links")!) }
         #endif
         return WidgetLinks(defaults: .standard)
     }
@@ -319,8 +320,12 @@ final class AppViewModel: ObservableObject {
         #endif
     }
     @Published private(set) var serverProfiles: [ServerProfile] = []
-    @Published private(set) var serverOverviews: [ServerOverview] = []
+    @Published private(set) var serverOverviews: [String: ServerOverview] = [:]
     @Published private(set) var pendingShares: [SharedItem] = []
+    private var inboxRevision = 0
+    #if DEBUG
+    private var fixtureInboxURL: URL?
+    #endif
     @Published var selectedServerProfileID: String? {
         didSet {
             if selectedServerProfileID != oldValue { clearModelCatalog() }
@@ -438,6 +443,15 @@ final class AppViewModel: ObservableObject {
         } else {
             profilesLoaded = Self.usingLocalFixtures
             if !profilesLoaded { beginProfileLoad() }
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--ui-live-history") {
+                let fixtureID = ProcessInfo.processInfo.environment["CLOUDEX_TEST_PROFILE_ID"].flatMap(UUID.init(uuidString:))
+                let host = ServerProfile(id: (fixtureID ?? UUID()).uuidString, name: "Mac",
+                                         lanURL: "http://127.0.0.1:18089", tailscaleURL: "", token: "", connectionMode: .lan)
+                serverProfiles = [host]
+                bindProfile(host)
+            }
+            #endif
         }
         rebuildRenderedMessages()
     }
@@ -484,7 +498,7 @@ final class AppViewModel: ObservableObject {
             }
             serverProfiles = profiles
             overviewGeneration += 1
-            serverOverviews.removeAll { overview in !profiles.contains { $0.id == overview.id } }
+            serverOverviews = serverOverviews.filter { id, _ in profiles.contains { $0.id == id } }
             profileStorageError = nil
             return true
         } catch {
@@ -523,11 +537,13 @@ final class AppViewModel: ObservableObject {
     }
 
     private func restoreProjectsIfNeeded() async {
-        guard let profile = selectedServerProfileID, projects.isEmpty else { return }
+        guard let profile = selectedServerProfileID, projects.isEmpty, taskSyncTime == nil else { return }
         let generation = connectionGeneration
         let cache = conversationCache
         let cached = await Task.detached(priority: .userInitiated) { cache.loadProjects(profileID: profile) }.value
-        guard selectedServerProfileID == profile, generation == connectionGeneration, projects.isEmpty, let cached else { return }
+        // An empty, freshly synced directory must also supersede a nonempty cached one.
+        guard selectedServerProfileID == profile, generation == connectionGeneration,
+              taskSyncTime == nil, projects.isEmpty, let cached else { return }
         projects = cached
     }
 
@@ -2028,9 +2044,69 @@ final class AppViewModel: ObservableObject {
         let secondaryRead = await requests.next()
         precondition(primaryRead?.url?.host == "primary.invalid" && secondaryRead?.url?.host == "alternate.invalid")
         precondition(primaryRead?.url?.query == secondaryRead?.url?.query && secondaryRead?.httpMethod == "GET")
+        await app.checkNotificationRouting(page: recovered, profile: first.id)
+        await checkHostOverview(session: session, current: next)
         let cleared = await app.deleteServerProfile(first)
         precondition(cleared && app.activeServerProfile == nil && app.authToken.isEmpty && app.connectionCandidates.isEmpty)
         precondition(!app.streamsStarted && app.healthTask == nil && app.pendingApprovals.isEmpty && app.pendingInputs.isEmpty)
+    }
+
+    private func checkHostOverview(session: URLSession, current: ServerProfile) async {
+        let app = AppViewModel(conversationCache: conversationCache)
+        let fast = ServerProfile(name: "Fast", lanURL: "https://alternate.invalid", tailscaleURL: "",
+                                 token: "fast-test", connectionMode: .lan)
+        let slow = ServerProfile(name: "Slow", lanURL: "https://sleeping.invalid", tailscaleURL: "",
+                                 token: "slow-test", connectionMode: .lan)
+        app.readSession = session
+        app.serverProfiles = [current, slow, fast]
+        app.bindProfile(current)
+        app.isServerReachable = true
+        let monitor = Task { await app.monitorOtherHosts() }
+        for _ in 0..<100 where app.serverOverviews[fast.id] == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        precondition(app.serverOverviews[fast.id]?.work.waiting == 2, "Missing approvals or questions on a ready host")
+        precondition(app.serverOverviews[current.id] == nil && app.serverOverview(for: current.id)?.isOnline == true)
+        monitor.cancel()
+        await monitor.value
+        precondition(app.serverOverviews[slow.id] == nil, "A cancelled request showed up as an offline host")
+
+        let old = app.serverOverviews[fast.id]!.projects
+        conversationCache.saveProjects(old, profileID: current.id)
+        app.applyProjects([])
+        precondition(conversationCache.loadProjects(profileID: current.id) == [], "The first empty directory was not persisted")
+        conversationCache.saveProjects(old, profileID: current.id)
+        await app.restoreProjectsIfNeeded()
+        precondition(app.projects.isEmpty, "Late cached conversations returned after an online empty directory")
+    }
+
+    private func checkNotificationRouting(page: ThreadDetail, profile: String) async {
+        let id = page.thread.id
+        selectedAgentProvider = .codex
+        detail = page
+        searchReturnDetail = page
+        requestMessageJump(threadID: id, messageID: "old", turnID: "earlier", query: "")
+        await openFromSystem(.review(id: "approval", key: "new-key", profileID: "wrong-host"))
+        precondition(pendingApprovals.isEmpty && threadNavigationRequest == nil)
+        await openFromSystem(.review(id: "approval", key: "expired", profileID: profile))
+        precondition(pendingApprovals.count == 1 && pendingMessageJump != nil && threadNavigationRequest == nil)
+        await openFromSystem(.review(id: "approval", key: "new-key", profileID: profile))
+        precondition(threadNavigationRequest?.threadID == id && threadNavigationRequest?.showLatest == true)
+        precondition(pendingMessageJump == nil && !isViewingSearchWindow && pendingApprovals.count == 1)
+        clearThreadNavigationRequest()
+        let target = TaskDestination(profileID: profile, thread: page.thread)!
+        let editor = UUID()
+        beginEditing(editor)
+        await openFromSystem(.task(target))
+        precondition(deferredNavigation != nil && threadNavigationRequest == nil && resolvingTask == nil)
+        endEditing(editor)
+        for _ in 0..<100 where threadNavigationRequest == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        precondition(threadNavigationRequest?.threadID == id && deferredNavigation == nil)
+        clearThreadNavigationRequest()
+        beginEditing(editor)
+        await openFromSystem(.task(target))
+        startNewChat()
+        endEditing(editor)
+        await Task.yield()
+        precondition(selectedThreadID == nil && deferredNavigation == nil && threadNavigationRequest == nil)
     }
 
     private func checkComposerIsolation() {
@@ -2947,14 +3023,22 @@ final class AppViewModel: ObservableObject {
         defer { UserDefaults.standard.removeObject(forKey: queueKey) }
         let recoverPayload = try! JSONSerialization.data(withJSONObject: ["message": "recover text", "files": [["path": "/recovered.png"]]])
         UserDefaults.standard.set(try! JSONEncoder().encode([LocalQueueDraft(id: "recover-local", payload: recoverPayload)]), forKey: queueKey)
+        outbox.draft = "already here"
         outbox.recoverLocalQueueDraft(id: "recover-local")
         outbox.recoverLocalQueueDraft(id: "recover-local")
+        precondition(outbox.draft == "already here\n\nrecover text", "Restoring a draft twice must not duplicate the text")
         precondition(outbox.attachedFiles.map(\.path) == ["/recovered.png"], "Recovering an outbox draft must restore attachments once")
-        UserDefaults.standard.removeObject(forKey: queueKey)
+        let ack = QueuedMessage(id: "recover-local", body: .init(message: "recover text"), status: "completed")
+        outbox.acceptQueue(.init(paused: false, items: [ack], revision: 1), key: queueKey)
+        precondition(outbox.queueItems.isEmpty && UserDefaults.standard.data(forKey: queueKey) == nil)
         let queued = QueuedMessage(id: "queue-1", body: .init(message: "one", collaborationMode: "plan"), status: "pending")
         outbox.acceptQueue(.init(paused: true, items: [queued], revision: 2), key: queueKey)
         outbox.acceptQueue(.init(paused: false, items: [], revision: 1), key: queueKey)
         precondition(outbox.queueItems == [queued] && outbox.queuePaused, "Slow HTTP must not overwrite newer queue events")
+        precondition(UserDefaults.standard.data(forKey: queueKey) == nil, "Reading a queue wrote an empty draft to disk")
+        outbox.draft = String(repeating: "x", count: 100_001)
+        outbox.queueSteerDraft()
+        precondition(outbox.draft.count == 100_001 && outbox.queueItems == [queued] && outbox.localError != nil)
         outbox.collaborationMode = "plan"
         outbox.selectedThreadID = "queue-b"
         outbox.acceptQueue(.init(paused: true, items: [queued], revision: 3), key: queueKey)
@@ -3415,7 +3499,7 @@ final class AppViewModel: ObservableObject {
         connectionMode = .automatic
         authToken = ""
         serverProfiles = []
-        serverOverviews = []
+        serverOverviews = [:]
         if ProcessInfo.processInfo.arguments.contains("--ui-first-connection") {
             isServerReachable = false
             return
@@ -3667,24 +3751,50 @@ final class AppViewModel: ObservableObject {
     }
     #endif
 
+    #if DEBUG
+    private func prepareShareFixture() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        fixtureInboxURL = directory
+        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func add(_ text: String, image: Bool = false, age: TimeInterval) -> SharedItem {
+            let id = UUID().uuidString
+            let item = SharedItem(id: id, text: text, imageName: image ? "\(id).jpg" : nil, createdAt: Date().addingTimeInterval(-age))
+            try! JSONEncoder().encode(item).write(to: directory.appendingPathComponent("\(id).json"))
+            return item
+        }
+        _ = add("检查下载进度", age: 120)
+        if ProcessInfo.processInfo.arguments.contains("--ui-share-stack") {
+            _ = add("缺少照片", image: true, age: 60)
+            let photo = add("地铁线路图", image: true, age: 1)
+            let bytes = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 100)).jpegData(withCompressionQuality: 0.9) { context in
+                UIColor.systemGroupedBackground.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 240, height: 100))
+                UIColor.systemTeal.setFill()
+                context.fill(CGRect(x: 30, y: 46, width: 180, height: 8))
+                for x in [30, 90, 150, 210] { context.cgContext.fillEllipse(in: CGRect(x: x - 10, y: 40, width: 20, height: 20)) }
+            }
+            try! bytes.write(to: directory.appendingPathComponent(photo.imageName!))
+        }
+        loadSharedInbox()
+    }
+    #endif
+
     func start() async {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-cache-regression") { await runCacheRegression(); return }
         if ProcessInfo.processInfo.arguments.contains("--ui-fixture") { await loadUIFixture(); return }
         if ProcessInfo.processInfo.arguments.contains("--ui-live-history") {
-            guard !started else { return }
+            guard !started, let host = activeServerProfile else { return }
             started = true
-            let host = ServerProfile(name: "Mac", lanURL: "http://127.0.0.1:18089", tailscaleURL: "",
-                                     token: "", connectionMode: .lan)
-            serverProfiles = [host]
-            bindProfile(host)
             selectedAgentProvider = .codex
             modelsLoaded = true
             chatDetails = ChatDetailPreferences()
-            streamsStarted = true
-            startHealthMonitor()
-            connectGlobalStream()
-            await refresh()
+            if ProcessInfo.processInfo.arguments.contains("--ui-share-inbox") {
+                serverProfiles.append(ServerProfile(name: "Studio", lanURL: host.lanURL, tailscaleURL: "",
+                                                    token: "", connectionMode: .lan))
+                prepareShareFixture()
+            }
+            await startProfileConnection()
             if ProcessInfo.processInfo.arguments.contains("--ui-widget-tap"),
                let destination = TaskDestination(profileID: host.id, thread: currentWork.preferred) {
                 _ = widgetLinks.url(for: destination, identifier: UUID(uuidString: "B8EE9091-A59C-4B4F-940D-3F40A9DE657B")!)
@@ -3785,8 +3895,11 @@ final class AppViewModel: ObservableObject {
     }
 
     private func resetProfileSession() {
+        overviewGeneration += 1
+        serverOverviews.removeAll()
         taskSyncTime = nil
         resolvingTask = nil
+        deferredNavigation = nil
         syncDiagnostics.reset()
         checkpointConversation()
         selectDraft(profileID: nil, target: nil)
@@ -3844,7 +3957,13 @@ final class AppViewModel: ObservableObject {
     }
 
     private func startProfileConnection() async {
-        guard activeServerProfile != nil, !Self.usingLocalFixtures else { return }
+        guard activeServerProfile != nil else { return }
+        #if DEBUG
+        if Self.usingLocalFixtures {
+            guard ProcessInfo.processInfo.arguments.contains("--ui-live-history"),
+                  serverURL == "http://127.0.0.1:18089", authToken.isEmpty else { return }
+        }
+        #endif
         streamsStarted = true
         startHealthMonitor()
         connectGlobalStream()
@@ -3926,12 +4045,52 @@ final class AppViewModel: ObservableObject {
         await startProfileConnection()
     }
 
-    func loadSharedInbox() {
-        pendingShares = CloudexShared.pendingItems()
+    private var shareFolder: URL? {
+        #if DEBUG
+        if Self.usingLocalFixtures { return fixtureInboxURL }
+        #endif
+        return CloudexShared.inboxURL
     }
 
-    func acceptSharedItem(_ item: SharedItem, thread: CloudexThread, project: CloudexProject,
+    func loadSharedInbox() {
+        guard !isReadOnlyViewer, let folder = shareFolder else { return }
+        inboxRevision += 1
+        let revision = inboxRevision
+        Task { [weak self] in
+            let items = await Task.detached(priority: .userInitiated) { CloudexShared.pendingItems(in: folder) }.value
+            guard let self, revision == self.inboxRevision, items != self.pendingShares else { return }
+            self.pendingShares = items
+        }
+    }
+
+    struct SharedPhoto {
+        let itemID: String
+        let data: Data
+        let preview: CGImage
+    }
+
+    func previewSharedPhoto(_ item: SharedItem) async -> SharedPhoto? {
+        guard pendingShares.contains(item), let folder = shareFolder else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = CloudexShared.imageData(for: item, in: folder),
+                  let preview = CloudexPhoto.preview(data) else { return nil }
+            return SharedPhoto(itemID: item.id, data: data, preview: preview)
+        }.value
+    }
+
+    func discardShare(_ item: SharedItem) async -> Bool {
+        guard !isReadOnlyViewer, pendingShares.contains(item), let folder = shareFolder else { return false }
+        let removed = await Task.detached(priority: .userInitiated) { CloudexShared.remove(item, from: folder) }.value
+        guard removed else { return false }
+        inboxRevision += 1
+        pendingShares.removeAll { $0 == item }
+        loadSharedInbox()
+        return true
+    }
+
+    func acceptSharedItem(_ item: SharedItem, photo: SharedPhoto?, thread: CloudexThread, project: CloudexProject,
                           profile: ServerProfile) async -> Bool {
+        guard item.imageName == nil ? photo == nil : photo?.itemID == item.id else { return false }
         guard !isReadOnlyViewer, pendingShares.contains(item), !thread.isSubagent,
               thread.canAcceptDirectInput != false, project.threads.contains(where: { $0.id == thread.id }),
               serverProfiles.contains(where: { $0.id == profile.id && $0.token == profile.token
@@ -3939,26 +4098,27 @@ final class AppViewModel: ObservableObject {
         if selectedServerProfileID != profile.id { await switchToServerProfile(profile) }
         guard selectedServerProfileID == profile.id, !Task.isCancelled,
               let target = projects.first(where: { $0.id == project.id && $0.cwd == project.cwd })?.threads.first(where: { $0.id == thread.id }),
-              !target.isSubagent, target.canAcceptDirectInput != false else { return false }
+              target.agentProvider == thread.agentProvider, !target.isSubagent, target.canAcceptDirectInput != false else { return false }
         let generation = connectionGeneration
         let expectedOpen = threadOpenGeneration + 1
         func stillTargeted() -> Bool {
             !Task.isCancelled && connectionGeneration == generation && selectedServerProfileID == profile.id
                 && selectedThreadID == thread.id && threadOpenGeneration == expectedOpen && !isReadOnlyConversation
         }
+        // From here even an upload failure leaves the editor bound to the target.
+        clearMessageJumpRequest()
+        threadNavigationRequest = ThreadNavigationRequest(threadID: target.id, showLatest: true)
         await openThread(target, projectCWD: project.isNoProjectLike ? nil : project.cwd)
         guard stillTargeted(), conversationLoadState == .ready, detail?.thread.id == target.id else { return false }
-        if let imageName = item.imageName {
-            guard let data = CloudexShared.imageData(for: item), !data.isEmpty else {
-                status = cloudexLocalized("无法读取分享的图片：%@", imageName)
-                return false
-            }
-            guard await attachPhoneImage(data), stillTargeted() else { return false }
+        // Upload exactly the file the user saw, even if the inbox changed meanwhile.
+        if let photo {
+            guard await attachPhoneImage(photo.data), stillTargeted() else { return false }
         }
         let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty { draft += (draft.isEmpty ? "" : "\n\n") + text }
-        CloudexShared.remove(item)
-        loadSharedInbox()
+        if !(await discardShare(item)), stillTargeted() {
+            status = cloudexLocalized("已加入草稿，但未能移除待分享内容。")
+        }
         return true
     }
 
@@ -4066,7 +4226,6 @@ final class AppViewModel: ObservableObject {
         healthTask = Task { [weak self] in
             // Learn the host's actions immediately without blocking the first history page.
             await self?.refreshServerReachability(initial: true)
-            var tick = 0
             while !Task.isCancelled {
                 // The initial refresh already loads projects and requests.
                 try? await Task.sleep(for: .seconds(5))
@@ -4078,37 +4237,49 @@ final class AppViewModel: ObservableObject {
                     Task { await lease.renew(using: client) }
                 }
                 await self.refreshServerReachability()
-                guard !Task.isCancelled else { return }
-                if !self.isReadOnlyViewer, tick.isMultiple(of: 3), !self.serverProfiles.isEmpty {
-                    Task { await self.refreshServerOverviews() }
-                }
-                tick += 1
             }
         }
     }
 
-    func refreshServerOverviews(force: Bool = false) async {
+    func serverOverview(for id: String) -> ServerOverview? {
+        guard id == selectedServerProfileID else { return serverOverviews[id] }
+        if !isConnected && isRefreshing { return nil }
+        return ServerOverview(id: id, isOnline: isConnected, work: currentWork, projects: projects)
+    }
+
+    // Only the overview and the share destination picker need other hosts.
+    // Their SwiftUI task owns the reads and cancels them when dismissed.
+    func monitorOtherHosts() async {
+        guard !isReadOnlyViewer, serverProfiles.contains(where: { $0.id != selectedServerProfileID }) else { return }
+        while !Task.isCancelled {
+            await refreshOtherHosts()
+            try? await Task.sleep(for: .seconds(15))
+        }
+    }
+
+    func refreshServerOverviews() async {
+        async let others: Void = refreshOtherHosts()
+        await refresh(synchronizeConversation: false)
+        await others
+    }
+
+    private func refreshOtherHosts() async {
         overviewGeneration += 1
         let generation = overviewGeneration
-        let profiles = serverProfiles
-        let current = !force && isConnected ? selectedServerProfileID : nil
-        let latest = await withTaskGroup(of: (Int, ServerOverview).self) { group in
-            var results: [(Int, ServerOverview)] = []
-            for (index, profile) in profiles.enumerated() {
-                if profile.id == current {
-                    results.append((index, ServerOverview(id: profile.id, isOnline: true, work: currentWork, projects: projects)))
-                } else {
-                    group.addTask { (index, await Self.fetchServerOverview(profile)) }
-                }
+        let session = readSession
+        await withTaskGroup(of: ServerOverview.self) { group in
+            for profile in serverProfiles where profile.id != selectedServerProfileID {
+                group.addTask { await Self.fetchServerOverview(profile, session: session) }
             }
-            for await result in group { results.append(result) }
-            return results.sorted { $0.0 < $1.0 }.map(\.1)
+            // A sleeping laptop must not delay other hosts' results.
+            for await result in group {
+                guard !Task.isCancelled, generation == overviewGeneration else { group.cancelAll(); return }
+                if serverOverviews[result.id] != result { serverOverviews[result.id] = result }
+            }
         }
-        guard !Task.isCancelled, generation == overviewGeneration else { return }
-        if serverOverviews != latest { serverOverviews = latest }
     }
 
-    private static func fetchServerOverview(_ profile: ServerProfile) async -> ServerOverview {
+    private static func fetchServerOverview(_ profile: ServerProfile, session: URLSession) async -> ServerOverview {
         let candidates: [String]
         switch profile.connectionMode {
         case .automatic: candidates = [profile.lanURL, profile.tailscaleURL]
@@ -4121,10 +4292,13 @@ final class AppViewModel: ObservableObject {
             .trimmingCharacters(in: CharacterSet(charactersIn: "/")) }.filter { !$0.isEmpty }
         do {
             let (remote, projects): (APIClient, ProjectsResponse) = try await APIClient.getFirstAvailable(
-                "/api/projects", servers: servers, token: profile.token)
-            let approvals: ApprovalsResponse? = try? await remote.get("/api/approvals", timeout: 3)
+                "/api/projects", servers: servers, token: profile.token, session: session)
+            async let approvals: ApprovalsResponse? = try? remote.get("/api/approvals", timeout: 3)
+            async let inputs: InputsResponse? = try? remote.get("/api/inputs", timeout: 3)
             let projectData = projects.data
-            let requests = Set(approvals?.data.compactMap(\.threadId) ?? [])
+            let reviewIDs = await approvals?.data.compactMap(\.threadId) ?? []
+            let inputIDs = await inputs?.data.compactMap(\.threadId) ?? []
+            let requests = Set(reviewIDs + inputIDs)
             return ServerOverview(id: profile.id, isOnline: true,
                 work: CurrentWork(projects: projectData, requests: requests, selected: nil), projects: projectData)
         } catch { return offline }
@@ -4990,6 +5164,10 @@ final class AppViewModel: ObservableObject {
         if planUnavailable {
             localError = cloudexLocalized("此主机尚未确认支持计划模式，请刷新模式列表"); return
         }
+        guard draft.utf16.count <= 100_000 else {
+            localError = cloudexLocalized("消息太长，请缩短后再加入队列。")
+            return
+        }
         let id = UUID().uuidString
         var body: [String: Any] = ["id": id, "message": prompt.isEmpty ? cloudexLocalized("请查看附件") : draft,
                                    "files": attachedFiles.map { ["path": $0.path] }]
@@ -5020,15 +5198,24 @@ final class AppViewModel: ObservableObject {
             guard revision >= queueRevision else { return }
             queueRevision = revision
         }
-        let acknowledged = Set(snapshot.items.map(\.id))
-        let drafts = localQueueDrafts(key).filter { !acknowledged.contains($0.id) }
-        UserDefaults.standard.set(try? JSONEncoder().encode(drafts), forKey: key)
-        queueItems = snapshot.items.filter { !["completed", "cancelled"].contains($0.status) }
-        queueItems += drafts.compactMap { item in
+        let drafts = acknowledgeDrafts(key: key, ids: Set(snapshot.items.map(\.id)))
+        var visible = snapshot.items.filter { !["completed", "cancelled"].contains($0.status) }
+        visible += drafts.compactMap { item in
             guard let body = try? JSONDecoder().decode(QueuedMessage.Body.self, from: item.payload) else { return nil }
             return QueuedMessage(id: item.id, body: body, status: "uploading")
         }
-        queuePaused = snapshot.paused
+        if queueItems != visible { queueItems = visible }
+        if queuePaused != snapshot.paused { queuePaused = snapshot.paused }
+    }
+    @discardableResult
+    private func acknowledgeDrafts(key: String, ids: Set<String>) -> [LocalQueueDraft] {
+        let existing = localQueueDrafts(key)
+        let remaining = existing.filter { !ids.contains($0.id) }
+        if existing.count != remaining.count {
+            if remaining.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+            else if let data = try? JSONEncoder().encode(remaining) { UserDefaults.standard.set(data, forKey: key) }
+        }
+        return remaining
     }
     func loadMessageQueue() async {
         guard !isReadOnlyConversation else { return }
@@ -5059,8 +5246,7 @@ final class AppViewModel: ObservableObject {
             guard let body = (try? JSONSerialization.jsonObject(with: item.payload)) as? [String: Any] else { return }
             do {
                 let snapshot: MessageQueueSnapshot = try await sourceClient.post(sourceClient.threadPath(threadID, action: "queue"), json: body)
-                let drafts = localQueueDrafts(key).filter { $0.id != item.id }
-                UserDefaults.standard.set(try? JSONEncoder().encode(drafts), forKey: key)
+                acknowledgeDrafts(key: key, ids: [item.id])
                 acceptQueue(snapshot, key: key)
                 if key == queueStorageKey { queueError = nil }
             } catch {
@@ -5069,18 +5255,30 @@ final class AppViewModel: ObservableObject {
             }
         }
     }
-    func changeQueue(_ action: String, id: String? = nil, message: String? = nil) async {
-        guard !isReadOnlyConversation else { return }
+    @discardableResult
+    func changeQueue(_ action: String, id: String? = nil, message: String? = nil) async -> Result<Void, Error> {
+        guard !Task.isCancelled, !isReadOnlyConversation, let threadID = selectedThreadID else {
+            return .failure(CancellationError())
+        }
+        let generation = threadOpenGeneration
         let key = queueStorageKey
-        guard let threadID = selectedThreadID else { return }
+        var isCurrent: Bool { generation == threadOpenGeneration && key == queueStorageKey && !isReadOnlyConversation }
         var body: [String: Any] = ["action": action]
         if let id { body["id"] = id }
         if let message { body["message"] = message }
         do {
             let snapshot: MessageQueueSnapshot = try await client.post(client.threadPath(threadID, action: "queue"), json: body)
+            guard isCurrent, !Task.isCancelled else { return .failure(CancellationError()) }
+            if action == "edit", !snapshot.items.contains(where: { $0.id == id && $0.body.message == message }) {
+                throw APIClientError.invalidResponse
+            }
             acceptQueue(snapshot, key: key)
-            if key == queueStorageKey { queueError = nil }
-        } catch { if key == queueStorageKey { queueError = error.localizedDescription } }
+            queueError = nil
+            return .success(())
+        } catch {
+            if action != "edit", isCurrent, !Task.isCancelled { queueError = error.localizedDescription }
+            return .failure(error)
+        }
     }
 
     func cancelLocalQueueDraft(id: String) async {
@@ -5099,7 +5297,10 @@ final class AppViewModel: ObservableObject {
         guard !queueUploads.contains(key), let item = localQueueDrafts(key).first(where: { $0.id == id }),
               let body = (try? JSONSerialization.jsonObject(with: item.payload)) as? [String: Any] else { return }
         // Restore for inspection only; the server may have accepted a timed-out enqueue.
-        draft = [draft, body["message"] as? String ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        if let message = body["message"] as? String, !message.isEmpty,
+           draft != message && !draft.hasSuffix("\n\n" + message) {
+            draft += (draft.isEmpty ? "" : "\n\n") + message
+        }
         for file in body["files"] as? [[String: Any]] ?? [] {
             guard let path = file["path"] as? String, !attachedFiles.contains(where: { $0.path == path }) else { continue }
             attachedFiles.append(RemoteFileEntry(name: (path as NSString).lastPathComponent, path: path, type: "file",
@@ -5161,7 +5362,10 @@ final class AppViewModel: ObservableObject {
     private enum PromptSource { case composer, command, pendingSteer }
 
     private func endWriting(_ requestID: UUID) {
-        if sendingRequestID == requestID { sendingRequestID = nil }
+        if sendingRequestID == requestID {
+            sendingRequestID = nil
+            resumeDeferredNavigation()
+        }
     }
 
     private var planUnavailable: Bool {
@@ -5854,6 +6058,10 @@ final class AppViewModel: ObservableObject {
 
     func attachPhoneImage(_ data: Data) async -> Bool {
         guard !isReadOnlyConversation else { return false }
+        guard data.count <= CloudexPhoto.maximumBytes else {
+            status = cloudexLocalized("图片超过 10 MB")
+            return false
+        }
         let generation = connectionGeneration
         let open = threadOpenGeneration
         let uploadClient = client
@@ -6059,58 +6267,93 @@ final class AppViewModel: ObservableObject {
         return nil
     }
 
-    func handleApprovalNotification(id: String, requestKey: String, decision: ApprovalDecision?) async {
-        guard await loadProfilesIfNeeded(), activeServerProfile != nil else { return }
+    private var activeEditors = Set<UUID>()
+    private var deferredNavigation: (route: ConversationRoute, generation: Int, threadID: String?)?
+
+    func beginEditing(_ id: UUID) { activeEditors.insert(id) }
+
+    func endEditing(_ id: UUID) {
+        activeEditors.remove(id)
+        resumeDeferredNavigation()
+    }
+
+    private func resumeDeferredNavigation() {
+        guard activeEditors.isEmpty, !isBusy, let request = deferredNavigation else { return }
+        deferredNavigation = nil
         let generation = connectionGeneration
-        let revision = approvalEventRevision
-        let opening = threadOpenGeneration
-        // A notification can outlive a proxy, a host switch or the request.
-        // A tap only navigates. A quick decision must match a fresh request.
-        guard let response: ApprovalsResponse = try? await routedGet("/api/approvals"),
-              generation == connectionGeneration else { return }
-        if revision == approvalEventRevision {
-            approvalEventRevision += 1
-            pendingApprovals = response.data
-        }
-        guard let approval = response.data.first(where: { $0.id == id && $0.requestKey == requestKey }),
-              pendingApprovals.contains(approval) else { return }
-        if let decision {
-            await respondToApproval(approval, decision: decision, fromNotification: true)
-            return
-        }
-        var destination = approvalDestination(for: approval, in: projects)
-        let projectRevision = projectEventRevision
-        if destination == nil, let response: ProjectsResponse = try? await routedGet("/api/projects") {
-            destination = approvalDestination(for: approval, in: projectRevision == projectEventRevision ? response.data : projects)
-        }
-        guard generation == connectionGeneration, opening == threadOpenGeneration, !isBusy,
-              pendingApprovals.contains(approval), let (root, cwd) = destination else { return }
-        threadNavigationRequest = ThreadNavigationRequest(threadID: root.id, showLatest: true)
-        if selectedThreadID != root.id {
-            await openThread(root, projectCWD: cwd)
+        Task { [weak self] in
+            guard let self, self.connectionGeneration == generation,
+                  self.threadOpenGeneration == request.generation, self.selectedThreadID == request.threadID,
+                  self.resolvingTask == nil, self.threadNavigationRequest == nil else { return }
+            await self.openFromSystem(request.route)
         }
     }
 
-    func openTask(_ target: TaskDestination) async {
-        guard !isReadOnlyViewer, !isBusy else { return }
+    private func deferIfEditing(_ route: ConversationRoute) -> Bool {
+        guard isBusy || !activeEditors.isEmpty else { return false }
+        deferredNavigation = (route, threadOpenGeneration, selectedThreadID)
+        return true
+    }
+
+    private func freshApproval(id: String, key: String) async -> ApprovalRequest? {
+        // A different request can be replayed by SSE during a cold start.
+        // Recheck the list once if the two snapshots disagree. Never retry a decision.
+        for _ in 0..<2 {
+            let revision = approvalEventRevision
+            guard let response: ApprovalsResponse = try? await routedGet("/api/approvals") else { return nil }
+            if revision == approvalEventRevision {
+                approvalEventRevision += 1
+                pendingApprovals = response.data
+                return response.data.first { $0.id == id && $0.requestKey == key }
+            }
+            guard let approval = response.data.first(where: { $0.id == id && $0.requestKey == key }) else { return nil }
+            if pendingApprovals.contains(approval) { return approval }
+        }
+        return nil
+    }
+
+    // Only an explicit authenticated notification action enters this path.
+    func handleApprovalDecision(id: String, key: String, profileID: String?, decision: ApprovalDecision) async {
+        guard !isReadOnlyViewer, await loadProfilesIfNeeded(), let profile = activeServerProfile,
+              profileID == nil || profileID == profile.id,
+              let approval = await freshApproval(id: id, key: key) else { return }
+        await respondToApproval(approval, decision: decision, fromNotification: true)
+    }
+
+    func openFromSystem(_ route: ConversationRoute) async {
+        guard !isReadOnlyViewer else { return }
         let token = UUID()
         resolvingTask = token
         defer { if resolvingTask == token { resolvingTask = nil } }
         let opening = threadOpenGeneration
-        guard await loadProfilesIfNeeded(), activeServerProfile?.id == target.profileID,
+        guard !deferIfEditing(route), await loadProfilesIfNeeded(), let profile = activeServerProfile,
+              route.profileID == nil || route.profileID == profile.id,
               resolvingTask == token, opening == threadOpenGeneration else { return }
         let generation = connectionGeneration
+        var pendingReview: ApprovalRequest?
+        if case let .review(id, key, _) = route {
+            guard let approval = await freshApproval(id: id, key: key), resolvingTask == token else { return }
+            pendingReview = approval
+        }
         let revision = projectEventRevision
         // A cached row can outlive an archive or a change of account. Use a
         // fresh directory, or the newer push that arrived while reading it.
         guard let response: ProjectsResponse = try? await routedGet("/api/projects"),
               generation == connectionGeneration, opening == threadOpenGeneration,
-              resolvingTask == token, !Task.isCancelled, !isBusy else { return }
+              resolvingTask == token, !Task.isCancelled, !deferIfEditing(route) else { return }
         let current = revision == projectEventRevision ? response.data : projects
-        guard let (root, cwd) = target.resolve(on: selectedServerProfileID, in: current) else { return }
+        let destination: (CloudexThread, String?)?
+        switch route {
+        case .review:
+            guard let pendingReview, pendingApprovals.contains(pendingReview) else { return }
+            destination = approvalDestination(for: pendingReview, in: current)
+        case .task(let target):
+            destination = target.resolve(on: selectedServerProfileID, in: current)
+        }
+        guard let (root, cwd) = destination else { return }
         clearMessageJumpRequest()
         threadNavigationRequest = ThreadNavigationRequest(threadID: root.id, showLatest: true)
-        if selectedThreadID != root.id || selectedAgentProvider != target.provider {
+        if selectedThreadID != root.id || selectedAgentProvider != root.agentProvider {
             await openThread(root, projectCWD: cwd)
         } else {
             await restoreLatestWindow()
@@ -6118,10 +6361,11 @@ final class AppViewModel: ObservableObject {
     }
 
     private func applyProjects(_ value: [CloudexProject]) {
+        let firstSnapshot = taskSyncTime == nil
         taskSyncTime = Date()
         scheduleTaskSnapshot()
-        if projects == value { return }
-        projects = value
+        if projects != value { projects = value }
+        else if !firstSnapshot { return }
         if !isReadOnlyViewer {
             conversationCache.saveProjects(value, profileID: selectedServerProfileID ?? "default")
         }
@@ -6286,7 +6530,7 @@ final class AppViewModel: ObservableObject {
             guard !isReadOnlyViewer else { return }
             // Auto-review is performed by Codex. A request reaching the
             // phone still needs a human decision, even after a mode change.
-            CloudexAppDelegate.notifications.scheduleApproval(approval)
+            CloudexAppDelegate.notifications.scheduleApproval(approval, profileID: selectedServerProfileID)
             status = cloudexLocalized("Codex 正在等待审批")
             return
         }

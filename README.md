@@ -26,6 +26,7 @@ Cloudex connects your iPhone or iPad to the coding agents on your computer. Open
 - **Send with context.** Choose from the host's models, reasoning levels, supported speeds and modes. Check the active task before steering or stopping it. Queue follow-ups while the agent works.
 - **Revise a question.** Tap the pencil on an eligible Codex message, edit the text and keep or remove attachments. Sending creates a branch at that point. The original conversation and its draft stay intact. When the original is still listed, you can return to it from the branch. If delivery is uncertain, check history before sending again.
 - **Review changes.** Browse project files, previews and Git changes. Attach a file or photo, dictate a draft, or share content from another app.
+- **Switch computers.** During a conversation, Cloudex stays subscribed to the selected host. It checks other hosts when you open the host list or choose a share destination. Each result appears as it arrives.
 - **Check progress at a glance.** The widget counts main conversations, including work in their subagents. Pending requests take priority. Tap a task in the widget or a result notification to reopen the current host’s main conversation. In Settings, Sync Status shows the route, the last host check, event subscriptions, Codex control and the history source separately.
 
 ## Start the controller

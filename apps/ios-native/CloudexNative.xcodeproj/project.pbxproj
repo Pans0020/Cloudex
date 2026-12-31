@@ -9,6 +9,8 @@
 /* Begin PBXBuildFile section */
 		A60000000000000000000001 /* ConversationInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000001 /* ConversationInfo.swift */; };
 		A60000000000000000000002 /* TaskNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000002 /* TaskNavigation.swift */; };
+		A60000000000000000000003 /* CloudexPhoto.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000003 /* CloudexPhoto.swift */; };
+		A60000000000000000000004 /* CloudexPhoto.swift in Share Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000003 /* CloudexPhoto.swift */; };
 		A50000000000000000000001 = {isa = PBXBuildFile; fileRef = B50000000000000000000001; };
 		A40000000000000000000001 = {isa = PBXBuildFile; fileRef = B40000000000000000000001; };
 		A30000000000000000000001 = {isa = PBXBuildFile; fileRef = B30000000000000000000001; };
@@ -46,13 +48,17 @@
 		A0000000000000000000001D /* CloudexShare.appex in Embed Extensions */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001C /* CloudexShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A0000000000000000000001E /* CloudexWidget.appex in Embed Extensions */ = {isa = PBXBuildFile; fileRef = B00000000000000000000020 /* CloudexWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A00000000000000000000024 /* en.lproj/Localizable.strings in Widget Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000011 /* en.lproj/Localizable.strings */; };
+		A00000000000000000000027 /* en.lproj/Localizable.strings in Share Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000011 /* en.lproj/Localizable.strings */; };
 		A00000000000000000000025 /* zh-Hant.lproj/Localizable.strings in Widget Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000012 /* zh-Hant.lproj/Localizable.strings */; };
+		A00000000000000000000028 /* zh-Hant.lproj/Localizable.strings in Share Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000012 /* zh-Hant.lproj/Localizable.strings */; };
 		A00000000000000000000026 /* ja.lproj/Localizable.strings in Widget Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* ja.lproj/Localizable.strings */; };
+		A00000000000000000000029 /* ja.lproj/Localizable.strings in Share Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* ja.lproj/Localizable.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		B60000000000000000000001 /* ConversationInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationInfo.swift; sourceTree = "<group>"; };
 		B60000000000000000000002 /* TaskNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskNavigation.swift; sourceTree = "<group>"; };
+		B60000000000000000000003 /* CloudexPhoto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudexPhoto.swift; sourceTree = "<group>"; };
 		B50000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilePreview.swift; sourceTree = "<group>"; };
 		B40000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudexTheme.swift; sourceTree = "<group>"; };
 		B30000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChatList.swift; sourceTree = "<group>"; };
@@ -156,6 +162,7 @@
 				B00000000000000000000006 /* ContentView.swift */,
 				B60000000000000000000001 /* ConversationInfo.swift */,
 				B60000000000000000000002 /* TaskNavigation.swift */,
+				B60000000000000000000003 /* CloudexPhoto.swift */,
 				B00000000000000000000007 /* SidebarView.swift */,
 				B00000000000000000000008 /* SettingsView.swift */,
 				B00000000000000000000009 /* RemoteFilePickerView.swift */,
@@ -266,7 +273,11 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		D00000000000000000000007 /* Share Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		D00000000000000000000007 /* Share Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (
+			A00000000000000000000027 /* en.lproj/Localizable.strings in Share Resources */,
+			A00000000000000000000028 /* zh-Hant.lproj/Localizable.strings in Share Resources */,
+			A00000000000000000000029 /* ja.lproj/Localizable.strings in Share Resources */,
+		); runOnlyForDeploymentPostprocessing = 0; };
 		D0000000000000000000000A /* Widget Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (
 			A00000000000000000000024 /* en.lproj/Localizable.strings in Widget Resources */,
 			A00000000000000000000025 /* zh-Hant.lproj/Localizable.strings in Widget Resources */,
@@ -309,6 +320,7 @@
 				A00000000000000000000006 /* ContentView.swift in Sources */,
 				A60000000000000000000001 /* ConversationInfo.swift in Sources */,
 				A60000000000000000000002 /* TaskNavigation.swift in Sources */,
+				A60000000000000000000003 /* CloudexPhoto.swift in Sources */,
 				A00000000000000000000007 /* SidebarView.swift in Sources */,
 				A00000000000000000000008 /* SettingsView.swift in Sources */,
 				A00000000000000000000009 /* RemoteFilePickerView.swift in Sources */,
@@ -320,7 +332,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		D00000000000000000000005 /* Share Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000019 /* ShareViewController.swift in Sources */, A0000000000000000000001A /* SharedInbox.swift in Share Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		D00000000000000000000005 /* Share Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000019 /* ShareViewController.swift in Sources */, A0000000000000000000001A /* SharedInbox.swift in Share Sources */, A60000000000000000000004 /* CloudexPhoto.swift in Share Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 		D00000000000000000000008 /* Widget Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000001B /* CloudexCurrentTaskWidget.swift in Sources */, A0000000000000000000001C /* SharedInbox.swift in Widget Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 

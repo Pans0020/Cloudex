@@ -4,59 +4,79 @@ import UniformTypeIdentifiers
 final class ShareViewController: UIViewController {
     private let statusLabel = UILabel()
     private let doneButton = UIButton(type: .system)
+    private let progress = UIActivityIndicatorView(style: .medium)
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        statusLabel.text = "正在添加到 Cloudex…"
+        statusLabel.text = String(localized: "正在添加到 Cloudex…")
+        statusLabel.font = .preferredFont(forTextStyle: .body)
+        statusLabel.adjustsFontForContentSizeCategory = true
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
-        doneButton.setTitle("完成", for: .normal)
+        doneButton.setTitle(String(localized: "完成"), for: .normal)
+        doneButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
+        doneButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        let buttonHeight = doneButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        buttonHeight.priority = .defaultHigh
+        buttonHeight.isActive = true
         doneButton.addTarget(self, action: #selector(finish), for: .touchUpInside)
         doneButton.isHidden = true
-        let stack = UIStackView(arrangedSubviews: [statusLabel, doneButton])
+        progress.startAnimating()
+        let stack = UIStackView(arrangedSubviews: [progress, statusLabel, doneButton])
         stack.axis = .vertical
         stack.spacing = 20
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            stack.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24),
+            stack.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
+            stack.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
         ])
         Task { await saveSharedContent() }
     }
 
     private func saveSharedContent() async {
         guard let inboxURL = CloudexShared.inboxURL else {
-            showResult("共享容器不可用，请检查 Cloudex 签名配置")
+            showResult(String(localized: "共享容器不可用，请检查 Cloudex 签名配置"))
             return
         }
-        let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
+        let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
         var texts: [String] = []
+        func appendText(_ raw: String?) {
+            guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+                  text.prefix(5).lowercased() != "file:", !texts.contains(text) else { return }
+            texts.append(text)
+        }
         var imageData: Data?
-        for provider in providers {
-            if imageData == nil, provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
-               let raw = await loadData(provider, type: UTType.image.identifier),
-               let image = UIImage(data: raw) {
-                imageData = image.jpegData(compressionQuality: 0.82)
-            }
-            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
-               let value = await loadItem(provider, type: UTType.url.identifier) {
-                if let url = value as? URL { texts.append(url.absoluteString) }
-                else if let text = value as? String { texts.append(text) }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
-                      let value = await loadItem(provider, type: UTType.plainText.identifier) as? String {
-                texts.append(value)
+        for item in items {
+            appendText(item.attributedContentText?.string)
+            for provider in item.attachments ?? [] {
+                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                    guard imageData == nil else {
+                        showResult(String(localized: "每次只能分享一张图片。"))
+                        return
+                    }
+                    guard let jpeg = await loadPhoto(provider) else {
+                        showResult(String(localized: "无法读取图片，本次分享未保存。"))
+                        return
+                    }
+                    guard jpeg.count <= CloudexPhoto.maximumBytes else {
+                        showResult(String(localized: "图片超过 10 MB"))
+                        return
+                    }
+                    imageData = jpeg
+                }
+                // A file URL also conforms to public.url. It is never the user's caption.
+                if let value = await loadText(provider, type: .url) {
+                    if let url = URL(string: value), url.scheme != nil, !url.isFileURL { appendText(value) }
+                } else if !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                    appendText(await loadText(provider, type: .plainText))
+                }
             }
         }
         guard !texts.isEmpty || imageData != nil else {
-            showResult("没有可分享的图片、网址或文字")
-            return
-        }
-        guard imageData?.count ?? 0 <= 10 * 1024 * 1024 else {
-            showResult("图片超过 10 MB")
+            showResult(String(localized: "没有可分享的图片、网址或文字"))
             return
         }
         let id = UUID().uuidString
@@ -64,36 +84,61 @@ final class ShareViewController: UIViewController {
         let item = SharedItem(id: id, text: texts.joined(separator: "\n"),
                               imageName: imageName, createdAt: Date())
         do {
-            try FileManager.default.createDirectory(at: inboxURL, withIntermediateDirectories: true)
-            if let imageData, let imageName {
-                try imageData.write(to: inboxURL.appendingPathComponent(imageName), options: .atomic)
-            }
-            try JSONEncoder().encode(item).write(to: inboxURL.appendingPathComponent("\(id).json"), options: .atomic)
-            showResult("已添加，打开 Cloudex 选择主机和会话")
+            try await Task.detached(priority: .userInitiated) { [imageData] in
+                let metadata = try JSONEncoder().encode(item)
+                let file = imageName.map { inboxURL.appendingPathComponent($0) }
+                try FileManager.default.createDirectory(at: inboxURL, withIntermediateDirectories: true)
+                if let imageData, let file { try imageData.write(to: file, options: .atomic) }
+                do {
+                    try metadata.write(to: inboxURL.appendingPathComponent("\(id).json"), options: .atomic)
+                } catch {
+                    if let file { try? FileManager.default.removeItem(at: file) }
+                    throw error
+                }
+            }.value
+            showResult(String(localized: "已添加，打开 Cloudex 选择主机和会话"))
         } catch {
-            showResult("保存失败：\(error.localizedDescription)")
+            showResult(String(format: NSLocalizedString("保存失败：%@", comment: ""), error.localizedDescription))
         }
     }
 
-    private func loadData(_ provider: NSItemProvider, type: String) async -> Data? {
-        await withCheckedContinuation { continuation in
+    private func loadPhoto(_ provider: NSItemProvider) async -> Data? {
+        let type = provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true }
+            ?? UTType.image.identifier
+        let result: (fileProvided: Bool, jpeg: Data?) = await withCheckedContinuation { continuation in
+            _ = provider.loadFileRepresentation(forTypeIdentifier: type) { file, _ in
+                // NSItemProvider removes its temporary file as soon as this callback returns.
+                continuation.resume(returning: (file != nil, file.flatMap { CloudexPhoto.jpeg(from: $0) }))
+            }
+        }
+        if result.fileProvided { return result.jpeg }
+        return await withCheckedContinuation { continuation in
             _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
-                continuation.resume(returning: data)
+                continuation.resume(returning: data.flatMap { CloudexPhoto.jpeg(from: $0) })
             }
         }
     }
 
-    private func loadItem(_ provider: NSItemProvider, type: String) async -> NSSecureCoding? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: type, options: nil) { item, _ in
-                continuation.resume(returning: item)
+    private func loadText(_ provider: NSItemProvider, type: UTType) async -> String? {
+        guard provider.hasItemConformingToTypeIdentifier(type.identifier) else { return nil }
+        return await withCheckedContinuation { continuation in
+            if type == .url {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    continuation.resume(returning: url?.absoluteString)
+                }
+            } else {
+                _ = provider.loadObject(ofClass: String.self) { text, _ in
+                    continuation.resume(returning: text)
+                }
             }
         }
     }
 
     private func showResult(_ message: String) {
+        progress.stopAnimating()
         statusLabel.text = message
         doneButton.isHidden = false
+        UIAccessibility.post(notification: .announcement, argument: message)
     }
 
     @objc private func finish() {
