@@ -10,7 +10,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { config, validateProviderCommands } from "./config.js";
 import { CodexClient, CodexError } from "./codex-client.js";
-import { turnWindow } from "./codex-history-index.js";
+import { clearIndexedHistory, turnWindow } from "./codex-history-index.js";
 import { codexPages, loadNativeItems, readNativeThread } from "./codex-pages.js";
 import { isHiddenAgentMessage, nativeItem } from "./codex-items.js";
 import { clearMobileHistory, mobileHistoryPage } from "./mobile-history.js";
@@ -628,6 +628,7 @@ function publish(message) {
   if (threadId && ["turn/started", "turn/completed", "turn/failed", "turn/interrupted", "turn/cancelled", "turn/canceled", "thread/status/changed"].includes(message.method)) apiAgentStatusCache.delete(threadId);
   if (message.method === "account/updated") {
     resetSubagentCache();
+    clearIndexedHistory();
     clearMobileHistory();
     eventHistory.clear();
     latestProjectSnapshot = null;

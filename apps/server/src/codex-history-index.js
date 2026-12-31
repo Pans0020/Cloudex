@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs";
+import { hash } from "node:crypto";
 import { config } from "./config.js";
 import { recordAgentStates } from "./thread-hierarchy.js";
 
@@ -63,6 +64,28 @@ export function indexedSessions(threadId, segmentIds) {
 
 // Only visible parents need activity lookups. Keep statuses, never tool messages.
 const parentStates = new Map();
+const activeTurns = new Map();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+export function clearIndexedHistory() {
+  parentStates.clear();
+  activeTurns.clear();
+}
+
+// Keep only normalized items from two active turns, never raw command output.
+// Even an existing row may change or become hidden while a task is running.
+function activeItem(row, normalize, previous, next) {
+  const start = row.started_at_ms ?? row.created_at_ms ?? row.completed_at_ms;
+  const end = row.completed_at_ms;
+  next.bytes += 256 + row.json.byteLength;
+  if (next.bytes > 16 * 1024 * 1024) return normalize(JSON.parse(decoder.decode(row.json)), start, end);
+  const key = hash("sha256", row.json, "base64") + ":" + start + ":" + end;
+  const cached = previous?.items[next.items.length];
+  const item = cached?.key === key ? cached.item : normalize(JSON.parse(decoder.decode(row.json)), start, end);
+  next.items.push({ key, item });
+  return item;
+}
+
 export function addIndexedAgentStates(threads, segmentsFor) {
   const parents = new Set(threads.map(thread => thread.parentThreadId));
   for (const id of parentStates.keys()) if (!parents.has(id)) parentStates.delete(id);
@@ -126,7 +149,8 @@ export function indexedTurns(segments, options, normalize) {
     // sources. A compact page never materializes command output or full diffs.
     const items = db.prepare(`
       SELECT created_at_ms, started_at_ms, completed_at_ms, item_type,
-        CASE WHEN ? = 'full' OR item_type IN ('userMessage','agentMessage','plan')
+        CASE WHEN ? = 'active' THEN CAST(item_json AS BLOB)
+          WHEN ? = 'full' OR item_type IN ('userMessage','agentMessage','plan')
           OR (? = 'compact' AND item_type IN ('imageGeneration','imageView','mcpToolCall','dynamicToolCall','reasoning'))
           OR (? AND item_type = 'fileChange')
           OR (? = 'compact' AND item_type IN ('commandExecution','fileChange') AND
@@ -135,18 +159,28 @@ export function indexedTurns(segments, options, normalize) {
       FROM thread_items WHERE thread_id = ? AND turn_id = ? ORDER BY rollout_ordinal
     `);
     page.turns = page.turns.map(({ thread_id, error_json, ...turn }) => {
-      const view = options.messagesOnly ? "messages" : options.compact && turn.status !== "inProgress" ? "compact" : "full";
+      const view = options.messagesOnly ? "messages" : !options.compact ? "full"
+        : turn.status === "inProgress" ? "active" : "compact";
       const parsed = [];
+      const cached = activeTurns.get(thread_id);
+      const previous = cached?.id === turn.id ? cached : null;
+      const next = view === "active" ? { id: turn.id, items: [], bytes: 0 } : null;
       let omitted = 0;
       let compressed = false;
-      for (const row of items.iterate(view, view, options.includeChanges ? 1 : 0, view, thread_id, turn.id)) {
+      for (const row of items.iterate(view, view, view, options.includeChanges ? 1 : 0, view, thread_id, turn.id)) {
         if (row.item_type === "contextCompaction") compressed = true;
         if (!row.json) {
           if (["contextCompaction", "commandExecution", "fileChange", "collabAgentToolCall", "webSearch", "sleep"].includes(row.item_type)) omitted++;
           continue;
         }
-        const item = normalize(JSON.parse(row.json), row.started_at_ms ?? row.created_at_ms ?? row.completed_at_ms, row.completed_at_ms);
+        const item = next ? activeItem(row, normalize, previous, next)
+          : normalize(JSON.parse(row.json), row.started_at_ms ?? row.created_at_ms ?? row.completed_at_ms, row.completed_at_ms);
         if (item) parsed.push(item);
+      }
+      if (next || (view === "compact" && previous)) {
+        activeTurns.delete(thread_id);
+        if (next?.items.length) activeTurns.set(thread_id, next);
+        if (activeTurns.size > 2) activeTurns.delete(activeTurns.keys().next().value);
       }
       return { ...turn, error: error_json ? JSON.parse(error_json) : null, items: parsed,
         ...(compressed ? { compressed } : {}), ...(view === "compact" ? { omitted } : {}) };
