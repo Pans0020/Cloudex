@@ -82,6 +82,101 @@ test('cold remote replay and directory search resolve a missing archived fork pa
   }
 });
 
+test('an unavailable fork parent masks withdrawn items across HTTP and live updates without hiding other turns or projects', async t => {
+  const child = { id: 'orphaned-fork', cwd: '/example', forkedFromId: 'unavailable' };
+  const other = { id: 'unrelated', cwd: '/other' };
+  const answer = (id, text) => ({ id, status: 'completed',
+    items: [{ type: 'agentMessage', phase: 'final_answer', id: 'shared', text }] });
+  const stale = [];
+  let parentVisible = false;
+  let peer;
+  t.mock.method(CodexClient.prototype, 'request', async function(method, params) {
+    peer = this;
+    if (method === 'thread/list' && params.includedThreadIds) {
+      return { data: parentVisible && params.archived ? [{ id: child.forkedFromId, cwd: child.cwd }] : [] };
+    }
+    if (method === 'thread/list') return { data: params.archived ? [] : [child, other] };
+    if (method === 'thread/unsubscribe') return {};
+    assert.equal(method, 'thread/read');
+    const fork = params.threadId === child.id;
+    const old = answer('old', fork ? 'withdrawn text' : 'unrelated text');
+    if (fork) old.items.push(...stale);
+    return { thread: { ...(fork ? child : other), turns: [old, answer('new', 'retained text')] } };
+  });
+  async function get(route) {
+    const res = response();
+    await handle(req, res, new URL('http://localhost/api/' + route));
+    return JSON.parse(res.chunks.join(''));
+  }
+  const live = response();
+  try {
+    await get('threads');
+    const latest = 'threads/orphaned-fork?limit=1&view=compact';
+    const before = await get(latest);
+    await handle(req, live, new URL('http://localhost/api/threads/orphaned-fork/stream?view=mobile'));
+    peer.emit('notification', { method: 'item/removed', params: { threadId: 'origin', turnId: 'old', itemId: 'shared' } });
+    assert.deepEqual((await get('threads/orphaned-fork/message-index?q=text')).data.map(row => row.turnId), ['new']);
+    assert.deepEqual((await get(latest + '&around=old')).turns[0].items, []);
+    const restricted = (await get(latest)).thread.inheritedRevision;
+    assert.notEqual(restricted, before.thread.inheritedRevision);
+    assert.deepEqual((await get('search/messages?q=text')).data.map(row => row.text),
+      ['retained text', 'unrelated text', 'retained text']);
+    for (const turnId of ['old', 'new']) peer.emit('notification', { method: 'item/agentMessage/delta',
+      params: { threadId: child.id, turnId, itemId: 'shared', delta: turnId + '-prefix' } });
+    assert.equal(live.chunks.join('').match(/event: history\/changed/g)?.length, 1);
+    assert.doesNotMatch(live.chunks.join(''), /old-prefix/);
+    assert.match(live.chunks.join(''), /new-prefix/);
+    // A temporary match must not suppress a later decision on the fork itself.
+    for (const id of ['item', 'snapshot']) {
+      const item = { type: 'agentMessage', id, text: 'stale' };
+      stale.push(item);
+      peer.emit('notification', { method: 'item/removed', params: { threadId: 'origin', turnId: 'old', itemId: id } });
+      const hidden = { ...item, moderation: { moderated: true } };
+      peer.emit('notification', id === 'item'
+        ? { method: 'item/completed', params: { threadId: child.id, turnId: 'old', item: hidden } }
+        : { method: 'turn/completed', params: { threadId: child.id, turn: { id: 'old', items: [hidden] } } });
+    }
+    // Once the peer proves the missing parent is an independent root, an
+    // unrelated removal with exactly the same IDs must no longer apply.
+    parentVisible = true;
+    const restored = await get('threads/orphaned-fork?limit=1&around=old');
+    assert.notEqual(restored.thread.inheritedRevision, restricted);
+    assert.deepEqual(restored.turns[0].items.map(row => row.text), ['withdrawn text']);
+  } finally {
+    live.emit('close');
+    peer?.emit('notification', { method: 'account/updated', params: {} });
+  }
+});
+
+test('a withdrawal after the first search worker reads an unresolved fork still removes its snippet', async t => {
+  const child = { id: 'first-fork', cwd: '/example', forkedFromId: 'missing-parent' };
+  const concurrent = { id: 'second', cwd: '/example' };
+  const later = { id: 'third', cwd: '/example', forkedFromId: concurrent.id };
+  const waiting = Promise.withResolvers();
+  let peer;
+  t.mock.method(CodexClient.prototype, 'request', async function(method, params) {
+    peer = this;
+    if (method === 'thread/list') return { data: params.includedThreadIds || params.archived ? [] : [child, concurrent, later] };
+    assert.equal(method, 'thread/read');
+    if (params.threadId === concurrent.id) await waiting.promise;
+    if (params.threadId === later.id) {
+      peer.emit('notification', { method: 'item/removed', params: { threadId: 'missing-origin', turnId: 'old', itemId: 'a' } });
+      waiting.resolve();
+    }
+    const row = [child, concurrent, later].find(row => row.id === params.threadId);
+    return { thread: { ...row, turns: [{ id: 'old', status: 'completed', items: [
+      { type: 'agentMessage', id: 'a', phase: 'final_answer', text: 'match' },
+    ] }] } };
+  });
+  try {
+    const res = response();
+    await handle(req, res, new URL('http://localhost/api/search/messages?q=match'));
+    assert.deepEqual(JSON.parse(res.chunks.join('')).data.map(row => row.threadId), [concurrent.id, later.id]);
+  } finally {
+    peer?.emit('notification', { method: 'account/updated', params: {} });
+  }
+});
+
 test('a late remote directory invalidates a live branch once and a disconnect drops account-specific replay', async t => {
   const source = { id: 'late-origin', cwd: '/example' };
   const child = { id: 'late-child', cwd: '/example', forkedFromId: source.id };

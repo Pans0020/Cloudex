@@ -583,6 +583,15 @@ function broadcastGlobal(event, data) {
   }
 }
 
+// A partial chain ends at an unlisted parent, or at a link that still
+// points elsewhere (a cycle or an older snapshot of the chain). Until its
+// root is confirmed, only matching turn/item pairs are unsafe to display.
+function unverifiedRemoteOrigin(sources) {
+  const root = sources?.[0];
+  if (!root || config.historySource === "cli-local") return false;
+  return remoteForkParents.has(root) ? remoteForkParents.get(root) !== null : !listedThread(root);
+}
+
 const imageSuffix = "-images";
 function wasRemoved(threadId, turnId, id, type, sources = forkSources.get(threadId)) {
   if (!removedItems.size || id == null) return false;
@@ -595,7 +604,11 @@ function wasRemoved(threadId, turnId, id, type, sources = forkSources.get(thread
     const items = removedItems.get(key);
     return items && (matches(items.get(id)) || (sourceId != null && matches(items.get(sourceId))));
   };
-  return hidden(threadId) || sources?.some(hidden);
+  if (hidden(threadId) || sources?.some(hidden)) return true;
+  if (unverifiedRemoteOrigin(sources)) {
+    for (const key of removedItems.keys()) if (hidden(key)) return true;
+  }
+  return false;
 }
 
 // A streamed prefix can predate a display decision. Remove it from replay,
@@ -670,7 +683,8 @@ function registerFork(threadId, sources) {
   const previous = forkSources.get(threadId);
   forkSources.delete(threadId);
   forkSources.set(threadId, sources);
-  if (sources.some(id => !previous?.includes(id) && removedItems.has(id))) invalidateFork(threadId);
+  if (sources.some(id => !previous?.includes(id) && removedItems.has(id))
+      || !previous && removedItems.size && unverifiedRemoteOrigin(sources)) invalidateFork(threadId);
   if (forkSources.size > 64) {
     for (const id of forkSources.keys()) {
       if (id !== threadId && !subscribers.has(id) && !eventHistory.has(id)) { forkSources.delete(id); break; }
@@ -782,6 +796,13 @@ function threadGoal(threadId, goal) {
   return { threadId, objective, status, tokensUsed, timeUsedSeconds, tokenBudget, createdAt, updatedAt };
 }
 
+// A temporary match on an unverified branch must not swallow the fork's
+// own display decision. Only its own previously recorded removals count.
+function recordHiddenItem(threadId, turnId, itemId, type) {
+  if (!threadId || itemId == null || wasRemoved(threadId, turnId, itemId, type, null)) return;
+  publish({ method: "item/removed", params: { threadId, turnId, itemId } });
+}
+
 function publish(message) {
   const threadId = getThreadId(message);
   const params = message.params;
@@ -813,11 +834,11 @@ function publish(message) {
   } else {
     const id = params?.item?.id ?? params?.itemId;
     if (message.method === "thread/started") registerFork(threadId, forkLineage(params?.thread?.forkedFromId));
-    if (wasRemoved(threadId, params?.turnId, id, params?.item?.type)) return;
     if (isHiddenAgentMessage(params?.item)) {
-      if (threadId && id != null) publish({ method: "item/removed", params: { threadId, turnId: params.turnId, itemId: id } });
+      recordHiddenItem(threadId, params.turnId, id, params.item.type);
       return;
     }
+    if (wasRemoved(threadId, params?.turnId, id, params?.item?.type)) return;
     if (params?.item) {
       const item = withMediaReferences(params.item);
       if (wasRemoved(threadId, params.turnId, item.id, item.type)) return;
@@ -831,9 +852,7 @@ function publish(message) {
       for (const turn of turns) {
         for (const item of turn.items || []) {
           if (!threadId || item?.id == null || !isHiddenAgentMessage(item)) continue;
-          if (!wasRemoved(threadId, turn.id, item.id, item.type)) {
-            publish({ method: "item/removed", params: { threadId, turnId: turn.id, itemId: item.id } });
-          }
+          recordHiddenItem(threadId, turn.id, item.id, item.type);
           const artifact = item.type === "imageArtifact" ? item : imageArtifact(item);
           if (artifact?.attachments) {
             if (!blockedImages.has(artifact.id)) blockedImages.set(artifact.id, new Set());
@@ -883,7 +902,7 @@ function publish(message) {
     // A display decision can precede the corresponding rollout update. Notify
     // open forks without forwarding any payload from the source conversation.
     for (const [id, sources] of forkSources) {
-      if (!sources.includes(threadId)) continue;
+      if (id === threadId || !sources.includes(threadId) && !unverifiedRemoteOrigin(sources)) continue;
       invalidateFork(id);
     }
   }
@@ -1529,7 +1548,8 @@ async function listProviderThreads(archived = false, fresh = false) {
 }
 
 function visibleTurns(threadId, turns, sources = forkSources.get(threadId)) {
-  if (!removedItems.has(threadId) && !sources?.some(id => removedItems.has(id))) return turns;
+  if (!removedItems.size || !removedItems.has(threadId) && !sources?.some(id => removedItems.has(id))
+      && !unverifiedRemoteOrigin(sources)) return turns;
   return turns.map(turn => ({ ...turn, items: (turn.items || []).filter(item =>
     !wasRemoved(threadId, turn.id, item.id, item.type, sources)) }));
 }
@@ -1581,7 +1601,8 @@ async function readThreadDetail(threadId, options = {}) {
   if (inheritedSources?.length || removedItems.has(threadId) || fullDetail.visibilityRevision) {
     // Invalidate old pages even if the affected turn is outside the latest
     // window or a replay gap swallowed the removal while the phone was away.
-    const hidden = [...inheritedSources || [], threadId].map(id =>
+    const scope = unverifiedRemoteOrigin(inheritedSources) ? [...removedItems.keys()] : [...inheritedSources || [], threadId];
+    const hidden = scope.map(id =>
       Array.from(removedItems.get(id) || [], ([item, turns]) => [item, [...turns]]));
     thread.inheritedRevision = crypto.hash("sha256",
       JSON.stringify([fullDetail.historyBase, fullDetail.visibilityRevision, hidden]), "base64url");
