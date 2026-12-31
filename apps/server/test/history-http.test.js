@@ -26,6 +26,97 @@ function response() {
   return res;
 }
 const req = { method: 'GET', headers: { authorization: 'Bearer fixture-only' } };
+test('cold remote replay and directory search resolve a missing archived fork parent by ID, without reading its body', async t => {
+  const source = { id: 'remote-start', cwd: '/example' };
+  const middle = { id: 'older-fork', cwd: '/example', forkedFromId: source.id };
+  const child = { id: 'active-fork', cwd: '/example', forkedFromId: middle.id };
+  const answer = (id, text) => ({ id, status: 'completed',
+    items: [{ id: 'shared', type: 'agentMessage', phase: 'final_answer', text }] });
+  let peer;
+  const reads = [];
+  t.mock.method(CodexClient.prototype, 'request', async function(method, params) {
+    peer = this;
+    if (method === 'thread/list') {
+      if (params.includedThreadIds) {
+        reads.push(params.includedThreadIds);
+        assert.ok(params.currentAccountOnly && params.limit === 1);
+        assert.deepEqual(params.includedThreadIds, [middle.id]);
+        return { data: params.archived ? [middle] : [] };
+      }
+      return { data: params.archived ? [] : [source, child] };
+    }
+    if (method === 'thread/unsubscribe') return {};
+    assert.equal(method, 'thread/read');
+    assert.notEqual(params.threadId, middle.id);
+    return { thread: { ...(params.threadId === child.id ? child : source),
+      turns: [answer('inherited', 'withdrawn'), answer('new', 'safe')] } };
+  });
+  async function get(route) {
+    const res = response();
+    await handle(req, res, new URL('http://localhost/api/' + route));
+    return JSON.parse(res.chunks.join(''));
+  }
+  const live = response(), resume = response();
+  const stream = new URL('http://localhost/api/threads/active-fork/stream?view=mobile');
+  try {
+    await handle(req, live, stream);
+    await get('threads');
+    const emit = (method, threadId, turnId, delta) => peer.emit('notification', {
+      method, params: { threadId, turnId, itemId: 'shared', delta }
+    });
+    emit('item/agentMessage/delta', child.id, 'inherited', 'old-prefix');
+    emit('item/agentMessage/delta', child.id, 'new', 'safe-prefix');
+    emit('item/removed', source.id, 'inherited');
+    await handle(req, resume, stream);
+    assert.match(resume.chunks.join(''), /safe-prefix/);
+    assert.doesNotMatch(resume.chunks.join(''), /old-prefix/);
+    assert.equal(live.chunks.join('').match(/event: history\/changed/g)?.length, 1);
+    assert.deepEqual((await get('threads/active-fork/message-index?q=withdrawn')).data, []);
+    assert.deepEqual((await get('search/messages?q=withdrawn')).data, []);
+    assert.deepEqual((await get('threads/active-fork')).turns.map(t => t.items.map(i => i.text)), [[], ['safe']]);
+    assert.equal(live.chunks.join('').match(/event: history\/changed/g)?.length, 1);
+    assert.ok(reads.length > 0 && reads.length <= 2);
+  } finally {
+    for (const res of [live, resume]) res.emit('close');
+    peer?.emit('notification', { method: 'account/updated', params: {} });
+  }
+});
+
+test('a late remote directory invalidates a live branch once and a disconnect drops account-specific replay', async t => {
+  const source = { id: 'late-origin', cwd: '/example' };
+  const child = { id: 'late-child', cwd: '/example', forkedFromId: source.id };
+  let peer;
+  t.mock.method(CodexClient.prototype, 'listModels', async function() { peer = this; return { data: [] }; });
+  await handle(req, response(), new URL('http://localhost/api/models'));
+  peer.emit('notification', { method: 'account/updated', params: {} });
+  t.mock.method(CodexClient.prototype, 'request', async method => {
+    if (method === 'thread/unsubscribe') return {};
+    assert.equal(method, 'thread/list');
+    return { data: [child, source] };
+  });
+  const live = response(), resumed = response();
+  const stream = new URL('http://localhost/api/threads/late-child/stream?view=mobile');
+  try {
+    await handle(req, live, stream);
+    const emit = (method, threadId, itemId, delta) => peer.emit('notification', {
+      method, params: { threadId, turnId: 'inherited', itemId, delta }
+    });
+    emit('item/agentMessage/delta', child.id, 'a', 'private-before');
+    emit('item/removed', source.id, 'a');
+    for (let i = 0; i < 2; i++) await handle(req, response(), new URL('http://localhost/api/threads'));
+    assert.equal(live.chunks.join('').match(/event: history\/changed/g)?.length, 1);
+    emit('item/agentMessage/delta', child.id, 'b', 'private-after');
+    const id = live.chunks.join('').match(/id: ([^\n]+)/)[1];
+    peer.emit('disconnected');
+    await handle({ ...req, headers: { ...req.headers, 'last-event-id': id } }, resumed, stream);
+    assert.doesNotMatch(resumed.chunks.join(''), /private-/);
+    assert.match(resumed.chunks.join(''), /"resetRequired":true/);
+  } finally {
+    for (const res of [live, resumed]) res.emit('close');
+    peer.emit('notification', { method: 'account/updated', params: {} });
+  }
+});
+
 test('real compact HTTP pages keep cursors and plans without embedding the complete history', async t => {
   t.mock.method(CodexClient.prototype, 'request', async (method) => {
     assert.equal(method, 'thread/read');

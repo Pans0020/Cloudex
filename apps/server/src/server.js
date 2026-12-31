@@ -49,6 +49,9 @@ const eventHistory = new Map();
 const removedItems = new Map();
 let historyAccount = 0;
 const forkSources = new Map();
+// Remote forks can inherit from a conversation that no phone has opened.
+// The scoped directory needs just one parent ID per fork, never its transcript.
+const remoteForkParents = new Map();
 const pendingApprovals = new Map();
 const pendingInputs = new Map();
 const EVENT_HISTORY_LIMIT = 250;
@@ -91,6 +94,19 @@ const changeBatchMs = 16;
 const minRefreshIntervalMs = 80;
 const changedHistoryThreads = new Set();
 let latestThreadHierarchy = [];
+let latestThreadIndex;
+let pendingReadStates;
+
+function setDirectory(threads) {
+  latestThreadHierarchy = threads;
+  latestThreadIndex = undefined;
+}
+
+function listedThread(id) {
+  // A search can read hundreds of conversations from a single snapshot.
+  latestThreadIndex ??= new Map(flattenThreads(latestThreadHierarchy).map(thread => [thread.id, thread]));
+  return latestThreadIndex.get(id);
+}
 const apiAgentStatusCache = new Map();
 const runtimeSubagentStates = new Map();
 
@@ -607,13 +623,54 @@ function pruneReplay(threadId, history, removal) {
   return removedImageId;
 }
 
+// When the middle conversation was archived before Cloudex started it
+// won't appear in the active directory. Ask only for that ID's parent link,
+// with the same account and main-thread checks as other metadata reads.
+async function completeRemoteLineage(parent, checkCurrent) {
+  const revision = accountRevision;
+  const seen = new Set();
+  while (typeof parent === "string" && parent) {
+    if (seen.has(parent)) return false;
+    seen.add(parent);
+    if (!remoteForkParents.has(parent)) {
+      if (listedThread(parent)) return true;
+      if (!metadataThreadId.test(parent) || seen.size > 64) return false;
+      let found = false;
+      for (const archived of latestThreadHierarchy.length ? [true, false] : [false, true]) {
+        checkCurrent?.();
+        const result = await client.request("thread/list", {
+          includedThreadIds: [parent], currentAccountOnly: true, archived, sourceKinds: CODEX_SOURCE_KINDS, limit: 1,
+        });
+        checkCurrent?.();
+        if (revision !== accountRevision) throw Object.assign(new Error("Account changed"), { status: 409 });
+        const source = result?.data?.[0];
+        if (!source) continue;
+        assertMainThread(source, parent, revision);
+        remoteForkParents.set(parent, source.forkedFromId || null);
+        found = true;
+        break;
+      }
+      if (!found) return false;
+    }
+    parent = remoteForkParents.get(parent);
+  }
+  return true;
+}
+
+function invalidateFork(id) {
+  const history = eventHistory.get(id);
+  if (!history && !subscribers.has(id)) return;
+  if (history) pruneReplay(id, history);
+  const notice = remember({ method: "history/changed", params: { threadId: id } });
+  for (const res of subscribers.get(id) || []) writeThreadRecord(res, notice);
+}
+
 function registerFork(threadId, sources) {
   if (!sources?.length || !threadId || sources.includes(threadId)) return;
   const previous = forkSources.get(threadId);
   forkSources.delete(threadId);
   forkSources.set(threadId, sources);
-  const history = eventHistory.get(threadId);
-  if (history && sources.some(id => !previous?.includes(id) && removedItems.has(id))) pruneReplay(threadId, history);
+  if (sources.some(id => !previous?.includes(id) && removedItems.has(id))) invalidateFork(threadId);
   if (forkSources.size > 64) {
     for (const id of forkSources.keys()) {
       if (id !== threadId && !subscribers.has(id) && !eventHistory.has(id)) { forkSources.delete(id); break; }
@@ -622,7 +679,18 @@ function registerFork(threadId, sources) {
 }
 
 function forkLineage(parent) {
-  return typeof parent === "string" && parent ? [...forkSources.get(parent) || [], parent] : undefined;
+  if (typeof parent !== "string" || !parent) return;
+  const chain = new Set();
+  while (parent && !chain.has(parent)) {
+    chain.add(parent);
+    const known = remoteForkParents.get(parent);
+    if (!known) {
+      const cached = forkSources.get(parent);
+      if (cached) for (let i = cached.length - 1; i >= 0; i--) chain.add(cached[i]);
+    }
+    parent = known;
+  }
+  return [...chain].reverse();
 }
 
 function remember(message) {
@@ -696,6 +764,7 @@ function withMediaReferences(item) {
 }
 
 function invalidateThreadList() {
+  pendingReadStates = null;
   archiveRevision++;
   latestProjectSnapshot = null;
   latestThreadSignature = "";
@@ -716,6 +785,14 @@ function threadGoal(threadId, goal) {
 function publish(message) {
   const threadId = getThreadId(message);
   const params = message.params;
+  if (message.method === "thread/readState/changed") {
+    if (!indexedThreadID.test(params?.threadId) || !threadReadState(params?.readState)) return;
+    // Even unsubscribed clients receive notifications about private or archived
+    // threads. Ask for a fresh intersection instead of disclosing these IDs.
+    pendingReadStates = null;
+    broadcastGlobal("readStates/changed", {});
+    return;
+  }
   if (message.method === "thread/goal/updated" || message.method === "thread/goal/cleared") {
     if (typeof params?.threadId !== "string" || !metadataThreadId.test(threadId)) return;
     const payload = { threadId };
@@ -781,15 +858,17 @@ function publish(message) {
   if (["thread/name/updated", "thread/archived", "thread/unarchived"].includes(message.method)) invalidateThreadList();
   if (message.method === "account/updated") {
     accountRevision++;
+    broadcastGlobal("readStates/changed", { reset: true });
     resetSubagentCache();
     clearIndexedHistory();
     clearForkHistory();
     forkSources.clear();
+    remoteForkParents.clear();
     clearMobileHistory();
     eventHistory.clear();
     removedItems.clear();
     historyAccount++;
-    latestThreadHierarchy = [];
+    setDirectory([]);
     threadProviders.clear();
     invalidateThreadList();
     scheduleThreadSync("account-changed", 0);
@@ -805,11 +884,7 @@ function publish(message) {
     // open forks without forwarding any payload from the source conversation.
     for (const [id, sources] of forkSources) {
       if (!sources.includes(threadId)) continue;
-      const history = eventHistory.get(id);
-      if (!history && !subscribers.has(id)) continue;
-      if (history) pruneReplay(id, history);
-      const notice = remember({ method: "history/changed", params: { threadId: id } });
-      for (const res of subscribers.get(id) || []) writeThreadRecord(res, notice);
+      invalidateFork(id);
     }
   }
   const owned = ownedRunningThreads.get(threadId);
@@ -919,8 +994,20 @@ function resolveServerRequest(id, params = {}) {
   return recorded;
 }
 
+client.on("ready", () => broadcastGlobal("readStates/changed", {}));
+
 client.on("disconnected", () => {
+  pendingReadStates = null;
   accountRevision++;
+  broadcastGlobal("readStates/changed", { reset: true });
+  if (config.historySource !== "cli-local") {
+    remoteForkParents.clear();
+    eventHistory.clear();
+    historyAccount++;
+    setDirectory([]);
+    threadProviders.clear();
+    invalidateThreadList();
+  }
   resetSubagentCache();
   unsupportedThreadMethods.clear();
   for (const owned of ownedRunningThreads.values()) {
@@ -1240,7 +1327,28 @@ async function listAllThreads(archived = false, { fresh = false } = {}) {
         if (thread.archiveScope === "codex" && !supportsThreadMethod("thread/unarchive")) delete thread.archiveScope;
       }
     }
-    if (!archived) latestThreadHierarchy = threads;
+    if (!archived) setDirectory(threads);
+    if (config.historySource !== "cli-local") {
+      for (const thread of threads) {
+        if ((thread.provider || config.providers[0]) === "codex" && typeof thread.forkedFromId === "string"
+            && thread.forkedFromId && thread.forkedFromId !== thread.id) {
+          remoteForkParents.set(thread.id, thread.forkedFromId);
+        }
+      }
+      // A stream can precede the first project snapshot. Reconcile existing
+      // replays after the entire directory has supplied its edges.
+      for (const id of new Set([...subscribers.keys(), ...eventHistory.keys()])) {
+        const parent = remoteForkParents.get(id);
+        if (!parent) continue;
+        registerFork(id, forkLineage(parent));
+        if (subscribers.has(id) && !listedThread(parent) && !remoteForkParents.has(parent)) {
+          const account = historyAccount;
+          void completeRemoteLineage(parent).then(() => {
+            if (account === historyAccount) registerFork(id, forkLineage(parent));
+          }).catch(() => {});
+        }
+      }
+    }
     return threads;
   });
   pendingThreadLists.set(archived, { revision, read });
@@ -1427,15 +1535,18 @@ function visibleTurns(threadId, turns, sources = forkSources.get(threadId)) {
 }
 
 async function readThreadDetail(threadId, options = {}) {
+  options.checkCurrent?.();
   const account = historyAccount;
   const owned = ownedRunningThreads.get(threadId);
   const checkingWrite = owned?.unconfirmed;
   const provider = await providerForThread(threadId);
+  options.checkCurrent?.();
   const fullDetail = provider !== "codex"
     ? await cliProviders[provider].readThread(threadId)
     : config.historySource === "cli-local"
     ? await readCliThreadById(threadId, options)
     : await readNativeThread(client, threadId, options);
+  options.checkCurrent?.();
   rememberProvider(threadId, provider);
   if (checkingWrite && ownedRunningThreads.get(threadId) === owned) {
     // Persisted CLI history can lag an accepted write. Ask the live peer only
@@ -1449,12 +1560,18 @@ async function readThreadDetail(threadId, options = {}) {
   }
   const { turns, hasMoreBefore } = fullDetail.hasMoreBefore === undefined
     ? turnWindow(fullDetail.turns || [], options) : fullDetail;
-  const inheritedSources = fullDetail.inheritedSources?.length ? fullDetail.inheritedSources
-    : forkLineage(fullDetail.thread.forkedFromId) ?? forkSources.get(threadId);
+  const parent = fullDetail.thread.forkedFromId ?? remoteForkParents.get(threadId);
+  if (parent && provider === "codex" && config.historySource !== "cli-local") {
+    if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+    remoteForkParents.set(threadId, parent);
+    if (removedItems.size || subscribers.has(threadId)) await completeRemoteLineage(parent, options.checkCurrent);
+  }
   const merged = await mergeApprovalHistory(threadId, turns);
-  const known = flattenThreads(latestThreadHierarchy).find(summary => summary.id === threadId);
+  const known = listedThread(threadId);
   const localHierarchy = known || provider !== "codex" ? [] : threadsWithHierarchy(await listCliThreads({ archived: null, includeSubagents: true }).catch(() => []));
   if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+  const inheritedSources = fullDetail.inheritedSources?.length ? fullDetail.inheritedSources
+    : forkLineage(parent) ?? forkSources.get(threadId);
   registerFork(threadId, inheritedSources);
   // Apply the latest restrictions after all asynchronous reads, before
   // materializing any media or computing the mobile history revision.
@@ -1496,10 +1613,31 @@ function itemText(item) {
   return String(item.type === "userMessage" ? contentText : (item.text || contentText)).trim();
 }
 
-function messageIndexFromDetail(detail, query) {
-  const term = query?.trim().replace(/\s+/g, " ").toLocaleLowerCase() || "";
-  const data = searchableConversationMessages(detail.turns, term);
-  return query == null ? { data } : { data, query };
+function normalizedSearchTerm(query) {
+  return query?.trim().replace(/\s+/g, " ").toLocaleLowerCase() || "";
+}
+
+function messageSearchOptions(term, res) {
+  const account = historyAccount;
+  function checkCurrent() {
+    if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+    if (res.destroyed || res.writableEnded) throw Object.assign(new Error("Search canceled"), { status: 409 });
+  }
+  if (!term || config.historySource === "cli-local") return { messagesOnly: true, checkCurrent };
+  // Codex searches literal whitespace. Any true match must also contain the
+  // longest word, even when the source includes extra spaces or line breaks.
+  const word = term.split(" ").reduce((a, b) => a.length >= b.length ? a : b);
+  function needsItems(thread, turn) {
+    if (turn.status !== "completed" || !Array.isArray(turn.items)) return true;
+    const final = turn.items[finalAnswerIndex(turn.items, turn.status)];
+    // A native plan can be the visible answer without appearing in the
+    // summary. A withdrawn final message can also reveal an earlier answer.
+    if (final?.type !== "agentMessage" || final.phase !== "final_answer" || isHiddenAgentMessage(final)
+        || removedItems.size && wasRemoved(thread.id, turn.id, final.id, final.type, forkLineage(thread.forkedFromId))) return true;
+    return turn.items.some(item => (item.type === "userMessage" || item === final)
+      && normalizedSearchTerm(itemText(item)).includes(term));
+  }
+  return { messagesOnly: true, checkCurrent, search: { term: word, needsItems } };
 }
 
 // Keep compact pages, global search and direct jumps in sync with CloudexTurn.
@@ -1519,11 +1657,13 @@ function searchableConversationMessages(turns = [], directoryTerm = null) {
   for (const turn of turns) {
     const start = data.length;
     const items = turn.items || [];
+    const seen = new Set();
     const finalAgentIndex = finalAnswerIndex(items, turn.status);
     items.forEach((item, index) => {
       if (item.type !== "userMessage" && index !== finalAgentIndex) return;
       const text = itemText(item);
-      if (!text) return;
+      if (!text || item.id && seen.has(item.id)) return;
+      if (item.id) seen.add(item.id);
       data.push({
         id: item.id || `${turn.id}-${item.type}-${index}`,
         turnId: turn.id,
@@ -1558,11 +1698,12 @@ function searchSnippet(normalized, query) {
   return `${start > 0 ? "…" : ""}${match}${end < normalized.length ? "…" : ""}`;
 }
 
-async function searchConversationMessages(query) {
-  const trimmed = String(query || "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
+async function searchConversationMessages(query, res) {
+  const trimmed = normalizedSearchTerm(query);
   if (!trimmed) return [];
-  const account = historyAccount;
-  const threads = await listAllThreads(false);
+  const options = messageSearchOptions(trimmed, res);
+  options.checkCurrent();
+  const threads = await listAllThreads(false).finally(options.checkCurrent);
   const results = new Array(threads.length);
   const sources = new Map();
   const readLocalMessages = hasCodexProvider() && config.historySource === "cli-local" ? await cliMessageReader((id, turns, inherited) => {
@@ -1574,13 +1715,15 @@ async function searchConversationMessages(query) {
   // Background search must leave disk capacity for opening the selected chat.
   await Promise.all(Array.from({ length: Math.min(2, threads.length) }, async () => {
     while (next < threads.length && count < 500) {
+      options.checkCurrent();
       const index = next++;
       const thread = threads[index];
       try {
-        const turns = Array.isArray(thread.turns) ? visibleTurns(thread.id, thread.turns)
-          : readLocalMessages && (!thread.provider || thread.provider === "codex")
+        const turns = readLocalMessages && (!thread.provider || thread.provider === "codex")
           ? await readLocalMessages(thread.id)
-          : (await readThreadDetail(thread.id, { messagesOnly: true })).turns;
+          : (await readThreadDetail(thread.id, options)).turns;
+        options.checkCurrent();
+        if (!sources.has(thread.id) && forkSources.has(thread.id)) sources.set(thread.id, forkSources.get(thread.id));
         results[index] = searchableConversationMessages(turns).flatMap((item) => {
           const snippet = searchSnippet(item.text, trimmed);
           if (!snippet) return [];
@@ -1596,10 +1739,13 @@ async function searchConversationMessages(query) {
           }];
         });
         count += results[index].length;
-      } catch { results[index] = []; }
+      } catch {
+        options.checkCurrent();
+        results[index] = [];
+      }
     }
   }));
-  if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+  options.checkCurrent();
   // Later disk reads may have overlapped a removal in an earlier match.
   return results.flat().filter(item => !wasRemoved(item.threadId, item.turnId, item.messageId, undefined, sources.get(item.threadId))).slice(0, 500);
 }
@@ -1950,7 +2096,7 @@ function assertWritableThread(thread) {
 
 async function writableThread(threadId, { live = false } = {}) {
   if (await providerForThread(threadId) !== "codex") return null;
-  const known = flattenThreads(latestThreadHierarchy).find(summary => summary.id === threadId);
+  const known = listedThread(threadId);
   if (known) assertWritableThread(known);
   const windows = usesWindowsCliFallback();
   if (windows || config.historySource === "cli-local" || !known) {
@@ -1996,6 +2142,105 @@ async function writeThreadMetadata(method, threadId, revision, fields) {
     throw new CodexError("Invalid Codex response", { sendUnconfirmed: true });
   }
   return result;
+}
+
+const readStateMethod = "thread/readState/update";
+const indexedThreadID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const validRevision = value => typeof value === "string" && value.length > 0 && value.length <= 2048;
+const controlReady = () => hasCodexProvider() && !client.connecting && Boolean(client.socket && !client.socket.closed);
+
+function threadReadState(state) {
+  if (!validRevision(state?.revision)) return null;
+  const { revision, firstUnread } = state;
+  if (firstUnread === null) return { revision, firstUnread: null };
+  if (firstUnread?.type === "threadStart") return { revision, firstUnread: { type: "threadStart" } };
+  if (firstUnread?.type === "turn" && typeof firstUnread.turnId === "string" && metadataThreadId.test(firstUnread.turnId)) {
+    return { revision, firstUnread: { type: "turn", turnId: firstUnread.turnId } };
+  }
+  return null;
+}
+
+function checkReadStatePeer(revision, visibility) {
+  if (revision !== accountRevision || visibility !== archiveRevision) {
+    throw Object.assign(new Error("Conversation list changed"), { status: 409 });
+  }
+  if (hasCodexProvider() && !controlReady()) throw Object.assign(new Error("Codex is disconnected"), { status: 503 });
+  if (!supportsThreadMethod(readStateMethod)) throw Object.assign(new Error("Thread read state unavailable"), { status: 501 });
+}
+
+// A separate, demand-driven query keeps offline history and the initial
+// directory independent of the control socket. Include only indexed IDs in
+// the intersection of Cloudex roots and this account's unarchived threads.
+async function directoryReadStates(revision, target, visibility = archiveRevision) {
+  checkReadStatePeer(revision, visibility);
+  const roots = config.historySource === "cli-local" || !latestThreadHierarchy.length
+    ? await listAllThreads(false) : latestThreadHierarchy;
+  checkReadStatePeer(revision, visibility);
+  const ids = roots.filter(thread => (!target || thread.id === target) && indexedThreadID.test(thread.id)
+    && (thread.provider || config.providers[0]) === "codex" && threadProviders.get(thread.id) !== null
+    && thread.canAcceptDirectInput !== false).map(thread => thread.id);
+  if (target && !ids.length) throw Object.assign(new Error("A visible Codex conversation is required"), { status: 403 });
+  const data = {};
+  for (let start = 0; start < ids.length; start += 100) {
+    const includedThreadIds = ids.slice(start, start + 100);
+    const allowed = new Set(includedThreadIds);
+    for await (const page of codexPages(client, "thread/list", {
+      includedThreadIds, currentAccountOnly: true, useStateDbOnly: true, archived: false,
+      sourceKinds: CODEX_SOURCE_KINDS, limit: includedThreadIds.length,
+    })) {
+      checkReadStatePeer(revision, visibility);
+      // Older peers can ignore both filters. Never walk a global history
+      // page by page for one ID, or accept the same row twice.
+      const remaining = allowed.size;
+      for (const row of page.data) {
+        if (!allowed.delete(row?.id) || row.canAcceptDirectInput === false || isInternalThread(row)
+          || threadRelationship(row).isSubagent || projectCwdForThread(row) === null) continue;
+        const state = threadReadState(page.readStates?.[row.id]);
+        if (state) data[row.id] = state;
+      }
+      if (!allowed.size || remaining === allowed.size || page.readStates == null) break;
+    }
+  }
+  checkReadStatePeer(revision, visibility);
+  return data;
+}
+
+// A single event can wake several phones. Share only the in-flight read and
+// invalidate it on a receipt, archive, account change or disconnect.
+function readStateSnapshot() {
+  if (pendingReadStates) return pendingReadStates;
+  const read = directoryReadStates(accountRevision).finally(() => {
+    if (pendingReadStates === read) pendingReadStates = null;
+  });
+  pendingReadStates = read;
+  return read;
+}
+
+async function markThreadReadState(threadId, revision, { expectedRevision, operation }) {
+  if (!validRevision(expectedRevision) || !["read", "unread"].includes(operation)) {
+    throw Object.assign(new Error("Expected a read or unread operation and the observed revision"), { status: 422 });
+  }
+  const visibility = archiveRevision;
+  const current = (await directoryReadStates(revision, threadId, visibility))[threadId];
+  checkReadStatePeer(revision, visibility);
+  const conflict = () => Object.assign(new Error("Read state changed. Review the latest state before trying again."), { status: 409 });
+  if (current?.revision !== expectedRevision) throw conflict();
+  // Codex compares the exact revision again at dispatch. A concurrent
+  // completion is a conflict even when the unread marker did not move.
+  let result;
+  try {
+    result = await requestThreadMethod(readStateMethod, { threadId, expectedRevision, operation: { type: operation } }, revision);
+  } catch (error) {
+    if (error.error?.data?.reason === "readStateConflict" || revision !== accountRevision) throw conflict();
+    throw error;
+  }
+  checkReadStatePeer(revision, visibility);
+  pendingReadStates = null;
+  const readState = threadReadState(result?.readState);
+  if (!readState || (operation === "read" ? readState.firstUnread !== null : readState.firstUnread?.type !== "threadStart")) {
+    throw new CodexError("Invalid Codex read state response");
+  }
+  return { threadId, readState };
 }
 
 async function readThreadGoal(threadId, revision) {
@@ -2231,7 +2476,8 @@ export async function handle(req, res, url) {
     return json(res, 200, {
       ok: true,
       controller: "cloudex-codex-control",
-      codexConnected: hasCodexProvider() && !client.connecting && Boolean(client.socket && !client.socket.closed),
+      codexConnected: controlReady(),
+      threadReadState: controlReady() && supportsThreadMethod(readStateMethod),
       qwenAvailable: config.providers.includes("qwen"),
       claudeAvailable: config.providers.includes("claude"),
       agentProvider: config.agentProvider,
@@ -2285,9 +2531,18 @@ export async function handle(req, res, url) {
     const projects = projectsFromThreads(threads);
     return json(res, 200, { data: projects, total: visibleThreadCount(projects) });
   }
+  if (req.method === "GET" && url.pathname === "/api/read-states") {
+    return json(res, 200, { data: await readStateSnapshot() });
+  }
   if (req.method === "GET" && url.pathname === "/api/search/messages") {
     const query = url.searchParams.get("q") || "";
-    return json(res, 200, { data: await searchConversationMessages(query) });
+    try {
+      const data = await searchConversationMessages(query, res);
+      if (!res.destroyed && !res.writableEnded) return json(res, 200, { data });
+    } catch (error) {
+      if (!res.destroyed && !res.writableEnded) throw error;
+    }
+    return;
   }
   if (req.method === "GET" && url.pathname === "/api/threads") {
     const archived = url.searchParams.has("archived") ? url.searchParams.get("archived") === "true" : false;
@@ -2430,8 +2685,18 @@ export async function handle(req, res, url) {
   const messageIndexMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/message-index$/);
   if (req.method === "GET" && messageIndexMatch) {
     const threadId = decodeURIComponent(messageIndexMatch[1]);
-    const detail = await readThreadDetail(threadId, { messagesOnly: true });
-    return json(res, 200, messageIndexFromDetail(detail, url.searchParams.get("q")));
+    const query = url.searchParams.get("q");
+    const term = normalizedSearchTerm(query);
+    const options = messageSearchOptions(term, res);
+    try {
+      const detail = await readThreadDetail(threadId, options);
+      options.checkCurrent();
+      const data = searchableConversationMessages(detail.turns, term);
+      return json(res, 200, query == null ? { data } : { data, query });
+    } catch (error) {
+      if (!res.destroyed && !res.writableEnded) throw error;
+    }
+    return;
   }
   const streamMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/stream$/);
   const leaseMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/lease$/);
@@ -2447,6 +2712,14 @@ export async function handle(req, res, url) {
     const threadId = decodeURIComponent(streamMatch[1]);
     const provider = await providerForThread(threadId);
     let uncertainSource = false;
+    if (provider === "codex" && config.historySource !== "cli-local") {
+      const account = historyAccount;
+      if (!latestThreadHierarchy.length && eventHistory.has(threadId) && removedItems.size) await listAllThreads(false);
+      const parent = remoteForkParents.get(threadId);
+      if (parent) uncertainSource = !await completeRemoteLineage(parent) && removedItems.size > 0;
+      if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+      registerFork(threadId, forkLineage(parent));
+    }
     if (provider === "codex" && config.historySource === "cli-local" && !forkSources.has(threadId)
         && (eventHistory.has(threadId) || removedItems.size)) {
       const account = historyAccount;
@@ -2531,16 +2804,19 @@ export async function handle(req, res, url) {
     return json(res, 201, { thread, turn });
   }
 
-  const threadMatch = url.pathname.match(/^\/api\/threads\/([^/]+)(?:\/(message|steer|stop|archive|unarchive|rename|fork|goal))?$/);
+  const threadMatch = url.pathname.match(/^\/api\/threads\/([^/]+)(?:\/(message|steer|stop|archive|unarchive|rename|fork|goal|read-state))?$/);
   if (threadMatch) {
     const threadId = decodeURIComponent(threadMatch[1]);
     const action = threadMatch[2];
     const revision = accountRevision;
-    if (["rename", "archive", "unarchive", "goal"].includes(action) && !metadataThreadId.test(threadId)) {
+    if (["rename", "archive", "unarchive", "goal", "read-state"].includes(action) && !metadataThreadId.test(threadId)) {
       throw Object.assign(new Error("Invalid thread ID"), { status: 422 });
     }
     if (req.method === "GET" && action === "goal") {
       return json(res, 200, { goal: await readThreadGoal(threadId, revision) });
+    }
+    if (req.method === "POST" && action === "read-state") {
+      return json(res, 200, await markThreadReadState(threadId, revision, await body(req)));
     }
     if (req.method === "POST" && action === "rename") {
       const data = await body(req);

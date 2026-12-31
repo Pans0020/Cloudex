@@ -66,6 +66,282 @@ async function replay(n, cursor) {
   } finally { stream.emit("close"); }
 }
 
+const sampleState = (revision, firstUnread = null) => ({ revision, firstUnread });
+const unreadStart = sampleState("r1", { type: "threadStart" });
+const seen = sampleState("r2");
+const setSeen = { operation: "read", expectedRevision: "r1" };
+
+// The controller must not open a control channel for an optional directory badge.
+async function connectedPeer(t, roots = [], parents = {}) {
+  let peer;
+  t.mock.method(CodexClient.prototype, "listModels", async function() {
+    peer = this;
+    this.socket = { closed: false };
+    return { data: [] };
+  });
+  await request("models");
+  const ids = [...roots, ...Object.keys(parents)];
+  t.after(async () => {
+    peer.socket = null;
+    peer.emit("disconnected");
+    // Other session-action cases share this temporary Codex home.
+    const archived = await readArchiveSet();
+    for (const n of ids) {
+      if (archived.has(id(n))) await archiveCliThread(id(n), false);
+      await fs.rm(file(n), { force: true });
+    }
+  });
+  await Promise.all(ids.map(n => create(n, parents[n] ? { parent_thread_id: id(parents[n]) } : {})));
+  return peer;
+}
+
+test("read states use only indexed, current-account, visible roots without reading a turn", async t => {
+  const peer = await connectedPeer(t, [200, 201, 202, 203, 204, 205, 206, 217, 218, 219], { 207: 200 });
+  await archiveCliThread(id(206), true);
+  const earliest = sampleState("r3", { type: "turn", turnId: "turn-1" });
+  const calls = [];
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    calls.push(method);
+    assert.equal(method, "thread/list");
+    assert.ok(params.currentAccountOnly && params.useStateDbOnly && !params.archived);
+    assert.ok(params.sourceKinds.includes("vscode"));
+    assert.ok(params.includedThreadIds.includes(id(200)));
+    assert.ok(!params.includedThreadIds.includes(id(206)) && !params.includedThreadIds.includes(id(207)));
+    if (params.cursor === "next") {
+      return { data: [row(205)], readStates: { [id(205)]: earliest } };
+    }
+    // The peer must not be able to smuggle an extra ID or unread metadata.
+    return { data: [row(200), row(201), row(202, { parentThreadId: id(200) }), row(203), row(204), row(206), row(207),
+      row(217, { canAcceptDirectInput: false }), row(218, { attachedToThreadId: id(200) }), row(219, { cwd: home })],
+      readStates: { [id(200)]: { ...unreadStart, private: "omitted" }, [id(201)]: seen, [id(202)]: seen,
+        [id(203)]: sampleState("x", { type: "turn" }), [id(204)]: { revision: "" }, [id(206)]: seen, [id(207)]: seen,
+        [id(217)]: seen, [id(218)]: seen, [id(219)]: seen, [id(421)]: unreadStart }, nextCursor: "next" };
+  });
+  await request("read-states", null, 401, false);
+  assert.equal((await request("health")).threadReadState, true);
+  assert.deepEqual(await request("read-states"), { data: { [id(200)]: unreadStart, [id(201)]: seen, [id(205)]: earliest } });
+  assert.deepEqual(calls, ["thread/list", "thread/list"]);
+  peer.connecting = Promise.resolve();
+  try {
+    assert.equal((await request("health")).threadReadState, false);
+    await request(route(200, "read-state"), setSeen, 503);
+  } finally { peer.connecting = null; }
+  peer.socket.closed = true;
+  assert.equal((await request("health")).threadReadState, false);
+  await request("read-states", null, 503);
+  await request(route(200, "read-state"), setSeen, 503);
+  assert.equal(calls.length, 2);
+});
+
+test("read state consumers share only a current in-flight batch, never one predating a notification", { timeout: 4000 }, async t => {
+  const peer = await connectedPeer(t, [230]);
+  const started = Promise.withResolvers();
+  const pause = Promise.withResolvers();
+  let first = true;
+  const rpc = t.mock.method(CodexClient.prototype, "request", async method => {
+    assert.equal(method, "thread/list");
+    const initial = first;
+    if (initial) { first = false; started.resolve(); await pause.promise; }
+    return { data: [row(230)], readStates: { [id(230)]: initial ? unreadStart : seen } };
+  });
+  const a = request("read-states"), b = request("read-states");
+  await started.promise;
+  try {
+    assert.equal(rpc.mock.callCount(), 1);
+    peer.emit("notification", { method: "thread/readState/changed", params: { threadId: id(230), readState: seen } });
+    assert.deepEqual((await request("read-states")).data[id(230)], seen);
+  } finally { pause.resolve(); }
+  assert.deepEqual(await a, await b);
+  assert.equal(rpc.mock.callCount(), 2);
+  assert.deepEqual((await request("read-states")).data[id(230)], seen);
+  assert.equal(rpc.mock.callCount(), 3);
+});
+
+test("read states split 101 roots into bounded batches and rebuild the API directory after reconnect", async t => {
+  const peer = await connectedPeer(t);
+  config.historySource = "api-only";
+  let roots = Array.from({ length: 101 }, (_, i) => row(300 + i));
+  const batches = [];
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    assert.equal(method, "thread/list");
+    assert.equal(params.currentAccountOnly, true);
+    const ids = params.includedThreadIds;
+    if (!ids) {
+      if (params.archived) return { data: [] };
+      return params.cursor ? { data: roots.slice(100) }
+        : { data: roots.slice(0, 100), nextCursor: roots.length > 100 ? "more" : null };
+    }
+    assert.ok(ids.length > 0 && ids.length <= 100);
+    assert.ok(params.useStateDbOnly && !params.archived);
+    batches.push(ids);
+    const data = roots.filter(thread => ids.includes(thread.id)).reverse();
+    return { data, readStates: Object.fromEntries(data.map(thread => [thread.id, sampleState(thread.id)])) };
+  });
+  await request("threads");
+  const expected = () => Object.fromEntries(roots.map(thread => [thread.id, sampleState(thread.id)]));
+  assert.deepEqual((await request("read-states")).data, expected());
+  assert.deepEqual(batches.map(ids => ids.length), [100, 1]);
+  assert.deepEqual(batches.flat().sort(), Object.keys(expected()).sort());
+
+  peer.socket = null;
+  peer.emit("disconnected");
+  roots = [row(401)];
+  peer.socket = { closed: false };
+  assert.deepEqual((await request("read-states")).data, expected());
+  assert.deepEqual(batches.at(-1), [id(401)]);
+});
+
+test("read states stop paging when older peers ignore ID filters or omit readStates", async t => {
+  await connectedPeer(t, [212, 220]);
+  let omitStates = false;
+  const rpc = t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    assert.equal(method, "thread/list");
+    assert.ok(!params.cursor);
+    assert.ok(params.includedThreadIds.includes(id(212)));
+    return omitStates ? { data: [row(212)], nextCursor: "more" }
+      : { data: [row(999)], readStates: { [id(999)]: seen, [id(212)]: seen }, nextCursor: "more" };
+  });
+  assert.deepEqual(await request("read-states"), { data: {} });
+  await request(route(212, "read-state"), setSeen, 409);
+  omitStates = true;
+  assert.deepEqual(await request("read-states"), { data: {} });
+  assert.equal(rpc.mock.callCount(), 3);
+});
+
+test("read states discard earlier pages if the account changes or the control socket closes", async t => {
+  const peer = await connectedPeer(t, [213, 214]);
+  let disconnect = false;
+  const rpc = t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    assert.equal(method, "thread/list");
+    if (!params.cursor) return { data: [row(213)], readStates: { [id(213)]: unreadStart }, nextCursor: "more" };
+    assert.equal(params.cursor, "more");
+    if (disconnect) {
+      peer.socket = null;
+      peer.emit("disconnected");
+    } else peer.emit("notification", { method: "account/updated", params: {} });
+    return { data: [row(214)], readStates: { [id(214)]: seen } };
+  });
+  assert.equal((await request("read-states", null, 409)).data, undefined);
+  disconnect = true;
+  assert.equal((await request("read-states", null, 409)).data, undefined);
+  assert.equal(rpc.mock.callCount(), 4);
+});
+
+test("read state edits require a seen revision, a live main thread and exactly one explicit write", async t => {
+  const peer = await connectedPeer(t, [209, 211], { 210: 209 });
+  await archiveCliThread(id(211), true);
+  const action = route(209, "read-state");
+  const writes = [];
+  const unreadAgain = sampleState("r3", { type: "threadStart" });
+  let current = unreadStart;
+  let conflict = false;
+  let switched = false;
+  let revoked = false;
+  let unsupported = false;
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    if (method === "thread/list") {
+      assert.deepEqual(params.includedThreadIds, [id(209)]);
+      assert.ok(params.currentAccountOnly && !params.archived);
+      if (switched) peer.emit("notification", { method: "account/updated", params: {} });
+      return { data: revoked ? [] : [row(209)], readStates: { [id(209)]: current } };
+    }
+    assert.equal(method, "thread/readState/update");
+    writes.push(params);
+    if (unsupported) throw new CodexError("Unknown method", { error: { code: -32601 } });
+    if (conflict) throw new CodexError("read state changed", { error: { code: -32600,
+      data: { reason: "readStateConflict", readState: sampleState("r4") } } });
+    current = params.operation.type === "read" ? seen : unreadAgain;
+    return { readState: { ...current, secret: "not projected" } };
+  });
+  for (const bad of [{}, { ...setSeen, expectedRevision: "" }, { ...setSeen, expectedRevision: 9 },
+    { ...setSeen, expectedRevision: "a".repeat(2049) },
+    { ...setSeen, operation: { type: "read" } }, { ...setSeen, operation: "all" }]) await request(action, bad, 422);
+  await request(action, setSeen, 401, false);
+  await request(route(210, "read-state"), setSeen, 403);
+  await request(route(211, "read-state"), setSeen, 403);
+  await request(action, { ...setSeen, expectedRevision: "old" }, 409);
+  revoked = true;
+  await request(action, setSeen, 409);
+  revoked = false;
+  switched = true;
+  await request(action, setSeen, 409);
+  switched = false;
+  assert.equal(writes.length, 0);
+  assert.deepEqual(await request(action, setSeen), { threadId: id(209), readState: seen });
+  assert.deepEqual(writes, [{ threadId: id(209), expectedRevision: "r1", operation: { type: "read" } }]);
+  await request(action, setSeen, 409);
+  const unread = { expectedRevision: "r2", operation: "unread" };
+  conflict = true;
+  await request(action, unread, 409);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1], { threadId: id(209), expectedRevision: "r2", operation: { type: "unread" } });
+  conflict = false;
+  assert.deepEqual(await request(action, unread), { threadId: id(209), readState: unreadAgain });
+  assert.deepEqual(writes[2], writes[1]);
+  await request(action, unread, 409);
+  const markAgain = { ...setSeen, expectedRevision: unreadAgain.revision };
+  unsupported = true;
+  await request(action, markAgain, 501);
+  await request(action, markAgain, 501);
+  assert.equal((await request("health")).threadReadState, false);
+  assert.equal(writes.length, 4);
+});
+
+test("read state updates stop on archive, discard stale acknowledgments and never repeat a lost write", async t => {
+  const peer = await connectedPeer(t, [215, 216, 221]);
+  const calls = [];
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    calls.push(method);
+    if (method === "thread/list") {
+      const [threadId] = params.includedThreadIds;
+      assert.equal(params.includedThreadIds.length, 1);
+      if (threadId === id(215)) {
+        await archiveCliThread(threadId);
+        notifyHistoryChanged(path.join(home, "state", "archived-cli-threads.json"));
+      }
+      return { data: [{ id: threadId, cwd: "/example" }], readStates: { [threadId]: unreadStart } };
+    }
+    if (params.threadId === id(221)) {
+      peer.emit("notification", { method: "account/updated", params: {} });
+      return { readState: seen };
+    }
+    assert.equal(params.threadId, id(216));
+    peer.socket = null;
+    peer.emit("disconnected");
+    throw new CodexError("Connection lost after dispatch");
+  });
+  await request(route(215, "read-state"), setSeen, 409);
+  await request(route(215, "read-state"), setSeen, 403);
+  assert.equal((await request(route(221, "read-state"), setSeen, 409)).readState, undefined);
+  await request(route(216, "read-state"), setSeen, 409);
+  await request(route(216, "read-state"), setSeen, 503);
+  assert.deepEqual(calls, ["thread/list", "thread/list", "thread/readState/update", "thread/list", "thread/readState/update"]);
+});
+
+test("global read-state signals invalidate every view without exposing unrelated thread identities", async t => {
+  const peer = await connectedPeer(t);
+  const notify = readState => peer.emit("notification", { method: "thread/readState/changed",
+    params: { threadId: id(991), readState, private: "sensitive" } });
+  for (const query of ["?view=mobile", ""]) {
+    const stream = new EventEmitter();
+    stream.writeHead = () => {};
+    let events = "";
+    stream.write = value => { events += value; };
+    try {
+      await handle({ method: "GET", headers: { authorization: "Bearer actions-only" } }, stream,
+        new URL("http://localhost/api/events" + query));
+      events = "";
+      notify({ revision: "invalid", firstUnread: { type: "secret" } });
+      assert.equal(events, "");
+      notify(sampleState("private", { type: "turn", turnId: "private-turn" }));
+      assert.equal(events, "event: readStates/changed\ndata: {}\n\n");
+      events = "";
+      peer.emit("disconnected");
+      assert.equal(events, 'event: readStates/changed\ndata: {"reset":true}\n\n');
+    } finally { stream.emit("close"); }
+  }
+});
+
 const goal = { threadId: id(17), objective: "Check mobile history", status: "active",
   tokensUsed: 1302, timeUsedSeconds: 48, tokenBudget: 8000, createdAt: 1000, updatedAt: 1048 };
 

@@ -151,6 +151,22 @@ try {
   }
   checkPage(await completed(thread, 0), [0]);
   assert.equal((await httpCall("projects")).total, 1);
+  assert.equal((await httpCall("health")).threadReadState, true);
+  const receipt = async () => (await httpCall("read-states")).data[first.thread.id];
+  const unread = await until(receipt, "first durable read state");
+  assert.deepEqual(unread.firstUnread, { type: "turn", turnId: first.turn.id });
+  const mark = (operation, expectedRevision) => httpCall(thread + "/read-state", { operation, expectedRevision });
+  const read = await mark("read", unread.revision);
+  assert.equal(read.threadId, first.thread.id);
+  assert.equal(read.readState.firstUnread, null);
+  assert.deepEqual(await receipt(), read.readState);
+  await assert.rejects(mark("unread", unread.revision), /409/);
+  assert.deepEqual(await receipt(), read.readState);
+  const manual = await mark("unread", read.readState.revision);
+  assert.deepEqual(manual.readState.firstUnread, { type: "threadStart" });
+  assert.deepEqual(await receipt(), manual.readState);
+  await mark("read", manual.readState.revision);
+  console.log("First unread turn, explicit read/unread and stale revision conflict OK");
   const initial = await httpCall(thread + "?view=compact&sync=1");
   const stream = await fetch(base + "/api/" + thread + "/stream?view=mobile", { headers, signal: AbortSignal.timeout(15000) });
   const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -215,6 +231,7 @@ try {
   assert.equal(streamed, "本地回执 2");
   const source = await completed(thread, 1);
   checkPage(source, [0, 1]);
+  assert.deepEqual((await receipt()).firstUnread, { type: "turn", turnId: second.turn.id });
   const sync = await httpCall(thread + "?view=compact&sync=1&base=" + initial.syncToken);
   assert.equal(sync.retained[first.turn.id], 2);
   const earlier = await httpCall(thread + "?limit=1&before=" + second.turn.id);
@@ -231,6 +248,17 @@ try {
   const forkInput = JSON.stringify(calls.at(-1).input);
   assert.ok(forkInput.includes("第一轮") && forkInput.includes("修改后的内容") && !forkInput.includes("需要修改的原文"));
   console.log("Edited branch, model context and unchanged original OK");
+  const search = async q => (await httpCall("search/messages?q=" + encodeURIComponent(q))).data;
+  const directory = async (route, q) => (await httpCall(route + "/message-index?q=" + encodeURIComponent(q))).data;
+  const inherited = await search("第一轮");
+  assert.deepEqual(inherited.map(row => row.threadId).sort(), [first.thread.id, edited.thread.id].sort());
+  assert.ok(inherited.every(row => row.turnId === first.turn.id && row.role === "user"));
+  const oldAnswer = await search("本地回执  2");
+  assert.deepEqual(oldAnswer.map(row => [row.threadId, row.turnId, row.role]), [[first.thread.id, second.turn.id, "assistant"]]);
+  assert.deepEqual((await directory(branch, "回执 1")).map(row => row.text), ["第一轮", "本地回执 1"]);
+  assert.deepEqual((await directory(branch, "修改后的")).map(row => row.text), ["修改后的内容", "本地回执 3"]);
+  assert.deepEqual(await directory(branch, "需要修改的原文"), []);
+  console.log("Global and paired search across original and inherited content OK");
   const health = await httpCall("health");
   assert.ok(health.threadRename && health.threadUnarchive);
   const summary = async () => (await httpCall("projects")).data.flatMap(p => p.threads).find(t => t.id === first.thread.id);
@@ -240,14 +268,17 @@ try {
     await until(async () => (await summary())?.name === name, "updated title");
     assert.equal((await httpCall(thread)).thread.name, name);
   }
-  await httpCall(thread + "/archive", { archiveScope: mode === "cli-local" ? "cloudex" : "codex" });
+  await httpCall(thread + "/archive", { archiveScope: mode === "cli-local" ? "cloudex" : "codex", provider: "codex" });
   const archived = await until(async () => (await httpCall("threads?archived=true")).data.find(t => t.id === first.thread.id), "archive");
   assert.equal(archived.archiveScope, mode === "cli-local" ? "cloudex" : "codex");
   assert.ok(!await summary());
-  const recovery = await httpCall(thread + "/unarchive", { archiveScope: archived.archiveScope });
+  assert.equal(await receipt(), undefined);
+  assert.deepEqual((await search("第一轮")).map(row => row.threadId), [edited.thread.id]);
+  const recovery = await httpCall(thread + "/unarchive", { archiveScope: archived.archiveScope, provider: "codex" });
   assert.equal(recovery.archived, false);
   await until(async () => !!await summary(), "restore");
   assert.equal((await summary()).name, "查看路线 · 2");
+  assert.ok(await receipt());
   checkPage(await httpCall(thread + "?view=compact"), [0, 1]);
   assert.equal(calls.length, 3);
   console.log("Rename twice, archive and restore OK");
@@ -273,6 +304,8 @@ try {
   await forkAt(extra.route, first.turn.id, "through", "从孙分支的首轮继续", ["第一轮"]);
   assert.equal(calls.length, 9);
   assert.equal((await httpCall("projects")).total, 8);
+  assert.equal((await search("第一轮")).length, 7);
+  assert.deepEqual((await directory(extra.route, "回执 1")).map(row => row.text), ["第一轮", "本地回执 1"]);
   console.log("Nested, earlier, first-turn and through forks OK");
 } catch (error) {
   console.error(logs.replaceAll(token, "[redacted]").slice(-1100));

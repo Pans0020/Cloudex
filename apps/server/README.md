@@ -58,14 +58,16 @@ unset token
 
 | 请求 | 约定 |
 | --- | --- |
-| `GET /health` | `ok` 是控制器状态，`codexConnected` 是 Codex 通道状态。另含 `agentProvider`、`historySource`、`compressedHistory`、`messageQueue`、`streamLeaseIds`、`threadRename`、`threadUnarchive`、`threadGoal` 以及运行任务、审批和输入计数 |
+| `GET /health` | `ok` 是控制器状态，`codexConnected` 是 Codex 通道状态。另含 `agentProvider`、`historySource`、`compressedHistory`、`messageQueue`、`streamLeaseIds`、`threadRename`、`threadUnarchive`、`threadGoal`、`threadReadState` 以及运行任务、审批和输入计数 |
 | `GET /models`、`GET /collaboration-modes` | 按返回能力显示模型、推理强度、速度及工作模式。切换到可能额外收费的速度前应让用户明确选择 |
 | `GET /projects`、`GET /threads?archived=false` | 首页按主会话组织。递归读取 `subagents`，点开时用子会话的 ID 读取详情。仅主会话可直接输入 |
 | `GET /threads?archived=true` | 仅可恢复的 Codex 主会话带有 `archiveScope`。恢复时原样回传此值 |
 | `GET /threads/:id` | 最新 12 轮，`limit` 为 1 到 20。用 `before=nextBefore` 向前翻页，按 `hasMoreBefore` 停止。可用 `around=turnId` 定位 |
+| `GET /read-states` | 只返回当前账号可见且能持久化标记的 Codex 主会话。按 `data[threadId]` 取值 |
+| `POST /threads/:id/read-state` | 提交 `{"operation":"read","expectedRevision":"…"}` 或 `operation=unread`，成功返回 `threadId`、`readState` |
 | `GET /threads/:id/goal` | `threadGoal` 为真时可读取当前账户的 Codex 主会话目标。返回 `{"goal":null}` 表示未设置 |
 | `GET /threads/:id/turns/:turnId` | 需要时读取单轮执行详情，包括命令、工具结果和文件变更 |
-| `GET /threads/:id/message-index?q=...` | 会话目录。省略 `q` 时按轮返回问题和回复摘要，传入时搜索完整正文 |
+| `GET /threads/:id/message-index?q=...` | 会话目录。省略 `q` 时按轮返回问题和回复摘要，传入时搜索完整正文，匹配的问答按轮返回 |
 | `GET /search/messages?q=...` | 跨项目逐条查找主会话中的问题与回复，最多返回 500 条 |
 | `GET /events`、`GET /threads/:id/stream` | 全局和单会话 SSE。单会话使用 `view=mobile` 减少重复事件和内联媒体 |
 | `POST /threads` | 新建会话。传入 `prompt`、`cwd` 或 `noProject`，可选 `provider`、`model`、`effort`、`files`、`clientUserMessageId` |
@@ -79,11 +81,19 @@ unset token
 
 ### 会话目录、分支和翻页
 
-目录保留同一轮内的多条用户输入。任一问题或最终回复匹配时，返回整组摘要、命中片段和各自的消息 ID。响应中的 `query` 表示服务端已搜索全文。较旧的主机只返回摘要。中断或失败回合中的进展说明保留在执行过程内。读取旧记录可用 `around=turnId` 定位，跳转前应核对消息 ID。若 `before` 指定的回合已不存在，服务返回 409，请重新读取最新页。
+目录保留同一轮内的多条用户输入。任一问题或最终回复匹配时，返回整组摘要、命中片段和各自的消息 ID。响应中的 `query` 表示服务端已搜索全文。较旧的主机只返回摘要。中断或失败回合中的进展说明保留在执行过程内。读取旧记录可用 `around=turnId` 定位。跳转和撤回须同时核对会话、回合和原始消息 ID。同一条目 ID 可以跨回合复用。若 `before` 指定的回合已不存在，服务返回 409，请重新读取最新页。
+
+远程分页会话先读取回合摘要并通过 `thread/searchOccurrences` 筛选候选。计划、引导和缺少明确最终回复的回合需要补查。结果使用原始可见消息核对空白、大小写和撤回状态。过密的命中、旧版协议或游标异常会改用常规历史读取。断线、拒绝访问、切换账号或手机取消搜索时，控制器停止为该次搜索发起后续读取。全局搜索只查可见的主会话，分支也可命中从原会话继承的内容。
 
 `cli-local` 根据 Codex 的 `forked_from_id` 和 `history_base` 还原编辑点之前的历史。重新编辑继承的早期回合时，分界点可以落在更早的祖先。读取时沿直接来源校验分段、累计记录序号和段内字节边界。索引不齐或包含分支建立后的修订时，从普通或压缩记录里读取截至分界点的内容。原对话后续新增的回合不会并入分支。
 
-`thread.inheritedRevision` 用来核对分支继承的历史。来源会话发生隐藏或撤回时，打开的分支也会收到 `history/changed`。若继承版本发生变化或不再可用，请清除旧页和缓存，再从最新页按需读取。版本不含原消息正文。
+`thread.inheritedRevision` 反映主会话及其继承内容的可见性。旧轮被隐藏或撤回时，即便最新 12 轮没有变化，客户端也能发现旧页失效。来源会话被撤回的条目从相关分支、搜索和回放中移除，打开的分支收到 `history/changed`。版本变化或不再可用时，应重新核对旧页，保留未落盘的实时输出、草稿和待确认请求。控制器把撤回标识与有容量限制的回放分开保存，版本不含正文。
+
+### 已读状态
+
+`threadReadState` 为真时可以按需查询。`firstUnread: null` 表示已读，`{"type":"turn","turnId":"…"}` 指向最早的未读回合，`{"type":"threadStart"}` 表示用户手动标记整条会话。缺少对应条目表示该会话没有可用状态。每批最多 100 个 ID。查询使用 `currentAccountOnly` 和 `useStateDbOnly` 核实索引。主目录和正文的首次读取独立于此接口。
+
+写入只使用用户实际看到的 `revision`，将其原样作为 `expectedRevision` 提交。即使起点相同，新回复也可能改变版本。收到 409 或提交结果不明时，先读取最新状态，后续写入须由用户重新发起。控制通道未连接时返回 503。全局 SSE 的 `readStates/changed` 只提示刷新，不传会话 ID 或内容。收到 `reset: true` 时丢弃原有标记。同一个 Codex 服务能推送变更，独立进程之间还需在目录可见时定期核对。
 
 ### 会话管理
 
