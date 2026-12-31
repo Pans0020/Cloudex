@@ -258,6 +258,30 @@ function reconcileItem(turn, item) {
   completedItems.add(item);
 }
 
+const hiddenImages = new WeakMap();
+function recordImages(state, turnId, item, createdAt, sourceId = item.id || item.call_id) {
+  const hidden = isHiddenAgentMessage(item);
+  const attachments = mediaAttachments(item);
+  if (!hidden && !attachments.length) return;
+  // An update for an older turn must not redirect subsequent untagged output.
+  const turn = state.turnMap.get(turnId) || getOrCreateTurn(state, turnId, Math.floor(createdAt));
+  const source = String(sourceId || turn.id);
+  const id = source.endsWith("-images") ? source : `${source}-images`;
+  const blocked = hiddenImages.get(turn);
+  if (!hidden && !blocked?.has(id)) {
+    addUniqueItem(turn, { type: "imageArtifact", id, attachments, createdAt });
+    return;
+  }
+  // An ID-only restriction must block later echoes. Invalidate pages only
+  // once the ID actually refers to an image, not for text-only tool output.
+  if (blocked?.get(id)) return;
+  const previous = turn.items.findIndex(other => other.type === "imageArtifact" && other.id === id);
+  if (previous >= 0) turn.items.splice(previous, 1);
+  const hasImage = previous >= 0 || attachments.length > 0;
+  hiddenImages.set(turn, (blocked || new Map()).set(id, hasImage));
+  if (hasImage) state.visibilityRevision = null;
+}
+
 const hiddenReplies = new WeakMap();
 const replyFingerprint = text => crypto.createHash("sha256").update(text?.trim() || "").digest("hex");
 function agentReply(state, turn, payload, item, completed = false) {
@@ -268,6 +292,7 @@ function agentReply(state, turn, payload, item, completed = false) {
     // A following response_item or task_complete can repeat the original text
     // without its display policy. Never reconstruct it from those echoes.
     hiddenReplies.set(turn, (blocked || new Set()).add(item.id).add(fingerprint()));
+    state.visibilityRevision = null;
     turn.items = turn.items.filter(other => other.type !== "agentMessage" ||
       other.id !== item.id && other.text?.trim() !== text);
     if (state.agentPreview === text?.slice(0, 180)) state.agentPreview = null;
@@ -411,17 +436,15 @@ function parseSessionLine(state, record) {
   }
 
   if (record.type === "response_item") {
-    const attachments = mediaAttachments(payload);
-    if (attachments.length) {
-      const turn = getOrCreateTurn(state, state.currentTurnId || payload.internal_chat_message_metadata_passthrough?.turn_id, timestamp);
-      addUniqueItem(turn, { type: "imageArtifact", id: `${payload.call_id || payload.id || turn.id}-images`, attachments, createdAt });
-    }
     const metadataTurnId = payload.internal_chat_message_metadata_passthrough?.turn_id;
     // Model response metadata may carry an internal ID, not an app-server
     // turn ID. Keep those items in the task established by lifecycle events.
     const turnId = state.turnMap.has(metadataTurnId)
       ? metadataTurnId
       : state.currentTurnId || metadataTurnId;
+    if (payload.type !== "message") {
+      recordImages(state, payload.turn_id || payload.turnId || turnId, payload, createdAt, payload.call_id || payload.id);
+    }
     if (payload.type === "custom_tool_call" && ["exec", "exec_command"].includes(payload.name)) {
       const invocation = nestedExecInvocation(payload.input);
       if (invocation?.type === "command" && invocation.command) {
@@ -590,13 +613,10 @@ function parseSessionLine(state, record) {
       recordAgentStates(state.subagentStates, completed, updatedAt, config.activeStaleSeconds);
       return;
     }
-    const attachments = mediaAttachments(completed);
-    if (attachments.length) {
-      const turn = getOrCreateTurn(state, payload.turn_id, timestamp);
-      addUniqueItem(turn, { type: "imageArtifact", id: `${completed.id || turn.id}-images`, attachments, createdAt });
-    }
+    const turnId = payload.turn_id || payload.turnId;
+    recordImages(state, turnId, completed, createdAt);
     if (!["McpToolCall", "mcpToolCall", "FileChange", "fileChange"].includes(completed.type)) return;
-    const turn = getOrCreateTurn(state, payload.turn_id, timestamp);
+    const turn = state.turnMap.get(turnId) || getOrCreateTurn(state, turnId, timestamp);
     if (["McpToolCall", "mcpToolCall"].includes(completed.type)) {
       addUniqueItem(turn, {
         type: "commandExecution",
@@ -757,7 +777,13 @@ async function scanSessionFiles(root) {
   return files;
 }
 
-export async function readCliThread(filePath, { includeTurns = true, indexedChild } = {}) {
+export async function readCliThread(filePath, { names, ...options } = {}) {
+  const result = await readRollout(filePath, options);
+  const name = (names === undefined ? await readSessionIndexNames() : names)?.get(result.thread.id);
+  return name ? { ...result, thread: { ...result.thread, name } } : result;
+}
+
+async function readRollout(filePath, { includeTurns = true, indexedChild } = {}) {
   const files = [...(Array.isArray(filePath) ? filePath : [filePath])].sort(segmentOrder);
   const reads = includeTurns ? detailReads : summaryReads;
   const key = files[0];
@@ -926,7 +952,6 @@ async function readCliThreadUnqueued(files, includeTurns, indexedChild) {
     filePath, stat: await fs.stat(filePath),
   })));
   const latest = fileStats.at(-1);
-  const indexedNames = await readSessionIndexNames();
   const updatedAt = Math.max(...fileStats.map(({ stat }) => stat.mtimeMs / 1000));
   const syncRevision = fileStats.map(({ stat }) => `${stat.dev}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`).join("|");
   const detailCache = (includeTurns ? detailCaches : threadSummaryCache).get(files[0]);
@@ -1013,11 +1038,24 @@ async function readCliThreadUnqueued(files, includeTurns, indexedChild) {
     _subagentStates: state.subagentStates || {},
     _statusFromHistory: true,
     gitInfo: null,
-    name: indexedNames.get(state.id) || state.name || null,
+    name: state.name || null,
     usage: state.usage,
     ...(includeTurns ? { turns: state.turns } : {}),
   };
-  return { thread, turns: includeTurns ? state.turns : [] };
+  // Recompute only after a display restriction. Appending ordinary output
+  // must not invalidate earlier pages or require a scan of the whole thread.
+  if (includeTurns && state.visibilityRevision === null) {
+    const hidden = [];
+    for (const turn of state.turns) {
+      const replies = hiddenReplies.get(turn), images = hiddenImages.get(turn);
+      if (!replies && !images) continue;
+      const ids = [...images || []].filter(([, hasImage]) => hasImage).map(([id]) => id);
+      if (replies || ids.length) hidden.push([turn.id, [...replies || []].sort(), ids.sort()]);
+    }
+    state.visibilityRevision = crypto.hash("sha256", JSON.stringify(hidden), "base64url");
+  }
+  return { thread, turns: includeTurns ? state.turns : [],
+    ...(state.visibilityRevision ? { visibilityRevision: state.visibilityRevision } : {}) };
 }
 
 function historyBytes(value) {
@@ -1185,10 +1223,11 @@ async function forkSegments(file, { bySegment, byId }, index) {
     base: segments.map(s => [s.id, s.endOrdinal, s.endByte]) };
 }
 
-async function parseForkPrefix(segments) {
+async function parseForkPrefix(segments, hiddenIDs) {
   const turns = [];
   let state, ordinal = 0, offset = 0, previousID;
-  for (const { file, id, source, stat, endByte, endOrdinal } of segments) {
+  for (const segment of segments) {
+    const { file, id, source, stat, endByte, endOrdinal } = segment;
     if (state?.id !== source) {
       if (state?.turns.at(-1)?.status === "inProgress") return [];
       state = sessionState(source, 0);
@@ -1204,53 +1243,61 @@ async function parseForkPrefix(segments) {
     if (offset !== parsed.position || endByte != null && (offset !== endByte || ordinal !== endOrdinal)) return [];
     if (endByte != null) {
       if (state.turns.at(-1)?.status === "inProgress") return [];
-      turns.push(...state.turns);
+      const visible = await visibleForkTurns(segment, state.turns, hiddenIDs);
+      if (!visible) return [];
+      turns.push(...visible);
     }
   }
   return turns;
 }
 
-async function readForkPrefix(segments, hiddenIDs) {
-  if (!segments.length) return [];
-  // Cache only closed prefixes. Re-stat sources on every read and never
-  // reuse parsed items after any source change, rotation or different cut.
-  const key = JSON.stringify(segments.map(s => [s.file, fileRevision(s.stat), s.endOrdinal, s.endByte]));
-  let turns = prefixCache.get(key)?.turns;
-  if (!turns) {
-    turns = await parseForkPrefix(segments);
-    if (!turns.length) return [];
-    const bytes = historyBytes(turns);
-    if (bytes <= 16 * 1024 * 1024) {
-      prefixCache.set(key, { turns, bytes });
-      let total = [...prefixCache.values()].reduce((sum, entry) => sum + entry.bytes, 0);
-      while (prefixCache.size > 4 || total > 16 * 1024 * 1024) {
-        const oldest = prefixCache.keys().next().value;
-        total -= prefixCache.get(oldest).bytes;
-        prefixCache.delete(oldest);
-      }
+async function readForkPrefix(segments) {
+  if (!segments.length) return {};
+  // The filtered prefix also depends on restrictions written to continuations
+  // after the cut. Include their paths and revisions even when the cut is fixed.
+  const revisions = segments.map(s => [s.file, fileRevision(s.stat), s.endOrdinal, s.endByte]);
+  for (const { file, files, endByte } of segments) {
+    if (endByte == null || file === files.at(-1)) continue;
+    for (const tail of files.slice(files.indexOf(file) + 1)) revisions.push([tail, fileRevision(await fs.stat(tail))]);
+  }
+  const key = JSON.stringify(revisions);
+  const cached = prefixCache.get(key);
+  if (cached) return cached;
+  const hiddenIDs = [];
+  const turns = await parseForkPrefix(segments, hiddenIDs);
+  if (!turns.length) return {};
+  const bytes = historyBytes(turns) + historyBytes(hiddenIDs);
+  const entry = { turns, hiddenIDs, bytes };
+  if (bytes <= 16 * 1024 * 1024) {
+    prefixCache.set(key, entry);
+    let total = [...prefixCache.values()].reduce((sum, entry) => sum + entry.bytes, 0);
+    while (prefixCache.size > 4 || total > 16 * 1024 * 1024) {
+      const oldest = prefixCache.keys().next().value;
+      total -= prefixCache.get(oldest).bytes;
+      prefixCache.delete(oldest);
     }
   }
+  return entry;
+}
 
-  // Late display restrictions apply to inherited replies, even though
+async function visibleForkTurns(segment, turns, hiddenIDs) {
+  // Late display restrictions apply to inherited items, even though
   // ordinary edits and tool output must stop at the original fork point.
-  if (!turns.some(t => t.items.some(item => item.type === "agentMessage"))) return turns;
-  const blocked = new Map();
-  for (const segment of segments) {
-    if (segment.endByte == null || segment.endByte === segment.size && segment.file === segment.files.at(-1)) continue;
-    await readCliThread(segment.files, { includeTurns: false });
-    const state = threadSummaryCache.get(segment.files[0])?.state;
-    if (!state || state.isSubagent || isInternalThread(state)) return [];
-    for (const turn of state.turns) {
-      const hidden = hiddenReplies.get(turn);
-      if (hidden) blocked.set(turn.id, hidden);
-    }
-  }
-  if (!blocked.size) return turns;
+  if (segment.endByte === segment.size && segment.file === segment.files.at(-1)) return turns;
+  const hasImages = turns.some(t => t.items.some(item => item.type === "imageArtifact"));
+  if (!hasImages && !turns.some(t => t.items.some(item => item.type === "agentMessage"))) return turns;
+  // Summaries skip entire tool outputs, including trailing moderation.
+  await readRollout(segment.files, { includeTurns: hasImages });
+  const state = (hasImages ? detailCaches : threadSummaryCache).get(segment.files[0])?.state;
+  if (!state || state.isSubagent || isInternalThread(state)) return null;
   return turns.map(turn => {
-    const hidden = blocked.get(turn.id);
-    if (!hidden) return turn;
+    const source = state.turnMap.get(turn.id);
+    const replies = hiddenReplies.get(source), images = hiddenImages.get(source);
+    if (!replies && !images) return turn;
     return { ...turn, items: turn.items.filter(item => {
-      if (item.type !== "agentMessage" || !hidden.has(item.id) && !hidden.has(replyFingerprint(item.text))) return true;
+      if (item.type === "agentMessage") {
+        if (!replies?.has(item.id) && !replies?.has(replyFingerprint(item.text))) return true;
+      } else if (item.type !== "imageArtifact" || !images?.has(item.id)) return true;
       hiddenIDs.push([turn.id, item.id]);
       return false;
     }) };
@@ -1284,7 +1331,7 @@ async function readProjectedThread(files, index, names, options, fork) {
   const thread = {
     id, sessionId: row.session_id || id, ...relationship, historyMode: row.history_mode, modelProvider: row.model_provider,
     model: row.model, reasoningEffort: row.reasoning_effort, cliVersion: row.cli_version,
-    name: row.name || names.get(id) || null, preview: row.preview || relationship.agentNickname || "未命名对话",
+    name: row.name || names?.get(id) || null, preview: row.preview || relationship.agentNickname || "未命名对话",
     createdAt: row.created_at_ms / 1000, updatedAt, recencyAt: row.recency_at_ms / 1000 || updatedAt,
     isPinned: Boolean(row.is_pinned), cwd: row.cwd || "未指定项目目录", path: files.at(-1), status,
     syncRevision: segments.map(({ stat, projected }) => [stat.ino, stat.mtimeMs, stat.size, projected.items_revision].join(":")).join("|"),
@@ -1322,14 +1369,13 @@ async function readSessionGroup(files, index, names, options, inventory) {
   // The item projection may lag while state_5 still knows the spawn source
   // or parent edge. Apply it to the result, never to the cached JSONL state.
   const indexedChild = relation?.isSubagent ? { ...relation, sessionId: row.session_id } : undefined;
-  const detail = await readCliThread(files, { ...options, indexedChild });
+  const detail = await readCliThread(files, { ...options, indexedChild, names });
   if (isInternalThread(detail.thread)) return null;
   if (fork.forkedFromId && detail.thread.canAcceptDirectInput) {
-    const hiddenIDs = [];
-    const prefix = await readForkPrefix(fork.segments, hiddenIDs).catch(() => []);
+    const { turns: prefix = [], hiddenIDs = [] } = await readForkPrefix(fork.segments).catch(() => ({}));
     const turns = [...prefix, ...detail.turns];
     if (new Set(turns.map(turn => turn.id)).size === turns.length) {
-      return { thread: { ...detail.thread, forkedFromId: fork.forkedFromId, turns }, turns, inheritedSources: fork.sources,
+      return { ...detail, thread: { ...detail.thread, forkedFromId: fork.forkedFromId, turns }, turns, inheritedSources: fork.sources,
         historyBase: prefix.length ? [...fork.base, ...hiddenIDs] : [] };
     }
   }
@@ -1364,23 +1410,27 @@ export async function listCliThreads({ archived = false, fresh = false, includeS
     .filter(([id]) => archived === null || includeArchivedSubagents || (archived ? archiveSet.has(id) : !archiveSet.has(id)))
     .map(([, group]) => group);
   const settled = [];
-  const names = await readSessionIndexNames();
   // Bound concurrent buffers when histories contain large inline images.
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(4, groupedFiles.length) }, async () => {
     while (next < groupedFiles.length) {
       const group = groupedFiles[next++];
       try {
-        const row = index?.threads.get(threadIdFromPath(group[0]));
-        const result = await readSessionGroup(group, index, names, { includeTurns: false });
-        if (!result) continue;
-        if (row && !row.thread_source && result.thread.canAcceptDirectInput && !result.thread.name && result.thread.preview === "未命名对话"
-            && result.thread.status.type !== "active") continue;
-        settled.push(result.thread);
+        const result = await readSessionGroup(group, index, null, { includeTurns: false });
+        if (result) settled.push(result.thread);
       } catch { /* A file may have rotated between the directory scan and stat. */ }
     }
   }));
-  const visible = settled
+  // Read one title snapshot after scanning. A rename arriving mid-scan
+  // applies to the entire list, without an index stat per rollout.
+  const names = await readSessionIndexNames();
+  const visible = settled.flatMap(thread => {
+    const row = index?.threads.get(thread.id);
+    const name = row?.name || names.get(thread.id) || thread.name;
+    if (row && !row.thread_source && thread.canAcceptDirectInput && !name && thread.preview === "未命名对话"
+        && thread.status.type !== "active") return [];
+    return [name === thread.name ? thread : { ...thread, name }];
+  })
     .filter((thread) => includeSubagents || !threadRelationship(thread).isSubagent)
     .filter((thread) => archived === null || includeArchivedSubagents && threadRelationship(thread).isSubagent || (archived ? archiveSet.has(thread.id) : !archiveSet.has(thread.id)))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -1517,15 +1567,28 @@ export function watchCliSessions(onChange, {
   };
 }
 
+// SSE can reconnect from a disk snapshot before the first detail request.
+// Read only the lineage headers, never the entire chat, on that path.
+export async function cliForkSources(threadId) {
+  if (!sourceID.test(threadId)) return [];
+  await findSessionFiles();
+  const inventory = sessionFileSnapshot;
+  const file = inventory.bySegment.get(threadId);
+  if (!file || isContinuationPath(file)) return null;
+  const header = await sessionHeader(file, await fs.stat(file));
+  if (!header?.source) return [];
+  const fork = await forkSegments(file, inventory);
+  return fork.sources ?? null;
+}
+
 export async function cliMessageReader(filterTurns) {
   const byId = Map.groupBy(await findSessionFiles(), threadIdFromPath);
   const inventory = sessionFileSnapshot;
   const index = indexedSessions();
-  const names = await readSessionIndexNames();
   return async id => {
     const files = byId.get(id);
     if (!files) return [];
-    const detail = await readSessionGroup(files, index, names, { includeTurns: true, messagesOnly: true }, inventory);
+    const detail = await readSessionGroup(files, index, null, { includeTurns: true, messagesOnly: true }, inventory);
     return filterTurns && detail ? filterTurns(id, detail.turns, detail.inheritedSources) : detail?.turns || [];
   };
 }

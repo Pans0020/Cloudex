@@ -54,6 +54,18 @@ async function request(path, payload, status = 200, authenticated = true) {
 }
 const route = (n, action) => "threads/" + id(n) + "/" + action;
 
+async function replay(n, cursor) {
+  const stream = new EventEmitter();
+  stream.writeHead = () => {};
+  let events = "";
+  stream.write = chunk => { events += chunk; };
+  try {
+    const headers = { authorization: "Bearer actions-only", "last-event-id": cursor };
+    await handle({ method: "GET", headers }, stream, new URL("http://localhost/api/" + route(n, "stream")));
+    return events;
+  } finally { stream.emit("close"); }
+}
+
 const goal = { threadId: id(17), objective: "Check mobile history", status: "active",
   tokensUsed: 1302, timeUsedSeconds: 48, tokenBudget: 8000, createdAt: 1000, updatedAt: 1048 };
 
@@ -85,16 +97,105 @@ test("a live removal updates the open branch and both search surfaces before the
   t.after(() => stream.emit("close"));
   await handle({ method: "GET", headers: { authorization: "Bearer actions-only" } }, stream,
     new URL("http://localhost/api/" + branch + "/stream?view=mobile"));
+  const branchEvent = (itemId, delta) => peer.emit("notification", { method: "item/agentMessage/delta",
+    params: { threadId: id(32), turnId: "old", itemId, delta } });
+  branchEvent("visible", "Keep this");
+  const cursor = events.match(/id: ([^\n]+)/)[1];
+  branchEvent("retired", "OldReply");
+  assert.match(events, /OldReply/);
   events = "";
   peer.emit("notification", { method: "item/removed", params: { threadId: id(31), turnId: "old", itemId: "retired" } });
   assert.match(events, /history\/changed/);
   assert.ok(events.includes(id(32)) && !events.includes(id(31)));
+  branchEvent("retired", "OldReply");
+  assert.doesNotMatch(events, /OldReply/);
+  const resumed = await replay(32, cursor);
+  assert.match(resumed, /history\/changed/);
+  assert.doesNotMatch(resumed, /OldReply|Keep this|replay-gap/);
+  const cold = await replay(32);
+  assert.doesNotMatch(cold, /OldReply/);
+  assert.match(cold, /Keep this/);
   const next = await request(branch + "?view=compact&sync=1&base=" + initial.syncToken);
   assert.ok(initial.thread.inheritedRevision && next.thread.inheritedRevision !== initial.thread.inheritedRevision);
   assert.deepEqual(next.turns[0].items.map(item => item.type), ["userMessage"]);
   assert.equal(next.retained?.old, undefined);
   assert.deepEqual((await request(branch + "/message-index?q=OldReply")).data, []);
   assert.deepEqual((await request(search)).data, []);
+
+  // More activity than both replay limits, with the source file still unchanged.
+  for (let i = 0; i < 251; i++) {
+    peer.emit("notification", { method: "item/removed", params: { threadId: id(31), itemId: "later-" + i } });
+  }
+  const afterItemLimit = await request(branch + "/turns/old");
+  assert.deepEqual(afterItemLimit.turn.items.map(item => item.type), ["userMessage"]);
+  const stable = await request(branch + "?view=compact");
+  await create(1032);
+  for (let i = 0; i < 33; i++) {
+    peer.emit("notification", { method: "item/started", params: { threadId: id(1000 + i), item: { type: "agentMessage", id: "retired", text: "Independent" } } });
+  }
+  peer.emit("disconnected");
+  peer.emit("notification", { method: "item/agentMessage/delta", params: { threadId: id(31), itemId: "retired", delta: "OldReply" } });
+  branchEvent("retired", "OldReply");
+  assert.doesNotMatch(await replay(31), /OldReply/);
+  assert.doesNotMatch(await replay(32), /OldReply/);
+  assert.match(await replay(1032), /Independent/);
+  const later = await request(branch + "?view=compact");
+  assert.equal(later.thread.inheritedRevision, stable.thread.inheritedRevision);
+  assert.deepEqual(later.turns[0].items.map(item => item.type), ["userMessage"]);
+  assert.deepEqual((await request("threads/" + id(31))).turns[0].items.map(item => item.type), ["userMessage"]);
+  assert.deepEqual((await request(branch + "/message-index?q=OldReply")).data, []);
+  assert.deepEqual((await request(search)).data, []);
+  peer.emit("notification", { method: "account/updated", params: {} });
+  assert.equal((await request(search)).data.length, 2);
+  assert.doesNotMatch(await replay(1032), /Independent/);
+});
+
+test("a cold fork replay and old pages honor scoped removals across gaps without hiding reused IDs", async t => {
+  let peer;
+  t.mock.method(CodexClient.prototype, "listModels", async function() { peer = this; return { data: [] }; });
+  await request("models");
+  const line = (type, payload) => JSON.stringify({ type, timestamp: "2026-12-30T10:00:00Z", payload }) + "\n";
+  const turn = (turn_id, text) => line("event_msg", { type: "task_started", turn_id }) +
+    line("event_msg", { type: "user_message", turn_id, message: "Question " + turn_id }) +
+    line("event_msg", { type: "item_completed", turn_id, item: { type: "AgentMessage", id: "answer", text } }) +
+    line("event_msg", { type: "item_completed", turn_id, item: { type: "ImageView", id: "pic", path: "/example/" + turn_id + ".png" } }) +
+    line("event_msg", { type: "task_complete", turn_id });
+  const prefix = line("session_meta", row(33)) + turn("first", "RetiredLabel") + turn("second", "KeepLabel");
+  await fs.writeFile(file(33), prefix + Array.from({ length: 13 }, (_, i) => turn("tail" + i, "Later")).join(""));
+  await fs.writeFile(file(34), line("session_meta", row(34, { forked_from_id: id(33),
+    history_base: { thread_id: id(33), end_ordinal_exclusive: 11, end_byte_offset: Buffer.byteLength(prefix) } })) + turn("own", "OwnLabel"));
+  const emit = (n, turnId, method, fields) => peer.emit("notification", { method, params: { threadId: id(n), turnId, ...fields } });
+  const page = "threads/" + id(33) + "?view=compact&sync=1";
+  const original = await request(page);
+  assert.equal(original.hasMoreBefore, true);
+  assert.equal(original.thread.inheritedRevision, undefined);
+  for (const [tid, delta] of [["first", "RetiredLabel"], ["second", "KeepLabel"], ["own", "OwnLabel"]]) {
+    emit(34, tid, "item/agentMessage/delta", { itemId: "answer", delta });
+    emit(34, tid, "item/completed", { item: { type: "imageView", id: "pic", path: "/example/" + tid + ".png" } });
+  }
+  emit(33, "first", "item/removed", { itemId: "answer" });
+  emit(33, "first", "item/removed", { itemId: "pic" });
+  const cold = await replay(34);
+  assert.doesNotMatch(cold, /RetiredLabel|first\.png/);
+  for (const keep of ["KeepLabel", "OwnLabel", "second.png", "own.png"]) assert.ok(cold.includes(keep), keep);
+  for (let i = 0; i < 33; i++) emit(2000 + i, "new", "item/started", { item: { type: "agentMessage", id: "x" } });
+  assert.match(await replay(33, "lost"), /replay-gap/);
+  const latest = await request(page);
+  assert.deepEqual(latest.turns, original.turns);
+  assert.ok(latest.thread.inheritedRevision);
+  const old = await request(route(33, "turns/first"));
+  assert.deepEqual(old.turn.items.map(item => item.type), ["userMessage"]);
+  const second = await request(route(33, "turns/second"));
+  assert.deepEqual(second.turn.items.map(item => item.type), ["userMessage", "agentMessage", "imageArtifact"]);
+  assert.deepEqual((await request("threads/" + id(34))).turns.map(turn => turn.items.length), [1, 3, 3]);
+  assert.deepEqual((await request("search/messages?q=RetiredLabel")).data, []);
+  assert.equal((await request("search/messages?q=KeepLabel")).data.length, 2);
+  const repeated = (await request("search/messages?q=Later")).data.filter(hit => hit.threadId === id(33));
+  assert.equal(repeated.length, 13);
+  assert.equal(new Set(repeated.map(hit => hit.id)).size, 13);
+  emit(33, undefined, "item/removed", { itemId: "answer" });
+  assert.deepEqual((await request("search/messages?q=KeepLabel")).data, []);
+  peer.emit("notification", { method: "account/updated", params: {} });
 });
 
 test("a late file-only removal invalidates a paged branch without changing it on ordinary appends", { timeout: 5000 }, async t => {
@@ -125,11 +226,16 @@ test("a late file-only removal invalidates a paged branch without changing it on
   events = "";
   await fs.appendFile(file(35), turn("not inherited"));
   assert.equal((await request(branch)).thread.inheritedRevision, initial.thread.inheritedRevision);
+  const sourcePage = "threads/" + id(35) + "?view=compact&limit=1";
+  const oldSource = await request(sourcePage);
   await fs.appendFile(file(35), reply({ display: { mode: "hide" } }));
   notifyHistoryChanged(file(35));
   await notice.promise;
   assert.ok(events.includes(id(36)) && !events.includes(id(35)) && !events.includes("RetiredResponse"));
   const next = await request(branch + "?view=compact");
+  const newSource = await request(sourcePage);
+  assert.deepEqual(newSource.turns, oldSource.turns);
+  assert.ok(newSource.thread.inheritedRevision && newSource.thread.inheritedRevision !== oldSource.thread.inheritedRevision);
   assert.ok(initial.thread.inheritedRevision && next.thread.inheritedRevision !== initial.thread.inheritedRevision);
   assert.deepEqual(next.turns, initial.turns);
   assert.equal((await request(firstPage)).turns[0].items.length, 1);

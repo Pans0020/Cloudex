@@ -140,12 +140,23 @@ export function indexedTurns(segments, options, normalize) {
       SELECT thread_id, turn_id AS id, status, started_at AS startedAt, completed_at AS completedAt,
         duration_ms AS durationMs, error_json FROM thread_turns WHERE thread_id = ?`;
     const metadata = db.prepare(columns + " ORDER BY rollout_ordinal");
+    // On current schemas one covering-index lookup per closed turn detects
+    // late updates outside this page. Never scan the omitted item bodies.
+    const revisedTurns = [];
+    const revisionQuery = !options.messagesOnly && db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_thread_items_by_turn_updated_page'"
+    ).get() && db.prepare(`SELECT turn_id,
+      (SELECT max(updated_at_ordinal) FROM thread_items i
+       WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id) AS revised
+      FROM thread_turns t WHERE thread_id=? AND rollout_end_ordinal IS NOT NULL
+      AND revised > rollout_end_ordinal ORDER BY rollout_ordinal`);
     const turns = [];
     for (const { id, size, endByte, endOrdinal } of segments) {
       const row = projection.get(id);
       if (!row || (size !== null && row.next_rollout_byte_offset !== size)) return null;
       if (!endOrdinal) {
         turns.push(...metadata.all(id));
+        if (revisionQuery) revisedTurns.push(...revisionQuery.all(id));
         continue;
       }
       // A fork starts before or just after a turn. Verify both coordinates
@@ -174,6 +185,7 @@ export function indexedTurns(segments, options, normalize) {
     }
     if (!turns.length || new Set(turns.map(t => t.id)).size !== turns.length) return null;
     const page = turnWindow(turns, options);
+    if (revisedTurns.length) page.visibilityRevision = hash("sha256", JSON.stringify(revisedTurns), "base64url");
     // Return all user messages (including steers), plans, answers and image
     // sources. A compact page never materializes command output or full diffs.
     const items = db.prepare(`

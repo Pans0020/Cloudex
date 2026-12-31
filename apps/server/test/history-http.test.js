@@ -107,6 +107,43 @@ test('directory and compact jumps never mistake stopped progress notes for answe
   assert.deepEqual((await read('search/messages?q=progress')).data, []);
   assert.equal((await read('search/messages?q=reply')).data.length, 4);
 });
+test('remote search reads empty list summaries, checks visible turns and excludes private progress', async t => {
+  const page = { ...thread, id: 'page-search', historyMode: 'paginated', turns: [] };
+  const legacy = { ...thread, id: 'legacy-search', turns: [] };
+  const result = [
+    { id: 'q', type: 'userMessage', content: [{ type: 'text', text: '核对  地图' }] },
+    { id: 'c', type: 'agentMessage', text: '核对 地图 private-progress', phase: 'commentary' },
+    { id: 'r', type: 'agentMessage', text: '已核对 地图。', phase: 'final_answer' },
+    { id: 'h', type: 'agentMessage', text: '核对 地图 private-hidden', phase: 'final_answer', moderation: { moderated: true } },
+  ];
+  const itemRequests = [];
+  t.mock.method(CodexClient.prototype, 'request', async (method, params) => {
+    if (method === 'thread/list') {
+      assert.equal(params.currentAccountOnly, true);
+      return { data: params.archived || params.ancestorThreadId ? [] : [page, legacy] };
+    }
+    if (method === 'thread/read') {
+      if (params.threadId === page.id) return { thread: page };
+      assert.equal(params.threadId, legacy.id);
+      return { thread: params.includeTurns ? { ...legacy, turns: [{ id: 'old', status: 'completed', items: result }] } : legacy };
+    }
+    if (method === 'thread/turns/list') return { data: [{ id: 'new', status: 'completed' }] };
+    if (method === 'thread/items/list') {
+      itemRequests.push(params.turnId);
+      return { data: result.map(item => ({ item, turnId: 'new' })) };
+    }
+    throw Object.assign(new Error('unsupported'), { error: { code: -32601 } });
+  });
+  const res = response();
+  await handle(req, res, new URL('http://localhost/api/search/messages?q=' + encodeURIComponent('核对 地图')));
+  const found = JSON.parse(res.chunks.join('')).data;
+  assert.deepEqual(found.map(hit => [hit.threadId, hit.turnId, hit.messageId]), [
+    [page.id, 'new', 'q'], [page.id, 'new', 'r'], [legacy.id, 'old', 'q'], [legacy.id, 'old', 'r'],
+  ]);
+  assert.deepEqual(itemRequests, ['new']);
+  assert.doesNotMatch(JSON.stringify(found), /private/);
+});
+
 test('SSE tells reverse proxies to deliver events immediately', async () => {
   const res = response();
   try {
@@ -206,7 +243,8 @@ test('removed or hidden images stay out of replay and stale pages without droppi
     await handle(req, stale, new URL(base + '?view=compact'));
     for (const res of [live, mobile, legacy, stale]) {
       const text = res.chunks.join('');
-      assert.doesNotMatch(text, /private-|imageArtifact|images-images|PRIVATE/);
+      assert.doesNotMatch(text, /private-|"type":"imageArtifact"|images-images|PRIVATE/);
+      if (res !== stale) assert.match(text, /"itemId":"a-images","itemType":"imageArtifact"/);
       if (res !== live) {
         assert.match(text, /VISIBLE_REPLY/);
         assert.match(text, /notes\.pdf/);

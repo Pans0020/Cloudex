@@ -53,6 +53,26 @@ test('summary reads append only, follow index renames, and agree with full histo
   assert.equal(completed.turns[0].items.at(-1).text, '完成');
 });
 
+test('a title written during the rollout scan is picked up with one index stat', async t => {
+  const index = path.join(root, 'session_index.jsonl');
+  const files = Array.from({ length: 14 }, (_, i) => path.join(process.env.CODEX_SESSIONS_DIR,
+    'rollout-2026-10-03T04-00-00-10000000-0000-4000-8000-' + String(i + 301).padStart(12, '0') + '.jsonl'));
+  await Promise.all(files.map(target => fs.writeFile(target, line('event_msg', { type: 'user_message', message: 'extra' }))));
+  t.after(() => Promise.all(files.map(target => fs.unlink(target))));
+  const stat = fs.stat;
+  let checks = 0;
+  t.mock.method(fs, 'stat', async (target, ...args) => {
+    if (target === index) checks++;
+    if (target === files.at(-1)) {
+      await fs.writeFile(index, JSON.stringify({ id, thread_name: 'Renamed while scanning' }) + '\n');
+    }
+    return stat(target, ...args);
+  });
+  const rows = await listCliThreads();
+  assert.equal(rows.find(thread => thread.id === id).name, 'Renamed while scanning');
+  assert.equal(checks, 1);
+});
+
 test('partial UTF-8 records, truncation, and atomic replacement do not lose history', async () => {
   const prefix = line('session_meta', { id, cwd: '/project' });
   const message = Buffer.from(line('event_msg', { type: 'user_message', turn_id: 't2', message: '分块中文🙂' }));

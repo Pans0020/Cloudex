@@ -13,7 +13,7 @@ await Promise.all([sessions, archived].map(dir => fs.mkdir(dir)));
 after(() => fs.rm(home, { recursive: true, force: true }));
 Object.assign(process.env, { CODEX_HOME: home, CODEX_SESSIONS_DIR: sessions, CODEX_ARCHIVED_SESSIONS_DIR: archived,
   CLOUDEX_STATE_DIR: home, CLOUDEX_AGENT_PROVIDER: "codex", CLOUDEX_HISTORY_SOURCE: "cli-local" });
-const { readCliThreadById, cliMessageReader } = await import("../src/cli-sessions.js");
+const { readCliThread, readCliThreadById, cliMessageReader } = await import("../src/cli-sessions.js");
 
 const file = (id, dir = sessions) => path.join(dir, "rollout-2026-12-31-" + id + ".jsonl");
 const line = (type, payload) => JSON.stringify({ type, timestamp: "2026-12-31T10:00:00Z", payload }) + "\n";
@@ -126,6 +126,150 @@ test("late hide is respected on the branch without copying revisions, in both de
   assert.deepEqual(messages(await (await cliMessageReader())(branch)), []);
 });
 
+test("image moderation applies before first display and after replay, only in the original turn", async () => {
+  const root = randomUUID();
+  const completed = (turn_id, item) => line("event_msg", { type: "item_completed", turn_id, item });
+  const image = { type: "ImageGeneration", id: "gen", saved_path: "/example/first.png" };
+  const hide = { display: { mode: "hide" } };
+  const text = { type: "AgentMessage", id: "plain-images", text: "Keep this reply" };
+  const output = (turn_id, fields) => line("response_item", { type: "function_call_output",
+    call_id: "out", id: "unrelated", internal_chat_message_metadata_passthrough: { turn_id }, ...fields });
+  const inline = { output: [{ type: "image", mimeType: "image/png", data: "AA==" }] };
+  await fs.writeFile(file(root), header(root) + turn("first") +
+    completed("first", { ...image, id: "private", moderation: hide }) +
+    completed("first", { ...image, id: "private" }) +
+    completed("first", { type: "ImageView", id: "pending", moderation: hide }) +
+    completed("first", { type: "ImageView", id: "pending", path: "/example/hidden.png" }) +
+    completed("first", text) +
+    completed("first", { type: "ImageView", id: "plain", moderation: hide }) +
+    completed("first", image) + output("first", inline) + turn("second") +
+    completed("second", { ...image, saved_path: "/example/second.png", moderation: { moderated: true, display: { mode: "show" } } }) +
+    output("second", inline));
+  const visible = async () => (await readCliThreadById(root)).turns.map(t =>
+    t.items.filter(item => item.type !== "userMessage").map(item => item.id));
+  assert.deepEqual(await visible(), [["plain-images", "gen-images", "out-images"], ["gen-images", "out-images"]]);
+  await fs.appendFile(file(root), completed("first", { type: "ImageGeneration", id: "gen", moderation: hide }) +
+    completed("first", image) + output("first", { moderation: { moderated: true } }) + output("first", inline) +
+    line("response_item", { type: "image_view", id: "next", path: "/example/next.png" }));
+  assert.deepEqual(await visible(), [["plain-images"], ["gen-images", "out-images", "next-images"]]);
+});
+
+test("late image-only restrictions invalidate a fork without inheriting later tool output", async () => {
+  const root = randomUUID(), branch = randomUUID();
+  const record = (type, payload) => JSON.stringify({ timestamp: "2026-12-31T10:00:00Z", type, payload }) + "\n";
+  const mcp = fields => record("event_msg", { type: "item_completed", turn_id: "before",
+    item: { type: "McpToolCall", id: "mcp", server: "srv", tool: "tool", ...fields } });
+  const result = fields => record("response_item", { type: "function_call_output", call_id: "response", ...fields });
+  const content = [{ type: "image", mimeType: "image/png", data: "AA==" }];
+  const upload = record("event_msg", { type: "item_completed", turn_id: "before", item: {
+    type: "UserMessage", id: "upload-images", content: [{ type: "local_image", path: "/example/keep.png" }],
+  } });
+  const prefix = header(root) + turn("before") + upload + mcp({ result: { content } }) + result({ output: content });
+  await fs.writeFile(file(root), prefix);
+  await fs.writeFile(file(branch), header(branch, root, cut(root, prefix)) + turn("own"));
+  const initial = await readCliThreadById(branch);
+  const images = turns => turns.flatMap(t => t.items).filter(i => i.type === "imageArtifact").map(i => i.id);
+  assert.deepEqual(images(initial.turns), ["mcp-images", "response-images"]);
+  const moderation = { display: { mode: "hide" } };
+  await fs.appendFile(file(root), mcp({ moderation }) + result({ output: "x".repeat(300 * 1024), moderation }) +
+    record("response_item", { type: "image_view", id: "upload", moderation }) +
+    record("response_item", { type: "image_view", id: "later", path: "/example/later.png" }));
+  const detail = await readCliThreadById(branch);
+  assert.deepEqual(images(detail.turns), []);
+  assert.equal(detail.turns[0].items.find(i => i.id === "upload-images").content[0].path, "/example/keep.png");
+  assert.deepEqual(detail.historyBase, [...initial.historyBase, ["before", "mcp-images"], ["before", "response-images"]]);
+  assert.deepEqual(images(await (await cliMessageReader())(branch)), []);
+  assert.equal(detail.visibilityRevision, undefined);
+  const source = await readCliThreadById(root);
+  assert.deepEqual(images(source.turns), ["later-images"]);
+  assert.ok(source.visibilityRevision);
+});
+
+test("JSONL visibility revisions track local restrictions independently of ordinary output and inherited history", async () => {
+  const root = randomUUID(), branch = randomUUID();
+  const prefix = header(root) + turn("inherited");
+  await fs.writeFile(file(root), prefix);
+  const completed = item => line("event_msg", { type: "item_completed", turn_id: "own", item });
+  const reply = { type: "AgentMessage", id: "answer", text: "sensitive text" };
+  const image = { type: "ImageView", id: "photo", path: "/example/private.png" };
+  const hide = item => completed({ ...item, moderation: { display: { mode: "hide" } } });
+  const local = header(branch, root, cut(root, prefix)) + turn("own") + completed(reply) + completed(image);
+  await fs.writeFile(file(branch), local);
+  const revision = async () => (await readCliThreadById(branch)).visibilityRevision;
+  assert.equal(await revision(), undefined);
+  await fs.appendFile(file(branch), line("response_item", {
+    type: "function_call_output", call_id: "plain", output: "tool text", moderation: { moderated: true },
+  }));
+  assert.equal(await revision(), undefined);
+  await fs.appendFile(file(branch), turn("later") + hide(reply));
+  const first = await revision();
+  assert.match(first, /^[a-zA-Z0-9_-]{43}$/);
+  await fs.appendFile(file(branch), turn("more") + hide(reply));
+  assert.equal(await revision(), first);
+  await fs.appendFile(file(branch), hide(image));
+  const both = await revision();
+  assert.ok(both && both !== first);
+  await fs.writeFile(file(branch), local + hide(image) + hide(reply));
+  assert.equal(await revision(), both);
+  await fs.writeFile(file(branch), local);
+  assert.equal(await revision(), undefined);
+});
+
+test("four closed ancestors reuse filtered turns and recheck continuations beyond the cut", async t => {
+  const ancestors = Array.from({ length: 4 }, () => randomUUID());
+  const leaf = randomUUID(), root = ancestors[0];
+  const image = mode => line("event_msg", { type: "item_completed", turn_id: "a0",
+    item: { type: "ImageView", id: "view", path: "/example/one.png", moderation: { display: { mode } } } });
+  let base;
+  for (const [i, id] of ancestors.entries()) {
+    const prefix = header(id, ancestors[i - 1], base) + turn("a" + i) + (i === 0 ? image("show") :
+      line("event_msg", { type: "agent_message", turn_id: "a" + i, message: "answer " + i }));
+    await fs.writeFile(file(id), prefix + line("response_item", {
+      type: "function_call_output", call_id: "tool", output: "x".repeat(96 * 1024),
+    }));
+    base = cut(id, prefix, base?.end_ordinal_exclusive);
+  }
+  await fs.writeFile(file(leaf), header(leaf, ancestors.at(-1), base) + turn("own"));
+  const sources = new Set(ancestors.map(id => file(id)));
+  const open = fs.open;
+  let opened = 0;
+  t.mock.method(fs, "open", async (path, ...args) => {
+    if (sources.has(path)) opened++;
+    return open(path, ...args);
+  });
+  const read = () => readCliThreadById(leaf);
+  const initial = await read();
+  assert.deepEqual(ids(initial), ["a0", "a1", "a2", "a3", "own"]);
+  const hasImage = detail => detail.turns[0].items.some(i => i.id === "view-images");
+  assert.ok(hasImage(initial));
+  opened = 0;
+  assert.ok(hasImage(await read()));
+  assert.equal(opened, 0);
+  const suffix = file(root).replace(".jsonl", "_" + randomUUID() + ".jsonl");
+  sources.add(suffix);
+  await fs.writeFile(suffix, image("hide"));
+  const hidden = await read();
+  assert.equal(hasImage(hidden), false);
+  assert.deepEqual(hidden.historyBase, [...initial.historyBase, ["a0", "view-images"]]);
+  // Evict every ancestor from the four detail slots.
+  for (let i = 0; i < 4; i++) {
+    const id = randomUUID();
+    await fs.writeFile(file(id), header(id) + turn("other"));
+    await readCliThread(file(id));
+  }
+  opened = 0;
+  const repeated = await read();
+  assert.equal(hasImage(repeated), false);
+  assert.deepEqual(repeated.historyBase, hidden.historyBase);
+  assert.equal(opened, 0);
+  await fs.writeFile(suffix, image("show"));
+  assert.ok(hasImage(await read()));
+  await fs.appendFile(suffix, image("hide"));
+  assert.equal(hasImage(await read()), false);
+  await fs.unlink(suffix);
+  assert.ok(hasImage(await read()));
+});
+
 test("reopening a stable branch does not re-read its large inherited tool output", async t => {
   const root = randomUUID(), branch = randomUUID();
   const prefix = header(root) + turn("before") + line("response_item", {
@@ -186,6 +330,11 @@ test("projected forks page across the cut and never import subsequently revised 
       db.prepare("INSERT INTO thread_items VALUES(?,?,'userMessage',?,1000,NULL,NULL,?,?)").run(thread, id,
         JSON.stringify({ type: "userMessage", id: "projected-" + id, content: [{ type: "text", text: id }] }), ordinal + 1, ordinal + 1);
     }
+    db.exec("CREATE INDEX idx_thread_items_by_turn_updated_page ON thread_items(thread_id,turn_id,updated_at_ordinal)");
+    const rootPage = () => readCliThreadById(root, { limit: 1, compact: true });
+    const latest = await rootPage();
+    assert.deepEqual(ids(latest), ["ignored"]);
+    assert.equal(latest.visibilityRevision, undefined);
     const page = await readCliThreadById(fork, { limit: 1 });
     assert.equal(page.hasMoreBefore, true);
     assert.deepEqual(ids(page), ["own"]);
@@ -202,6 +351,14 @@ test("projected forks page across the cut and never import subsequently revised 
     changeEnd.run(6, byte);
     db.prepare("UPDATE thread_items SET item_json=?, updated_at_ordinal=8 WHERE turn_id='first'").run(
       JSON.stringify({ type: "userMessage", id: "changed", content: [{ type: "text", text: "too late" }] }));
+    const revised = await rootPage();
+    assert.deepEqual(revised.turns, latest.turns);
+    assert.ok(revised.visibilityRevision);
+    db.exec("UPDATE thread_items SET updated_at_ordinal=9 WHERE turn_id='first'");
+    const later = await rootPage();
+    assert.notEqual(later.visibilityRevision, revised.visibilityRevision);
+    db.exec("UPDATE thread_items SET updated_at_ordinal=9 WHERE turn_id='ignored'");
+    assert.equal((await rootPage()).visibilityRevision, later.visibilityRevision);
     const actual = await readCliThreadById(fork);
     assert.deepEqual(ids(actual), ["first", "second", "own"]);
     assert.equal(actual.turns[0].items[0].content[0].text, "first");

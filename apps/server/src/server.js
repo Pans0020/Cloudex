@@ -15,7 +15,7 @@ import { clearIndexedHistory, turnWindow } from "./codex-history-index.js";
 import { codexPages, loadNativeItems, readNativeThread } from "./codex-pages.js";
 import { imageArtifact, isHiddenAgentMessage, nativeItem } from "./codex-items.js";
 import { clearMobileHistory, mobileHistoryPage } from "./mobile-history.js";
-import { archiveCliThread, clearForkHistory, cliMessageReader, findSessionFiles, listCliThreads, readCliThreadById, supportsCompressedHistory, threadIdFromPath, watchCliSessions } from "./cli-sessions.js";
+import { archiveCliThread, clearForkHistory, cliForkSources, cliMessageReader, findSessionFiles, listCliThreads, readCliThreadById, supportsCompressedHistory, threadIdFromPath, watchCliSessions } from "./cli-sessions.js";
 import {
   isWindowsPlatform,
   resumeThread as resumeWindowsThread,
@@ -44,6 +44,10 @@ const pendingWrites = new Set();
 const recentWrites = new Set();
 const globalSubscribers = new Set();
 const eventHistory = new Map();
+// Keep only identifiers for live removals. Unlike the replay buffer, these
+// must survive token churn, switching threads and a temporary disconnect.
+const removedItems = new Map();
+let historyAccount = 0;
 const forkSources = new Map();
 const pendingApprovals = new Map();
 const pendingInputs = new Map();
@@ -564,34 +568,75 @@ function broadcastGlobal(event, data) {
 }
 
 const imageSuffix = "-images";
-function removedItem(hidden, item) {
-  const id = item?.id;
-  return hidden?.size && (hidden.has(id) || (item?.type === "imageArtifact"
-    && typeof id === "string" && id.endsWith(imageSuffix) && hidden.has(id.slice(0, -imageSuffix.length))));
+function wasRemoved(threadId, turnId, id, type, sources = forkSources.get(threadId)) {
+  if (!removedItems.size || id == null) return false;
+  const sourceId = type === "imageArtifact" && typeof id === "string" && id.endsWith(imageSuffix)
+    ? id.slice(0, -imageSuffix.length) : null;
+  // Some older peers omit the turn on a removal or a later delta. A missing
+  // turn cannot establish that a reused item ID belongs to a different turn.
+  const matches = turns => turns && (turnId == null || turns.has(null) || turns.has(turnId));
+  const hidden = key => {
+    const items = removedItems.get(key);
+    return items && (matches(items.get(id)) || (sourceId != null && matches(items.get(sourceId))));
+  };
+  return hidden(threadId) || sources?.some(hidden);
+}
+
+// A streamed prefix can predate a display decision. Remove it from replay,
+// including earlier full snapshots and copies already seen on a fork.
+function pruneReplay(threadId, history, removal) {
+  let removedImageId;
+  const includes = turn => turn?.items?.some(item => wasRemoved(threadId, turn.id, item?.id, item?.type));
+  history.records = history.records.filter(record => {
+    const { method, params } = record.message;
+    const turnId = params?.turnId ?? params?.turn?.id;
+    if (method === "item/removed") {
+      if (!removal || params.itemId !== removal.itemId || turnId !== removal.turnId) return true;
+      removedImageId ??= record.removedImageId;
+      return false;
+    }
+    if (typeof removal?.itemId === "string" && (removal.turnId == null || turnId == null || removal.turnId === turnId)
+        && params?.item?.type === "imageArtifact" && params.item.id === removal.itemId + imageSuffix) {
+      removedImageId = params.item.id;
+    }
+    return !wasRemoved(threadId, turnId, params?.itemId)
+      && !wasRemoved(threadId, turnId, params?.item?.id, params?.item?.type)
+      && !includes(params?.turn) && !params?.thread?.turns?.some(includes);
+  });
+  history.bytes = history.records.reduce((sum, record) => sum + record.bytes, 0);
+  return removedImageId;
+}
+
+function registerFork(threadId, sources) {
+  if (!sources?.length || !threadId || sources.includes(threadId)) return;
+  const previous = forkSources.get(threadId);
+  forkSources.delete(threadId);
+  forkSources.set(threadId, sources);
+  const history = eventHistory.get(threadId);
+  if (history && sources.some(id => !previous?.includes(id) && removedItems.has(id))) pruneReplay(threadId, history);
+  if (forkSources.size > 64) {
+    for (const id of forkSources.keys()) {
+      if (id !== threadId && !subscribers.has(id) && !eventHistory.has(id)) { forkSources.delete(id); break; }
+    }
+  }
+}
+
+function forkLineage(parent) {
+  return typeof parent === "string" && parent ? [...forkSources.get(parent) || [], parent] : undefined;
 }
 
 function remember(message) {
   const threadId = getThreadId(message);
   if (!threadId) return null;
-  const history = eventHistory.get(threadId) || { records: [], bytes: 0, truncated: false, hidden: new Set() };
+  const history = eventHistory.get(threadId) || { records: [], bytes: 0, truncated: false };
   let removedImageId;
   if (message.method === "item/removed") {
-    const id = message.params.itemId;
-    history.hidden.add(id);
-    if (history.hidden.size > EVENT_HISTORY_LIMIT) history.hidden.delete(history.hidden.values().next().value);
-    // A streamed prefix can predate the display decision. A reconnect must
-    // never play it back, including inside an earlier full turn snapshot.
-    history.records = history.records.filter(record => {
-      const params = record.message.params;
-      if (typeof id === "string" && params?.item?.type === "imageArtifact" && params.item.id === id + imageSuffix) {
-        removedImageId = params.item.id;
-      }
-      if (params?.itemId === id && record.removedImageId) removedImageId = record.removedImageId;
-      const includes = turn => turn?.items?.some(item => removedItem(history.hidden, item));
-      return params?.itemId !== id && !removedItem(history.hidden, params?.item) && !includes(params?.turn)
-        && !params?.thread?.turns?.some(includes);
-    });
-    history.bytes = history.records.reduce((sum, record) => sum + record.bytes, 0);
+    const { itemId, turnId } = message.params;
+    if (!removedItems.has(threadId)) removedItems.set(threadId, new Map());
+    const hidden = removedItems.get(threadId);
+    if (!hidden.has(itemId)) hidden.set(itemId, new Set());
+    hidden.get(itemId).add(turnId ?? null);
+    removedImageId = pruneReplay(threadId, history, message.params);
   }
   const record = { id: `${eventEpoch}:${++eventSequence}`, message, removedImageId, bytes: Buffer.byteLength(JSON.stringify(message)) };
   history.records.push(record);
@@ -607,9 +652,10 @@ function remember(message) {
 }
 
 function writeThreadRecord(res, { message, id, removedImageId }) {
+  if (message.method === "history/changed") return writeSse(res, "history/changed", message.params, id);
   // Advance the replay cursor only after both removals have been delivered.
   if (removedImageId) writeSse(res, "notification", {
-    method: "item/removed", params: { ...message.params, itemId: removedImageId },
+    method: "item/removed", params: { ...message.params, itemId: removedImageId, itemType: "imageArtifact" },
   });
   if (res.cloudexMobile) {
     const { method, params } = message;
@@ -684,31 +730,48 @@ function publish(message) {
     message = { method: message.method, params: { threadId, turnId: params?.turnId } };
   } else if (message.method === "item/removed") {
     const itemId = params?.itemId ?? params?.item?.id;
-    if (itemId == null) return;
-    message = { method: message.method, params: { threadId, turnId: params?.turnId, itemId } };
+    if (typeof itemId !== "string" && !Number.isSafeInteger(itemId)) return;
+    const turnId = typeof params?.turnId === "string" && params.turnId ? params.turnId : undefined;
+    message = { method: message.method, params: { threadId, turnId, itemId } };
   } else {
-    const id = params?.item?.id || params?.itemId;
-    if (id && eventHistory.get(threadId)?.hidden.has(id)) return;
+    const id = params?.item?.id ?? params?.itemId;
+    if (message.method === "thread/started") registerFork(threadId, forkLineage(params?.thread?.forkedFromId));
+    if (wasRemoved(threadId, params?.turnId, id, params?.item?.type)) return;
     if (isHiddenAgentMessage(params?.item)) {
-      if (threadId && id) publish({ method: "item/removed", params: { threadId, turnId: params.turnId, itemId: id } });
+      if (threadId && id != null) publish({ method: "item/removed", params: { threadId, turnId: params.turnId, itemId: id } });
       return;
     }
     if (params?.item) {
       const item = withMediaReferences(params.item);
-      if (removedItem(eventHistory.get(threadId)?.hidden, item)) return;
+      if (wasRemoved(threadId, params.turnId, item.id, item.type)) return;
       message = { ...message, params: { ...params, item } };
     } else if (params?.turn?.items || params?.thread?.turns) {
-      // A full snapshot can declare a restriction after an earlier copy of
-      // the same item. Register all removals before filtering any turn.
-      for (const turn of params.turn?.items ? [params.turn] : params.thread.turns) {
-        for (const item of turn.items || []) if (threadId && item?.id && isHiddenAgentMessage(item)
-          && !eventHistory.get(threadId)?.hidden.has(item.id)) {
-          publish({ method: "item/removed", params: { threadId, turnId: turn.id, itemId: item.id } });
+      // A snapshot may repeat the same tool image in several turns, with
+      // the display decision attached only to its final copy. Reuse of an
+      // ID for a different image is legitimate and must survive.
+      const blockedImages = new Map();
+      const turns = params.turn?.items ? [params.turn] : params.thread.turns;
+      for (const turn of turns) {
+        for (const item of turn.items || []) {
+          if (!threadId || item?.id == null || !isHiddenAgentMessage(item)) continue;
+          if (!wasRemoved(threadId, turn.id, item.id, item.type)) {
+            publish({ method: "item/removed", params: { threadId, turnId: turn.id, itemId: item.id } });
+          }
+          const artifact = item.type === "imageArtifact" ? item : imageArtifact(item);
+          if (artifact?.attachments) {
+            if (!blockedImages.has(artifact.id)) blockedImages.set(artifact.id, new Set());
+            for (const image of artifact.attachments) if (image?.path) blockedImages.get(artifact.id).add(image.path);
+          }
         }
       }
-      const hidden = eventHistory.get(threadId)?.hidden;
       const clean = turn => !turn.items ? turn : { ...turn,
-        items: turn.items.filter(item => item && !isHiddenAgentMessage(item) && !removedItem(hidden, item)).map(withMediaReferences) };
+        items: turn.items.filter(item => {
+          if (!item || isHiddenAgentMessage(item) || wasRemoved(threadId, turn.id, item.id, item.type)) return false;
+          if (!blockedImages.size) return true;
+          const artifact = item.type === "imageArtifact" ? item : imageArtifact(item);
+          const paths = blockedImages.get(artifact?.id);
+          return !paths || !artifact.attachments?.some(image => paths.has(image?.path));
+        }).map(withMediaReferences) };
       message = { ...message, params: params.turn?.items
         ? { ...params, turn: clean(params.turn) }
         : { ...params, thread: { ...params.thread, turns: params.thread.turns.map(clean) } } };
@@ -724,6 +787,8 @@ function publish(message) {
     forkSources.clear();
     clearMobileHistory();
     eventHistory.clear();
+    removedItems.clear();
+    historyAccount++;
     latestThreadHierarchy = [];
     threadProviders.clear();
     invalidateThreadList();
@@ -738,9 +803,13 @@ function publish(message) {
   if (message.method === "item/removed") {
     // A display decision can precede the corresponding rollout update. Notify
     // open forks without forwarding any payload from the source conversation.
-    for (const [id, streams] of subscribers) {
-      if (!forkSources.get(id)?.includes(threadId)) continue;
-      for (const res of streams) writeSse(res, "history/changed", { threadId: id });
+    for (const [id, sources] of forkSources) {
+      if (!sources.includes(threadId)) continue;
+      const history = eventHistory.get(id);
+      if (!history && !subscribers.has(id)) continue;
+      if (history) pruneReplay(id, history);
+      const notice = remember({ method: "history/changed", params: { threadId: id } });
+      for (const res of subscribers.get(id) || []) writeThreadRecord(res, notice);
     }
   }
   const owned = ownedRunningThreads.get(threadId);
@@ -934,11 +1003,11 @@ function subscribeGlobal(res) {
   return cleanup;
 }
 
-function replayEvents(threadId, res, cursor) {
+function replayEvents(threadId, res, cursor, uncertainSource = false) {
   const entry = eventHistory.get(threadId);
   const history = entry?.records || [];
   const cursorIndex = cursor ? history.findIndex(record => record.id === cursor) : -1;
-  const resetRequired = cursor ? cursorIndex < 0 : Boolean(entry?.truncated);
+  const resetRequired = uncertainSource || (cursor ? cursorIndex < 0 : Boolean(entry?.truncated));
   writeSse(res, "replay-start", { threadId, resumed: Boolean(cursor), resetRequired });
   const records = resetRequired ? [] : cursor ? history.slice(cursorIndex + 1) : history;
   for (const record of records) writeThreadRecord(res, record);
@@ -1351,15 +1420,14 @@ async function listProviderThreads(archived = false, fresh = false) {
   return (await providerRows(load)).sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
 }
 
-function visibleTurns(threadId, turns, inheritedSources) {
-  const own = eventHistory.get(threadId)?.hidden;
-  const inherited = inheritedSources?.map(id => eventHistory.get(id)?.hidden).filter(set => set?.size);
-  if (!own?.size && !inherited?.length) return turns;
+function visibleTurns(threadId, turns, sources = forkSources.get(threadId)) {
+  if (!removedItems.has(threadId) && !sources?.some(id => removedItems.has(id))) return turns;
   return turns.map(turn => ({ ...turn, items: (turn.items || []).filter(item =>
-    !removedItem(own, item) && !inherited?.some(set => removedItem(set, item))) }));
+    !wasRemoved(threadId, turn.id, item.id, item.type, sources)) }));
 }
 
 async function readThreadDetail(threadId, options = {}) {
+  const account = historyAccount;
   const owned = ownedRunningThreads.get(threadId);
   const checkingWrite = owned?.unconfirmed;
   const provider = await providerForThread(threadId);
@@ -1381,28 +1449,26 @@ async function readThreadDetail(threadId, options = {}) {
   }
   const { turns, hasMoreBefore } = fullDetail.hasMoreBefore === undefined
     ? turnWindow(fullDetail.turns || [], options) : fullDetail;
-  const { inheritedSources } = fullDetail;
-  if (inheritedSources?.length) {
-    forkSources.delete(threadId);
-    forkSources.set(threadId, inheritedSources);
-    if (forkSources.size > 64) {
-      for (const id of forkSources.keys()) {
-        if (!subscribers.has(id)) { forkSources.delete(id); break; }
-      }
-    }
-  } else if (!subscribers.has(threadId)) forkSources.delete(threadId);
-  const visible = visibleTurns(threadId, turns, inheritedSources);
-  const page = await mergeApprovalHistory(threadId, visible.map(turn =>
-    ({ ...turn, items: (turn.items || []).map(withMediaReferences) })));
-  const { turns: _allTurns, ...thread } = fullDetail.thread;
-  if (inheritedSources?.length) {
-    // Changes to a closed prefix invalidate pages older than the current
-    // window. Ordinary new turns in the source leave this revision stable.
-    const hidden = inheritedSources.flatMap(id => [...eventHistory.get(id)?.hidden || []]);
-    thread.inheritedRevision = crypto.hash("sha256", JSON.stringify([fullDetail.historyBase, hidden]), "base64url");
-  }
+  const inheritedSources = fullDetail.inheritedSources?.length ? fullDetail.inheritedSources
+    : forkLineage(fullDetail.thread.forkedFromId) ?? forkSources.get(threadId);
+  const merged = await mergeApprovalHistory(threadId, turns);
   const known = flattenThreads(latestThreadHierarchy).find(summary => summary.id === threadId);
   const localHierarchy = known || provider !== "codex" ? [] : threadsWithHierarchy(await listCliThreads({ archived: null, includeSubagents: true }).catch(() => []));
+  if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+  registerFork(threadId, inheritedSources);
+  // Apply the latest restrictions after all asynchronous reads, before
+  // materializing any media or computing the mobile history revision.
+  const page = visibleTurns(threadId, merged, inheritedSources).map(turn =>
+    ({ ...turn, items: (turn.items || []).map(withMediaReferences) }));
+  const { turns: _allTurns, ...thread } = fullDetail.thread;
+  if (inheritedSources?.length || removedItems.has(threadId) || fullDetail.visibilityRevision) {
+    // Invalidate old pages even if the affected turn is outside the latest
+    // window or a replay gap swallowed the removal while the phone was away.
+    const hidden = [...inheritedSources || [], threadId].map(id =>
+      Array.from(removedItems.get(id) || [], ([item, turns]) => [item, [...turns]]));
+    thread.inheritedRevision = crypto.hash("sha256",
+      JSON.stringify([fullDetail.historyBase, fullDetail.visibilityRevision, hidden]), "base64url");
+  }
   const summary = known || flattenThreads(localHierarchy).find(summary => summary.id === threadId);
   const { isSubagent, ...relationship } = threadRelationship({ ...summary, ...thread, parentThreadId: thread.parentThreadId || summary?.parentThreadId });
   // Only the exact rollout revision can inherit a parent-reported terminal state.
@@ -1495,9 +1561,14 @@ function searchSnippet(normalized, query) {
 async function searchConversationMessages(query) {
   const trimmed = String(query || "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
   if (!trimmed) return [];
+  const account = historyAccount;
   const threads = await listAllThreads(false);
   const results = new Array(threads.length);
-  const readLocalMessages = hasCodexProvider() && config.historySource === "cli-local" ? await cliMessageReader(visibleTurns) : null;
+  const sources = new Map();
+  const readLocalMessages = hasCodexProvider() && config.historySource === "cli-local" ? await cliMessageReader((id, turns, inherited) => {
+    if (inherited?.length) sources.set(id, inherited);
+    return visibleTurns(id, turns, inherited);
+  }) : null;
   let next = 0;
   let count = 0;
   // Background search must leave disk capacity for opening the selected chat.
@@ -1514,7 +1585,7 @@ async function searchConversationMessages(query) {
           const snippet = searchSnippet(item.text, trimmed);
           if (!snippet) return [];
           return [{
-            id: `${thread.id}:${item.id}`,
+            id: `${thread.id}:${item.turnId}:${item.id}`,
             threadId: thread.id,
             messageId: item.id,
             turnId: item.turnId,
@@ -1528,7 +1599,9 @@ async function searchConversationMessages(query) {
       } catch { results[index] = []; }
     }
   }));
-  return results.flat().slice(0, 500);
+  if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+  // Later disk reads may have overlapped a removal in an earlier match.
+  return results.flat().filter(item => !wasRemoved(item.threadId, item.turnId, item.messageId, undefined, sources.get(item.threadId))).slice(0, 500);
 }
 
 function compactTurn({ omitted = 0, ...turn }, includeChanges) {
@@ -1723,6 +1796,9 @@ function snapshotFromThreads(threads) {
 }
 
 function scheduleThreadSync(reason, delay = changeBatchMs) {
+  // Standalone per-thread streams receive their own notifications. They
+  // have no consumer for a global list scan when background sync is off.
+  if (!syncInterval && !globalSubscribers.size) return;
   // A pending metadata scan must not hold up a connection or a new turn.
   const now = performance.now();
   const due = delay ? Math.max(now + delay, nextListScan) : now;
@@ -1731,7 +1807,7 @@ function scheduleThreadSync(reason, delay = changeBatchMs) {
   syncDueAt = due;
   syncTimer = setTimeout(() => {
     syncTimer = null;
-    if (!syncInterval && !globalSubscribers.size && !subscribers.size) return;
+    if (!syncInterval && !globalSubscribers.size) return;
     syncThreads(reason).catch((error) => console.warn(`Cloudex sync failed: ${error.message}`));
   }, Math.ceil(due - now));
 }
@@ -1768,6 +1844,7 @@ async function syncThreads(reason = "manual") {
 }
 
 export function notifyHistoryChanged(file) {
+  if (file && ["session_index.jsonl", "archived-cli-threads.json"].includes(path.basename(file))) invalidateThreadList();
   const threadId = file ? threadIdFromPath(file) : null;
   for (const id of subscribers.keys()) {
     if (!threadId || id === threadId || forkSources.get(id)?.includes(threadId)) changedHistoryThreads.add(id);
@@ -1784,7 +1861,6 @@ export function notifyHistoryChanged(file) {
 }
 
 function startThreadSync() {
-  scheduleThreadSync("startup", 0);
   if (hasCodexProvider() && config.historySource === "cli-local") {
     stopWatchingSessions = watchCliSessions(notifyHistoryChanged, {
       onMetadataChange: () => scheduleThreadSync("metadata-changed", 180),
@@ -1795,6 +1871,7 @@ function startThreadSync() {
     });
   }
   syncInterval = setInterval(() => scheduleThreadSync("poll", 0), 3000);
+  scheduleThreadSync("startup", 0);
 }
 
 function stopThreadSync() {
@@ -2369,6 +2446,15 @@ export async function handle(req, res, url) {
     res.cloudexMobile = url.searchParams.get("view") === "mobile";
     const threadId = decodeURIComponent(streamMatch[1]);
     const provider = await providerForThread(threadId);
+    let uncertainSource = false;
+    if (provider === "codex" && config.historySource === "cli-local" && !forkSources.has(threadId)
+        && (eventHistory.has(threadId) || removedItems.size)) {
+      const account = historyAccount;
+      const sources = await cliForkSources(threadId).catch(() => null);
+      if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+      if (sources) registerFork(threadId, sources);
+      else uncertainSource = removedItems.size > 0 && eventHistory.has(threadId);
+    }
     if (res.destroyed || res.writableEnded) return;
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
@@ -2379,7 +2465,7 @@ export async function handle(req, res, url) {
     });
     subscribe(threadId, res, leased, leaseId);
     writeSse(res, "ready", { threadId, mode: "api-only" });
-    replayEvents(threadId, res, req.headers["last-event-id"]);
+    replayEvents(threadId, res, req.headers["last-event-id"], uncertainSource);
     if (provider !== "codex") {
       writeSse(res, "subscribed", { threadId, provider });
     } else if (usesWindowsCliFallback()) {
@@ -2592,6 +2678,7 @@ export async function handle(req, res, url) {
       if (position === "before") forkParams.beforeTurnId = turnId;
       else forkParams.lastTurnId = turnId;
       const forkedThread = await createCodexThread("thread/fork", forkParams, settings.clientUserMessageId);
+      registerFork(forkedThread.id, forkLineage(threadId));
 
       let turn = null;
       let sendError;
