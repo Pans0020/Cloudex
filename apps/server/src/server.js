@@ -12,7 +12,7 @@ import { config, validateProviderCommands } from "./config.js";
 import { CodexClient, CodexError } from "./codex-client.js";
 import { clearIndexedHistory, turnWindow } from "./codex-history-index.js";
 import { codexPages, loadNativeItems, readNativeThread } from "./codex-pages.js";
-import { isHiddenAgentMessage, nativeItem } from "./codex-items.js";
+import { imageArtifact, isHiddenAgentMessage, nativeItem } from "./codex-items.js";
 import { clearMobileHistory, mobileHistoryPage } from "./mobile-history.js";
 import { archiveCliThread, cliMessageReader, findSessionFiles, listCliThreads, readCliThreadById, supportsCompressedHistory, threadIdFromPath, watchCliSessions } from "./cli-sessions.js";
 import {
@@ -26,7 +26,6 @@ import { isPathInside, normalizeAllowedPath } from "./file-roots.js";
 import { listModelsViaStdio } from "./app-server-stdio.js";
 import { QwenProvider } from "./qwen-provider.js";
 import { ClaudeProvider } from "./claude-provider.js";
-import { mediaAttachments } from "./media-attachments.js";
 import { collaborationModeParams } from "./collaboration-mode.js";
 import { MessageQueue } from "./message-queue.js";
 import { createInlineMediaCache } from "./inline-media.js";
@@ -527,10 +526,18 @@ function broadcastGlobal(event, data) {
   }
 }
 
+const imageSuffix = "-images";
+function removedItem(hidden, item) {
+  const id = item?.id;
+  return hidden?.size && (hidden.has(id) || (item?.type === "imageArtifact"
+    && typeof id === "string" && id.endsWith(imageSuffix) && hidden.has(id.slice(0, -imageSuffix.length))));
+}
+
 function remember(message) {
   const threadId = getThreadId(message);
   if (!threadId) return null;
   const history = eventHistory.get(threadId) || { records: [], bytes: 0, truncated: false, hidden: new Set() };
+  let removedImageId;
   if (message.method === "item/removed") {
     const id = message.params.itemId;
     history.hidden.add(id);
@@ -539,13 +546,17 @@ function remember(message) {
     // never play it back, including inside an earlier full turn snapshot.
     history.records = history.records.filter(record => {
       const params = record.message.params;
-      const includes = turn => turn?.items?.some(item => item.id === id);
-      return params?.itemId !== id && params?.item?.id !== id && !includes(params?.turn)
+      if (typeof id === "string" && params?.item?.type === "imageArtifact" && params.item.id === id + imageSuffix) {
+        removedImageId = params.item.id;
+      }
+      if (params?.itemId === id && record.removedImageId) removedImageId = record.removedImageId;
+      const includes = turn => turn?.items?.some(item => removedItem(history.hidden, item));
+      return params?.itemId !== id && !removedItem(history.hidden, params?.item) && !includes(params?.turn)
         && !params?.thread?.turns?.some(includes);
     });
     history.bytes = history.records.reduce((sum, record) => sum + record.bytes, 0);
   }
-  const record = { id: `${eventEpoch}:${++eventSequence}`, message, bytes: Buffer.byteLength(JSON.stringify(message)) };
+  const record = { id: `${eventEpoch}:${++eventSequence}`, message, removedImageId, bytes: Buffer.byteLength(JSON.stringify(message)) };
   history.records.push(record);
   history.bytes += record.bytes;
   while (history.records.length > EVENT_HISTORY_LIMIT || history.bytes > EVENT_HISTORY_BYTES) {
@@ -558,14 +569,21 @@ function remember(message) {
   return record;
 }
 
-function writeThreadRecord(res, { message, id }) {
+function writeThreadRecord(res, { message, id, removedImageId }) {
+  // Advance the replay cursor only after both removals have been delivered.
+  if (removedImageId) writeSse(res, "notification", {
+    method: "item/removed", params: { ...message.params, itemId: removedImageId },
+  });
   if (res.cloudexMobile) {
     const { method, params } = message;
     if (["item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/reasoning/textDelta"].includes(method)) return;
-    if (params?.item && !params.item.attachments?.length) {
+    if (params?.item) {
       const item = nativeItem(params.item, params.item.startedAtMs, params.item.completedAtMs);
       if (!item && params.item.type !== "subAgentActivity") return;
-      if (item) message = { ...message, params: { ...params, item } };
+      if (item?.attachments?.length) {
+        const { threadId, turnId, itemId, startedAtMs, completedAtMs } = params;
+        message = { method, params: { threadId, turnId, itemId, startedAtMs, completedAtMs, item } };
+      } else if (item) message = { ...message, params: { ...params, item } };
     } else if (params?.turn?.items) {
       const { items, ...turn } = params.turn;
       message = { ...message, params: { ...params, turn } };
@@ -583,19 +601,15 @@ function writeThreadRecord(res, { message, id }) {
 function withMediaReferences(item) {
   if (item.type === "userMessage" && Array.isArray(item.content)) {
     return { ...item, content: item.content.map(part => {
-      if (!["image", "input_image"].includes(part.type) || !part.url?.startsWith("data:image/")) return part;
+      if (!["image", "input_image"].includes(part?.type) || typeof part.url !== "string" || !part.url.startsWith("data:image/")) return part;
       const [image] = inlineMedia.externalize([{ path: part.url }]);
       if (image.path === part.url) return part;
       const { url, ...metadata } = part;
       return { ...metadata, path: image.path, name: part.name || path.basename(image.path) };
     }) };
   }
-  const images = mediaAttachments(item);
-  if (images.length) {
-    const { result: _result, output: _output, ...metadata } = item;
-    return { ...metadata, id: `${item.id}-images`, type: "imageArtifact", attachments: inlineMedia.externalize(images) };
-  }
-  return item.attachments?.length ? { ...item, attachments: inlineMedia.externalize(item.attachments) } : item;
+  const artifact = item.attachments ? nativeItem(item) : imageArtifact(item);
+  return artifact?.attachments ? { ...artifact, attachments: inlineMedia.externalize(artifact.attachments) } : item;
 }
 
 function publish(message) {
@@ -604,7 +618,11 @@ function publish(message) {
   if (message.method === "turn/moderationMetadata") {
     // This opaque field is not an item or user-facing text.
     message = { method: message.method, params: { threadId, turnId: params?.turnId } };
-  } else if (message.method !== "item/removed") {
+  } else if (message.method === "item/removed") {
+    const itemId = params?.itemId ?? params?.item?.id;
+    if (itemId == null) return;
+    message = { method: message.method, params: { threadId, turnId: params?.turnId, itemId } };
+  } else {
     const id = params?.item?.id || params?.itemId;
     if (id && eventHistory.get(threadId)?.hidden.has(id)) return;
     if (isHiddenAgentMessage(params?.item)) {
@@ -612,14 +630,21 @@ function publish(message) {
       return;
     }
     if (params?.item) {
-      message = { ...message, params: { ...params, item: withMediaReferences(params.item) } };
+      const item = withMediaReferences(params.item);
+      if (removedItem(eventHistory.get(threadId)?.hidden, item)) return;
+      message = { ...message, params: { ...params, item } };
     } else if (params?.turn?.items || params?.thread?.turns) {
-      const clean = turn => !turn.items ? turn : { ...turn, items: turn.items.filter(item => {
-        if (eventHistory.get(threadId)?.hidden.has(item.id)) return false;
-        if (!isHiddenAgentMessage(item)) return true;
-        if (threadId && item.id) publish({ method: "item/removed", params: { threadId, turnId: turn.id, itemId: item.id } });
-        return false;
-      }) };
+      // A full snapshot can declare a restriction after an earlier copy of
+      // the same item. Register all removals before filtering any turn.
+      for (const turn of params.turn?.items ? [params.turn] : params.thread.turns) {
+        for (const item of turn.items || []) if (threadId && item?.id && isHiddenAgentMessage(item)
+          && !eventHistory.get(threadId)?.hidden.has(item.id)) {
+          publish({ method: "item/removed", params: { threadId, turnId: turn.id, itemId: item.id } });
+        }
+      }
+      const hidden = eventHistory.get(threadId)?.hidden;
+      const clean = turn => !turn.items ? turn : { ...turn,
+        items: turn.items.filter(item => item && !isHiddenAgentMessage(item) && !removedItem(hidden, item)).map(withMediaReferences) };
       message = { ...message, params: params.turn?.items
         ? { ...params, turn: clean(params.turn) }
         : { ...params, thread: { ...params.thread, turns: params.thread.turns.map(clean) } } };
@@ -1295,9 +1320,11 @@ async function readThreadDetail(threadId, options = {}) {
   }
   const { turns, hasMoreBefore } = fullDetail.hasMoreBefore === undefined
     ? turnWindow(fullDetail.turns || [], options) : fullDetail;
-  const page = await mergeApprovalHistory(threadId, turns.map(turn => ({
-    ...turn, items: (turn.items || []).map(withMediaReferences),
-  })));
+  const hidden = eventHistory.get(threadId)?.hidden;
+  const page = await mergeApprovalHistory(threadId, turns.map(turn => {
+    const items = turn.items || [];
+    return { ...turn, items: (hidden?.size ? items.filter(item => !removedItem(hidden, item)) : items).map(withMediaReferences) };
+  }));
   const { turns: _allTurns, ...thread } = fullDetail.thread;
   const known = flattenThreads(latestThreadHierarchy).find(summary => summary.id === threadId);
   const localHierarchy = known || provider !== "codex" ? [] : threadsWithHierarchy(await listCliThreads({ archived: null, includeSubagents: true }).catch(() => []));

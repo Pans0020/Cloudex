@@ -121,6 +121,12 @@ test("0.180 paginated history uses the continuation ID, keeps hidden children an
     assert.equal(detail.turn.items[1].activity, "explored");
     assert.doesNotMatch(JSON.stringify(detail), /NEVER_SEND|private/);
     assert.equal((await request("search/messages?q=steered")).data.length, 2);
+    writeItem.run(continuation, "b", "imageGeneration", JSON.stringify({ type: "imageGeneration",
+      id: "photo", savedPath: "/output/picture.png", result: "NEVER_SEND" }), 101000, 6);
+    const photo = (await request("threads/" + id + "?view=compact&limit=1")).turns[0].items.at(-1);
+    assert.equal(photo.id, "photo-images");
+    assert.equal(photo.attachments[0].path, "/output/picture.png");
+    assert.doesNotMatch(JSON.stringify(photo), /NEVER_SEND/);
 
     // The parent continuation may get the only terminal event before the child's
     // own projection closes. Unchanged lists should reuse just these states.

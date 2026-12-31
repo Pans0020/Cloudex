@@ -69,12 +69,15 @@ test('pagination does not scan media or process items outside the requested page
 
 test('inline image bytes are fetched separately from history and SSE', async t => {
   const data = Buffer.from('fixture image '.repeat(100000));
-  const item = { id: 'image', type: 'mcpToolCall', result: { content: [{ type: 'image', mimeType: 'image/png', data: data.toString('base64') }] } };
+  const item = { id: 'image', type: 'mcpToolCall', arguments: { input: 'PRIVATE' }, aggregatedOutput: 'PRIVATE',
+    result: { content: [{ type: 'image', mimeType: 'image/png', data: data.toString('base64') }] } };
   t.mock.method(CodexClient.prototype, 'request', async () => ({ thread: { id: 'image-thread', turns: [{ id: 'images', status: 'inProgress', items: [item] }] } }));
   const res = response();
   await handle(req, res, new URL('http://localhost/api/threads/image-thread?limit=1&view=compact'));
   assert.ok(res.chunks.join('').length < 1000, 'chat response must not contain base64 or the original tool result');
-  const file = JSON.parse(res.chunks.join('')).turns[0].items[0].attachments[0].path;
+  const artifact = JSON.parse(res.chunks.join('')).turns[0].items[0];
+  assert.equal(artifact.id, 'image-images');
+  const file = artifact.attachments[0].path;
   assert.ok(file.startsWith(path.join(root, 'inline-media')));
   const download = response();
   await handle(req, download, new URL(`http://localhost/api/file?path=${encodeURIComponent(file)}`));
@@ -86,10 +89,75 @@ test('inline image bytes are fetched separately from history and SSE', async t =
   await handle(req, response(), new URL('http://localhost/api/models'));
   const stream = response();
   try {
-    await handle(req, stream, new URL('http://localhost/api/threads/image-thread/stream'));
+    await handle(req, stream, new URL('http://localhost/api/threads/image-thread/stream?view=mobile'));
     client.emit('notification', { method: 'item/completed', params: { threadId: 'image-thread', item } });
     assert.ok(stream.chunks.join('').length < 2000, 'live event must also contain an image reference');
+    assert.doesNotMatch(stream.chunks.join(''), /PRIVATE|images-images/);
+    assert.deepEqual(JSON.parse(stream.chunks.at(-1).match(/data: (.*)/)[1]).params.item, artifact);
   } finally { stream.emit('close'); }
+});
+
+test('removed or hidden images stay out of replay and stale pages without dropping unrelated items', async t => {
+  const threadId = 'image-visibility';
+  const raw = { id: 'a', type: 'imageView', path: '/output/private-a.png' };
+  const generated = { id: 'b', type: 'imageGeneration', savedPath: '/output/private-b.png' };
+  const artifact = { type: 'imageArtifact', id: 'a-images', attachments: [{ kind: 'image', path: raw.path, name: 'private-a.png' }] };
+  const file = { name: 'notes.pdf', kind: 'file', path: '/output/notes.pdf' };
+  const ordinary = { type: 'agentMessage', id: 'ordinary-images', text: 'VISIBLE_REPLY',
+    attachments: [null, { ...file, path: 123 }, { ...file, output: 'PRIVATE' }] };
+  let peer;
+  t.mock.method(CodexClient.prototype, 'listModels', async function() { peer = this; return { data: [] }; });
+  t.mock.method(CodexClient.prototype, 'request', async method => {
+    if (method === 'thread/read') return { thread: { id: threadId, historyMode: 'paginated' } };
+    if (method === 'thread/turns/list') return { data: [{ id: 'turn', status: 'completed' }] };
+    if (method === 'thread/items/list') return { data: [raw, generated, ordinary].map(item => ({ turnId: 'turn', item })) };
+    return { data: [] };
+  });
+  await handle(req, response(), new URL('http://localhost/api/models'));
+  const emit = (method, extra) => peer.emit('notification', { method, params: { threadId, turnId: 'turn', ...extra } });
+  const base = 'http://localhost/api/threads/' + threadId;
+  const live = response(), mobile = response(), legacy = response();
+  try {
+    await handle(req, live, new URL(base + '/stream?view=mobile'));
+    const page = response();
+    await handle(req, page, new URL(base + '?view=compact'));
+    const pageItems = JSON.parse(page.chunks.join('')).turns[0].items;
+    assert.deepEqual(pageItems.map(i => i.id), ['a-images', 'b-images', 'ordinary-images']);
+    assert.deepEqual(pageItems.at(-1).attachments, [file]);
+    for (const item of [raw, generated, ordinary]) emit('item/completed', { item });
+    emit('item/updated', { item: { ...artifact, arguments: 'PRIVATE', output: 'PRIVATE' }, output: 'PRIVATE' });
+    assert.match(live.chunks.join(''), /notes\.pdf/);
+    assert.doesNotMatch(live.chunks.join(''), /PRIVATE|images-images/);
+    emit('turn/started', { turn: { id: 'turn', items: [artifact] } });
+    emit('item/updated', { item: { ...artifact, id: 42 } });
+    live.chunks.length = 0;
+    emit('item/removed', { itemId: 42 });
+    emit('item/removed', { itemId: 'a', output: 'PRIVATE' });
+    emit('item/removed', { itemId: 'a' });
+    emit('item/completed', { item: { ...generated, moderation: { display: { mode: 'hide' } } } });
+    emit('item/removed', { itemId: 'ordinary' });
+    emit('item/updated', { item: artifact });
+    emit('turn/completed', { turn: { id: 'turn', items: [raw, artifact, generated, ordinary] } });
+    emit('thread/started', { thread: { id: threadId, turns: [
+      { id: 'prior', items: [{ ...artifact, id: 'c-images' }] },
+      { id: 'turn', items: [{ ...raw, id: 'c', moderation: { moderated: true } }] },
+    ] } });
+    await handle(req, mobile, new URL(base + '/stream?view=mobile'));
+    await handle(req, legacy, new URL(base + '/stream'));
+    const stale = response();
+    await handle(req, stale, new URL(base + '?view=compact'));
+    for (const res of [live, mobile, legacy, stale]) {
+      const text = res.chunks.join('');
+      assert.doesNotMatch(text, /private-|imageArtifact|images-images|PRIVATE/);
+      if (res !== live) {
+        assert.match(text, /VISIBLE_REPLY/);
+        assert.match(text, /notes\.pdf/);
+      }
+      if (res === live || res === mobile) for (const id of ['a', 'a-images', 'b', 'b-images']) {
+        assert.ok(text.includes('"itemId":"' + id + '"'));
+      }
+    }
+  } finally { for (const res of [live, mobile, legacy]) res.emit('close'); }
 });
 
 test('reconnect replays only missing events and reconciles gaps or server restarts', async t => {
