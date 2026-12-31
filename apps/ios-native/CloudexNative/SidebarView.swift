@@ -575,7 +575,7 @@ struct CloudexRootView: View {
     private func statusFilters(_ activity: DirectoryActivity, total: Int, selected: ConversationFilter) -> some View {
         let checkingUnread = selected == .unread && viewModel.readStates.awaitingSnapshot
         let showUnread = activity.hasReadStates || checkingUnread
-        func choice(_ filter: ConversationFilter) -> some View {
+        func choice(_ filter: ConversationFilter, allowWrap: Bool = false) -> some View {
             let count = activity.ids(for: filter)?.count ?? total
             let loading = (filter == .drafts && homeUpdates.draftIDs == nil) || (filter == .unread && checkingUnread)
             let active = selected == filter
@@ -584,7 +584,8 @@ struct CloudexRootView: View {
                 conversationFilter = filter
             } label: {
                 HStack(spacing: 4) {
-                    Text(label)
+                    // Move the whole button to another row before splitting a short label.
+                    Text(label).fixedSize(horizontal: !allowWrap, vertical: true)
                     Text(loading ? "…" : String(count)).monospacedDigit().fixedSize()
                 }
                 .font(.subheadline.weight(active ? .semibold : .medium))
@@ -621,11 +622,11 @@ struct CloudexRootView: View {
                 if showUnread { choice(.unread) }
             }
             VStack(spacing: 6) {
-                choice(.all)
-                if showUnread { choice(.unread) }
-                choice(.pending)
-                choice(.running)
-                choice(.drafts)
+                choice(.all, allowWrap: true)
+                if showUnread { choice(.unread, allowWrap: true) }
+                choice(.pending, allowWrap: true)
+                choice(.running, allowWrap: true)
+                choice(.drafts, allowWrap: true)
             }
         }
     }
