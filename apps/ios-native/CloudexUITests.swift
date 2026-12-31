@@ -224,6 +224,30 @@ final class CloudexUITests: XCTestCase {
         app.launch() // Leave the simulator at the normal defaults for other tests.
     }
 
+    func testOpeningActivityWithDefaultDisplayShowsToolsAndProgressOnlyOnDemand() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-details-fixture", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        XCTAssertTrue(app.buttons["展开CV"].waitForExistence(timeout: 10))
+        app.buttons["展开CV"].tap()
+        app.buttons.containing(.staticText, identifier: "布局回归 CV").firstMatch.tap()
+        let process = app.buttons["process-toggle-details-turn"]
+        XCTAssertTrue(process.waitForExistence(timeout: 8))
+        let command = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "pwd")).firstMatch
+        XCTAssertFalse(command.exists)
+        XCTAssertFalse(app.staticTexts["可选中间进展"].exists)
+        process.tap()
+        XCTAssertTrue(app.staticTexts["可选中间进展"].waitForExistence(timeout: 5))
+        XCTAssertTrue(command.exists)
+        XCTAssertFalse(app.staticTexts["可选思考摘要"].exists)
+        XCTAssertFalse(app.staticTexts["过程细节已在设置中隐藏"].exists)
+        XCTAssertFalse(app.buttons["滚动到最新消息"].exists)
+        process.tap()
+        XCTAssertTrue(command.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["可选中间进展"].exists)
+    }
+
     func testActiveChatDetailVisibility() {
         continueAfterFailure = false
         for all in [false, true] {
@@ -282,6 +306,8 @@ final class CloudexUITests: XCTestCase {
         agent.tap()
         let progress = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "正在模拟网络中断")).firstMatch
         XCTAssertTrue(progress.waitForExistence(timeout: 6))
+        let command = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "npm test")).firstMatch
+        XCTAssertTrue(command.exists)
         XCTAssertFalse(app.textViews["message-input"].isHittable)
         snapshot("live-child")
         previewFixture(["history": "complete"])
@@ -289,6 +315,24 @@ final class CloudexUITests: XCTestCase {
         XCTAssertTrue(result.waitForExistence(timeout: 3), "The open child should update before the four-second polling fallback")
         XCTAssertFalse(app.textViews["message-input"].isHittable)
         snapshot("live-child-complete")
+        let process = app.buttons["process-toggle-map"]
+        XCTAssertTrue(process.waitForExistence(timeout: 5))
+        process.tap()
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        XCTAssertTrue(command.exists)
+        XCTAssertFalse(app.buttons["滚动到最新消息"].exists)
+        snapshot("live-child-expanded")
+        previewFixture(["history": "late-command"])
+        let verify = app.buttons["execution-toggle-verify"]
+        XCTAssertTrue(verify.waitForExistence(timeout: 4), "Open activity should pick up a late tool record")
+        XCTAssertTrue(progress.exists && command.exists && result.exists)
+        let fullCommand = app.staticTexts["cat Tests/OfflineMap.log"]
+        XCTAssertFalse(fullCommand.exists)
+        verify.tap()
+        XCTAssertTrue(fullCommand.waitForExistence(timeout: 4))
+        snapshot("live-child-command")
+        verify.tap()
+        XCTAssertTrue(fullCommand.waitForNonExistence(timeout: 4))
         let close = app.buttons.matching(identifier: "subagents-close").allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(close)
         close?.tap()

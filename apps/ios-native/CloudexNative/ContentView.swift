@@ -146,7 +146,8 @@ struct ContentView: View {
     @State private var queueEditText = ""
     @State private var showingPhotosPicker = false
     @State private var selectedPhoto: PhotosPickerItem?
-    @State private var isFollowingChatBottom = true
+    @State private var latestVisible = true
+    @State private var footerID = "chat-footer-" + UUID().uuidString
     @State private var messageJumpSnapshot: [MessageJumpItem] = []
     @State private var messageTextHighlight: MessageTextHighlight?
     @State private var loadingJumpID: String?
@@ -217,12 +218,7 @@ struct ContentView: View {
             }
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                // Content growth briefly makes the geometry report that the
-                // viewport is not at the bottom before follow-mode scrolling
-                // catches up. Do not flash the button during that interval.
-                // It becomes available only after a user gesture explicitly
-                // leaves follow mode.
-                if !isFollowingChatBottom {
+                if !latestVisible || viewModel.isViewingSearchWindow {
                     HStack {
                         Spacer(minLength: 0)
                         Button {
@@ -243,7 +239,7 @@ struct ContentView: View {
                     .padding(.bottom, 6)
                 }
             }
-            .animation(.easeInOut(duration: 0.18), value: isFollowingChatBottom)
+            .animation(.easeInOut(duration: 0.18), value: latestVisible)
         }
         .clipped()
         if !viewModel.isReadOnlyConversation {
@@ -315,10 +311,10 @@ struct ContentView: View {
                         .font(.headline)
                         .lineLimit(1)
                     HStack(spacing: 5) {
-                        Image(systemName: !viewModel.isConnected ? "wifi.slash" : viewModel.awaitingAction
-                              ? "exclamationmark.bubble.fill" : viewModel.active ? "waveform" : "circle.fill")
-                            .font(.system(size: viewModel.isConnected && !viewModel.active ? 6 : 11, weight: .medium))
-                            .foregroundStyle(viewModel.isConnected && !viewModel.awaitingAction ? CloudexTheme.accent : CloudexTheme.attention)
+                        let indicator = navigationIndicator
+                        Image(systemName: indicator.symbol)
+                            .font(.system(size: indicator.symbol == "circle.fill" ? 6 : 11, weight: .medium))
+                            .foregroundStyle(indicator.tint)
                             .accessibilityHidden(true)
                         Text(navigationActivity)
                             .font(.caption.weight(.medium))
@@ -487,6 +483,16 @@ struct ContentView: View {
         .ignoresSafeArea()
     }
 
+    private var navigationIndicator: (symbol: String, tint: Color) {
+        if !viewModel.isConnected { return ("wifi.slash", CloudexTheme.attention) }
+        if viewModel.isReadOnlyConversation {
+            let agent = viewModel.selectedThreadSnapshot ?? viewModel.selectedThread
+            return (agent?.activitySymbol ?? "questionmark", agent?.activityTint ?? CloudexTheme.secondary)
+        }
+        if viewModel.awaitingAction { return ("exclamationmark.bubble.fill", CloudexTheme.attention) }
+        return (viewModel.active ? "waveform" : "circle.fill", CloudexTheme.accent)
+    }
+
     private var navigationActivity: String {
         if !viewModel.isConnected { return cloudexLocalized("未连接") }
         if viewModel.isReadOnlyConversation {
@@ -504,9 +510,9 @@ struct ContentView: View {
 
     private var chat: some View {
         let ready = isExpectedChatReady && viewModel.conversationLoadState != .loading
-        let messages = ready ? viewModel.chatDetails.visibleMessages(viewModel.renderedMessages) : []
+        let messages = ready ? viewModel.activityPreferences.visibleMessages(viewModel.renderedMessages) : []
         let rows = ready && hasChatFooter
-            ? messages + [ChatMessage(id: "chat-footer", role: .system, text: "")]
+            ? messages + [ChatMessage(id: footerID, role: .system, text: "")]
             : messages
         return NativeChatList(
             conversationID: "\(viewModel.selectedServerProfileID ?? "")|\(expectedThreadID ?? "")",
@@ -516,10 +522,10 @@ struct ContentView: View {
             loadingOlder: viewModel.isLoadingOlderTurns,
             presentationKey: "\(viewModel.active)|\(collapseProcessRequest)|\(messageTextHighlight?.messageID ?? "")|\(messageTextHighlight?.query ?? "")|\(viewModel.serverURL)|\(viewModel.client.cacheScope)|\(viewModel.chatDetails)",
             actions: chatListActions,
-            onFollowingChanged: { isFollowingChatBottom = $0 },
+            onLatestVisibilityChanged: { latestVisible = $0 },
             onLoadOlder: { Task { await viewModel.loadOlderTurns() } }
         ) { message in
-            if message.id == "chat-footer" {
+            if message.id == footerID {
                 ChatFooter(viewModel: viewModel, onQuickFill: fillComposer,
                            onSendPendingSteer: { submit { await $0.sendPendingSteer() } },
                            editingQueueItem: $editingQueueItem, queueEditText: $queueEditText)
@@ -1142,7 +1148,7 @@ struct ContentView: View {
         Task {
             await viewModel.restoreLatestWindow()
             guard viewModel.selectedThreadID == thread else { return }
-            isFollowingChatBottom = true
+            latestVisible = true
             chatListActions.showLatest()
         }
     }
@@ -2174,14 +2180,18 @@ private struct ProcessSummaryBubble: View {
                 if expanded { expansionGeneration += 1 }
                 expanded.toggle()
             }
-        } else if let turnID = message.sourceTurnID {
-            loadingDetails = true
-            Task {
-                let loaded = await viewModel.loadTurnDetails(turnID: turnID, expanding: message.id)
-                loadingDetails = false
-                if !loaded { detailsError = cloudexLocalized("过程详情加载失败，点击重试") }
-            }
+        } else {
+            Task { await readActivity() }
         }
+    }
+
+    private func readActivity() async {
+        guard !loadingDetails, let turnID = message.sourceTurnID else { return }
+        detailsError = nil
+        loadingDetails = true
+        let loaded = await viewModel.loadTurnDetails(turnID: turnID, expanding: message.id)
+        loadingDetails = false
+        if !loaded && !Task.isCancelled { detailsError = cloudexLocalized("过程详情加载失败，点击重试") }
     }
 
     var body: some View {
@@ -2212,14 +2222,20 @@ private struct ProcessSummaryBubble: View {
                 })
 
                 ForEach(message.attachments) { attachment in
-                    if let path = attachment.path { MarkdownImage(destination: path, label: attachment.name) }
+                    if attachment.kind == .image, let path = attachment.path {
+                        MarkdownImage(destination: path, label: attachment.name)
+                    } else if let path = attachment.path, let url = URL(string: path) {
+                        Link(destination: url) { Label(attachment.name, systemImage: attachment.systemImage) }
+                    } else {
+                        Label(attachment.name, systemImage: attachment.systemImage)
+                    }
                 }
                 if expanded {
                     VStack(alignment: .leading, spacing: 8) {
-                        let items = (message.processItems ?? []).filter { viewModel.chatDetails.includes($0) }
-                        if (message.processItems ?? []).isEmpty {
+                        let items = (message.processItems ?? []).filter(viewModel.chatDetails.inspectingActivity.includes)
+                        if message.processDetailsLoaded && (message.processItems ?? []).isEmpty {
                             Text("暂无过程详情").foregroundStyle(CloudexTheme.secondary)
-                        } else if items.isEmpty {
+                        } else if message.processDetailsLoaded && items.isEmpty {
                             Text("过程细节已在设置中隐藏").foregroundStyle(.secondary)
                         }
                         ForEach(items) { item in
@@ -2259,7 +2275,7 @@ private struct ProcessSummaryBubble: View {
                 }
                 if loadingDetails { ProgressView("正在读取过程…") }
                 if let detailsError {
-                    Button(action: toggleProcess) {
+                    Button { Task { await readActivity() } } label: {
                         Text(detailsError).font(.footnote).foregroundStyle(CloudexTheme.failure)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
@@ -2277,6 +2293,9 @@ private struct ProcessSummaryBubble: View {
             // an intrinsic width larger than the rounded rectangle.
             .frame(maxWidth: .infinity, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: expanded && !message.processDetailsLoaded) {
+            if expanded && !message.processDetailsLoaded { await readActivity() }
+        }
         .onChange(of: message.id) { _, _ in
             expansionGeneration += 1
             expandedContentHeight = 0
@@ -2488,7 +2507,7 @@ private struct SystemTimelineBubble: View {
                 .lineLimit(1)
         }
         .font(message.role == .taskSummary ? .body.weight(.semibold) : .caption.weight(.semibold))
-        .foregroundStyle(foregroundColor)
+        .foregroundStyle(CloudexTheme.secondary)
         .fixedSize(horizontal: message.role != .taskSummary, vertical: false)
         .frame(maxWidth: message.role == .taskSummary ? .infinity : nil,
                alignment: message.role == .taskSummary ? .leading : .center)
@@ -2500,11 +2519,11 @@ private struct SystemTimelineBubble: View {
     }
 
     private var iconName: String {
-        message.role == .compressed ? "archivebox.fill" : "timer"
-    }
-
-    private var foregroundColor: Color {
-        message.role == .compressed ? .secondary : .secondary
+        if message.role == .compressed { return "archivebox.fill" }
+        if message.executionState == .interrupted {
+            return message.executionStatus == "interrupted" ? "pause.circle" : "stop.circle"
+        }
+        return "timer"
     }
 }
 
@@ -2692,133 +2711,118 @@ private struct ExecutionStepRow: View {
     let message: ChatMessage
     let showStatistics: Bool
     @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button {
-                withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
-            } label: {
-                if message.executionKind == "edit" {
-                    editRow
-                } else {
-                    HStack(alignment: .top, spacing: 10) {
-                        statusIcon
-                            .frame(width: 18, height: 20)
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(message.text)
-                                .font(.system(.subheadline, design: .monospaced).weight(.medium))
-                                .foregroundStyle(CloudexTheme.secondary)
-                                .lineLimit(expanded ? nil : 3)
-                                .multilineTextAlignment(.leading)
-                                .textSelection(.enabled)
-                            if let detailText {
-                                Text(detailText)
-                                    .font(.caption2)
-                                    .foregroundStyle(statusColor)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Spacer(minLength: 0)
-                        if canExpand {
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 3)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+        let title = hasEditDiff ? editTitle : message.text
+        let command: String? = message.executionCommand.flatMap { $0.isEmpty || $0 == title ? nil : $0 }
+        let showDiff = hasEditDiff && editPayloads.contains { $0.lines?.isEmpty == false }
+        let canExpand = showDiff || command != nil || title.prefix(101).count > 100 || title.filter(\.isNewline).count > 2
+        VStack(alignment: .leading, spacing: 0) {
+            if canExpand {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded.toggle() }
+                } label: {
+                    summary(title, expandable: true)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("execution-toggle-\(message.id)")
+                .accessibilityHint(cloudexLocalized(expanded ? "收起" : "展开"))
+            } else {
+                summary(title, expandable: false)
             }
-            .buttonStyle(.plain)
+
+            // Outside the button so selecting or copying a command won't collapse the row.
+            if expanded, let command {
+                Text(verbatim: command)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(CloudexTheme.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.bottom, 8)
+            }
+            if expanded && showDiff {
+                CodexStyleDiffRenderer(payloads: editPayloads, expanded: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 10)
+            }
+        }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var editRow: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                statusIcon
-                    .frame(width: 18, height: 20)
-                Text(editTitle)
+    private func summary(_ title: String, expandable: Bool) -> some View {
+        let status = indicator
+        return HStack(alignment: .top, spacing: 10) {
+            Group {
+                if let symbol = status.symbol {
+                    Image(systemName: symbol).foregroundStyle(status.tint)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(width: 18, height: 20)
+            .accessibilityLabel(cloudexLocalized(status.title))
+            .accessibilityHidden(status.showTitle)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(verbatim: title)
                     .font(.system(.subheadline, design: .monospaced).weight(.medium))
                     .foregroundStyle(CloudexTheme.secondary)
-                    .lineLimit(nil)
+                    .lineLimit(expandable && !expanded ? 3 : nil)
                     .multilineTextAlignment(.leading)
                     .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Spacer(minLength: 8)
-                if hasEditDiff {
-                    Text("+\(totalEditAdditions) -\(totalEditDeletions)")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                if let detail = detailText(status.showTitle ? status.title : nil) {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(status.showTitle ? status.tint : CloudexTheme.secondary)
                 }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if hasEditDiff {
+                Text("+\(totalEditAdditions) -\(totalEditDeletions)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .monospacedDigit()
+            }
+            if expandable {
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(CloudexTheme.secondary)
+                    .padding(.top, 3)
+                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
-
-            if hasEditDiff && expanded {
-                CodexStyleDiffRenderer(payloads: editPayloads, expanded: expanded)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else if !hasEditDiff {
-                Text(message.text)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(expanded ? nil : 4)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-            }
-
-            if let detailText {
-                Text(detailText)
-                    .font(.caption2)
-                    .foregroundStyle(statusColor)
-                    .padding(.leading, 40)
-                    .padding(.trailing, 12)
-                    .padding(.top, 6)
-            }
-            }
-            .padding(.bottom, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
-    @ViewBuilder
-    private var statusIcon: some View {
-        if message.executionStatus == "inProgress" {
-            ProgressView().controlSize(.small)
-        } else {
-            Image(systemName: message.executionStatus == "failed" || message.executionStatus == "declined"
-                  ? "xmark.circle.fill"
-                  : "checkmark.circle.fill")
-                .foregroundStyle(statusColor)
+    private var indicator: (symbol: String?, tint: Color, title: String, showTitle: Bool) {
+        switch message.executionState {
+        case .running: return (nil, CloudexTheme.secondary, "运行中", true)
+        case .completed: return ("checkmark.circle.fill", CloudexTheme.accent, "已完成", false)
+        case .failed: return ("xmark.circle.fill", CloudexTheme.failure, "失败", true)
+        case .declined: return ("hand.raised.fill", CloudexTheme.attention, "已禁止操作", true)
+        case .interrupted: return ("pause.circle", CloudexTheme.secondary, "已中断", true)
+        case .unknown: return ("questionmark.circle", CloudexTheme.secondary, "状态未知", false)
         }
     }
 
-    private var statusColor: Color {
-        if message.executionStatus == "failed" { return .red }
-        if message.executionStatus == "declined" { return .orange }
-        return message.executionStatus == "inProgress" ? .secondary : .green
-    }
-
-    private var detailText: String? {
+    private func detailText(_ statusTitle: String?) -> String? {
         var values: [String] = []
-        if showStatistics, let duration = message.executionDuration, !duration.isEmpty { values.append(duration) }
-        if message.executionStatus == "failed", let code = message.executionExitCode {
+        if let statusTitle { values.append(cloudexLocalized(statusTitle)) }
+        if message.executionState == .failed, let code = message.executionExitCode {
             values.append(cloudexLocalized("退出码 %lld", Int64(code)))
         }
-        if message.executionStatus == "inProgress" { values.append(cloudexLocalized("运行中")) }
-        let time = DateFormatting.messageTime(from: message.createdAt)
-        if showStatistics, !time.isEmpty { values.append(time) }
+        if showStatistics {
+            if let duration = message.executionDuration, !duration.isEmpty { values.append(duration) }
+            let time = DateFormatting.messageTime(from: message.createdAt)
+            if !time.isEmpty { values.append(time) }
+        }
         return values.isEmpty ? nil : values.joined(separator: " · ")
-    }
-
-    private var canExpand: Bool {
-        if message.executionKind == "edit" { return true }
-        return message.text.count > 100 || message.text.contains("\n")
     }
 
     private var editTitle: String {
@@ -2834,7 +2838,7 @@ private struct ExecutionStepRow: View {
     }
 
     private var hasEditDiff: Bool {
-        !editPayloads.isEmpty
+        message.executionKind == "edit" && !editPayloads.isEmpty
     }
 
     private var totalEditAdditions: Int {
@@ -2851,7 +2855,7 @@ private struct ExecutionStepRow: View {
 
     private func editDisplayName(_ value: String) -> String {
         let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return "files" }
+        guard !name.isEmpty else { return cloudexLocalized("文件") }
         return (name as NSString).lastPathComponent
     }
 }

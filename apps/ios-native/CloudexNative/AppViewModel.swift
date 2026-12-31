@@ -102,6 +102,9 @@ enum AttachmentImageCache {
 @MainActor
 final class AppViewModel: ObservableObject {
     private let isReadOnlyViewer: Bool
+    var activityPreferences: ChatDetailPreferences {
+        isReadOnlyViewer || selectedThread?.isSubagent == true ? chatDetails.inspectingActivity : chatDetails
+    }
     var isReadOnlyConversation: Bool { isReadOnlyViewer || selectedThread?.isSubagent == true || selectedThread?.canAcceptDirectInput == false }
     enum ConversationLoadState: Equatable {
         case idle, loading, ready, syncing, failed(String)
@@ -251,6 +254,7 @@ final class AppViewModel: ObservableObject {
     private var detailRefreshPending = false
     private var detailPageTask: Task<ThreadDetail, Error>?
     private var searchReturnDetail: ThreadDetail?
+    var isViewingSearchWindow: Bool { searchReturnDetail != nil }
     private var refreshGeneration: Int?
     private var initialCacheLoadGeneration: Int?
     private var pollTask: Task<Void, Never>?
@@ -585,26 +589,86 @@ final class AppViewModel: ObservableObject {
         return last.sourceTurnID == currentTurnID
     }
 
+    // Only the current window is retained. A live delta does not change
+    // how the preceding shell commands, attachments and user text are parsed.
+    private typealias TimelineRows = (items: [TurnItem], rows: [ChatMessage?])
+    private var timelineByTurn: [String: TimelineRows] = [:]
+
+    private func persistedRows(_ items: [TurnItem], turnID: String) -> [ChatMessage?] {
+        let old = timelineByTurn[turnID]
+        if let old, old.items == items { return old.rows }
+        return items.enumerated().map { index, item in
+            if let old, index < old.items.count, old.items[index] == item { return old.rows[index] }
+            return timelineMessage(from: item, turnID: turnID, fallbackIndex: index)
+        }
+    }
+
+    private func resolvedLiveTurns(for turns: [CloudexTurn]) -> [String: String] {
+        var ids = liveMessageTurnIDs
+        // Some older event streams supply an item ID before the turn ID.
+        for message in liveMessages where ids[message.id] == nil {
+            ids[message.id] = message.sourceTurnID ?? turns.last { turn in
+                turn.items?.contains { item in
+                    item.id == message.id || (!message.attachments.isEmpty && item.matchesArtifact(message.id))
+                } == true
+            }?.id
+        }
+        return ids
+    }
+
     private func buildMessages() -> [ChatMessage] {
         var result: [ChatMessage] = []
+        var currentRows: [String: TimelineRows] = [:]
         let liveByID = Dictionary(liveMessages.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        let liveTurns = resolvedLiveTurns(for: detail?.turns ?? [])
         let liveMessagesByTurn = Dictionary(grouping: liveMessages) { message in
-            liveMessageTurnIDs[message.id] ?? ""
+            liveTurns[message.id] ?? ""
         }
         for turn in detail?.turns ?? [] {
             let items = turn.items ?? []
+            let persisted = persistedRows(items, turnID: turn.id)
+            currentRows[turn.id] = (items, persisted)
             let shouldFoldProcess = turn.status != nil && !isTurnInProgress(turn)
+            let stopped = turn.failureDescription != nil
+            let liveForTurn = liveMessagesByTurn[turn.id] ?? []
+            let unmatched: [ChatMessage]
+            if liveForTurn.isEmpty {
+                unmatched = []
+            } else {
+                let ids = Set(items.compactMap(\.id))
+                unmatched = liveForTurn.filter { message in
+                    guard !ids.contains(message.id) else { return false }
+                    if !message.attachments.isEmpty, items.contains(where: { $0.matchesArtifact(message.id) }) { return false }
+                    // Older HTTP snapshots may assign a different ID to an already
+                    // finished reply. Its explicit phase wins over an unlabelled echo.
+                    guard shouldFoldProcess, message.role == .assistant, !message.text.isEmpty else { return true }
+                    return !items.contains { item in
+                        item.type == "agentMessage" && (item.phase == "commentary") == (message.phase == "commentary")
+                            && normalizedMessageText(item.renderedText) == normalizedMessageText(message.text)
+                    }
+                }
+            }
+            // Match IDs before comparing fallback text. Both sources can contain
+            // the same progress item when a compact turn expands during replay.
+            func row(_ item: TurnItem, at index: Int) -> ChatMessage? {
+                if item.type != "userMessage", item.attachments?.isEmpty != false,
+                   let id = item.id, liveTurns[id] == turn.id,
+                   let live = liveByID[id] { return live }
+                if !shouldFoldProcess, item.type == "agentMessage",
+                   shouldHidePersistedLiveMessage(item, matching: unmatched) { return nil }
+                return persisted[index]
+            }
             let durationMessage = taskDurationMessage(for: turn)
             let compressedMessage = compressedMessage(for: turn)
             if shouldFoldProcess {
-                let finalAgentIndex = items.lastIndex(where: { $0.type == "agentMessage" && $0.phase == "final_answer" })
-                    ?? items.lastIndex(where: { $0.type == "agentMessage" })
+                var finalAgentIndex = turn.finalAnswerIndex
+                if let index = finalAgentIndex, items[index].phase == "commentary",
+                   unmatched.contains(where: { $0.phase == "final_answer" }) { finalAgentIndex = nil }
                 var processItems: [ChatMessage] = []
                 var finalMessage: ChatMessage?
 
                 for (index, item) in items.enumerated() {
-                    guard let persisted = timelineMessage(from: item, turnID: turn.id, fallbackIndex: index) else { continue }
-                    let message = liveByID[persisted.id] ?? persisted
+                    guard let message = row(item, at: index) else { continue }
                     if item.type == "userMessage" {
                         result.append(message)
                     } else if index == finalAgentIndex {
@@ -615,18 +679,21 @@ final class AppViewModel: ObservableObject {
                 }
                 // Keep the fine-grained execution rows captured from the live
                 // event stream even when the persisted session omits them.
-                let existingProcessIDs = Set(processItems.map(\.id))
-                let itemIDs = Set(items.compactMap(\.id))
-                let hasFinalAnswer = items.contains { $0.type == "agentMessage" && $0.phase == "final_answer" }
-                processItems.append(contentsOf: (liveMessagesByTurn[turn.id] ?? []).filter {
-                    ($0.role == .execution && !existingProcessIDs.contains($0.id)) ||
-                    ($0.role == .assistant && $0.phase != "final_answer" && hasFinalAnswer && !itemIDs.contains($0.id))
+                let hasFinalAnswer = finalAgentIndex != nil || unmatched.contains { $0.phase == "final_answer" }
+                processItems.append(contentsOf: unmatched.filter {
+                    $0.role == .execution || ($0.role == .assistant && $0.phase != "final_answer" && (stopped || hasFinalAnswer))
                 })
                 if let compressedMessage { processItems.append(compressedMessage) }
-                processItems = mergeSemanticExecutionItems(processItems)
+                // A terminal turn cannot still have an actively running tool.
+                for index in processItems.indices where processItems[index].executionState == .running {
+                    processItems[index].executionStatus = stopped ? "interrupted" : nil
+                }
+                processItems = ChatMessage.uniquelyIdentified(processItems)
 
-                if !processItems.isEmpty || (turn.processItemCount ?? 0) > 0 || durationMessage != nil {
-                    let summaryID = "\(turn.id)-process-summary"
+                let summaryID = "\(turn.id)-process-summary"
+                let hasProcess = !processItems.isEmpty || (turn.processItemCount ?? 0) > 0
+                    || !turn.processDetailsAreLoaded || expandedProcessIDs.contains(summaryID)
+                if hasProcess {
                     result.append(ChatMessage(
                         id: summaryID,
                         role: .processSummary,
@@ -649,37 +716,34 @@ final class AppViewModel: ObservableObject {
                     result.append(finalMessage)
                 }
                 // A terminal page can arrive before its last agent item is persisted.
-                result.append(contentsOf: (liveMessagesByTurn[turn.id] ?? []).filter {
-                    $0.role == .assistant && ($0.phase == "final_answer" || !hasFinalAnswer) && !itemIDs.contains($0.id)
+                result.append(contentsOf: unmatched.filter {
+                    $0.role == .assistant && ($0.phase == "final_answer" || (!stopped && !hasFinalAnswer))
                 })
+                if !hasProcess, !stopped, let durationMessage { result.append(durationMessage) }
             } else {
                 for (index, item) in items.enumerated() {
-                    if let message = timelineMessage(from: item, turnID: turn.id, fallbackIndex: index) {
-                        result.append(liveByID[message.id] ?? message)
-                    }
+                    if let message = row(item, at: index) { result.append(message) }
                 }
                 // Keep the original live presentation for an active turn:
                 // each execution row and assistant bubble stays directly in
                 // the timeline. Only the command semantic classification is
                 // shared with the completed-turn process view.
-                let liveForTurn = liveMessagesByTurn[turn.id] ?? []
-                let existingMessageIDs = Set(result.map(\.id))
-                result.append(contentsOf: liveForTurn.filter {
-                    !existingMessageIDs.contains($0.id)
-                })
+                result.append(contentsOf: unmatched)
                 if let durationMessage { result.append(durationMessage) }
                 if let compressedMessage { result.append(compressedMessage) }
             }
-            if let error = turn.error {
+            if let reason = turn.error?.displayText ?? turn.failureDescription {
                 result.append(ChatMessage(
                     id: "\(turn.id)-error",
-                    role: .error,
-                    text: error.displayText,
+                    role: turn.error == nil && turn.status != "failed" ? .system : .error,
+                    text: reason,
+                    executionStatus: turn.status,
                     createdAt: turn.completedAt ?? turn.startedAt
                 ))
             }
         }
-        if let localError, !localError.isEmpty {
+        timelineByTurn = currentRows
+        if let localError, !localError.isEmpty, result.last?.role != .error || result.last?.text != localError {
             result.append(ChatMessage(
                 id: "local-error",
                 role: .error,
@@ -693,34 +757,17 @@ final class AppViewModel: ObservableObject {
         if let pendingOutgoing, !hasPersistedOutgoing(pendingOutgoing) {
             result.append(pendingOutgoing)
         }
-        if let selectedThreadID { result.append(contentsOf: systemMessages.filter { $0.threadID == selectedThreadID }) }
+        if let selectedThreadID, !systemMessages.isEmpty {
+            result += systemMessages.filter { receipt in
+                receipt.threadID == selectedThreadID && !(detail?.turns.contains { turn in
+                    turn.items?.contains { $0.id == receipt.id } == true
+                } ?? false)
+            }
+        }
         // New turns can be absent even when older turns are already loaded.
         let turnIDs = Set((detail?.turns ?? []).map(\.id))
-        result.append(contentsOf: liveMessages.filter { !turnIDs.contains(liveMessageTurnIDs[$0.id] ?? "") })
-        // Turn order and semantic placement are authoritative. Compact process
-        // headers intentionally have no item timestamps until details are fetched.
-        let ordered = mergeSemanticExecutionItems(result)
-
-        // SwiftUI's ForEach requires IDs to be unique. A compact snapshot and
-        // a live item can occasionally carry the same fallback ID while a
-        // turn is being replaced, causing rows to disappear or go blank.
-        var usedIDs = Set<String>()
-        return ordered.enumerated().map { index, message in
-            guard usedIDs.contains(message.id) else {
-                usedIDs.insert(message.id)
-                return message
-            }
-            var unique = message
-            var candidate = "\(message.id)-duplicate-\(index)"
-            var suffix = 1
-            while usedIDs.contains(candidate) {
-                candidate = "\(message.id)-duplicate-\(index)-\(suffix)"
-                suffix += 1
-            }
-            unique.id = candidate
-            usedIDs.insert(candidate)
-            return unique
-        }
+        result.append(contentsOf: liveMessages.filter { !turnIDs.contains(liveTurns[$0.id] ?? "") })
+        return ChatMessage.uniquelyIdentified(result)
     }
 
     private func hasPersistedOutgoing(_ message: ChatMessage) -> Bool {
@@ -824,7 +871,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func timelineMessage(from item: TurnItem, turnID: String, fallbackIndex: Int) -> ChatMessage? {
-        if let attachments = item.attachments, !attachments.isEmpty {
+        if item.type != "userMessage", let attachments = item.attachments, !attachments.isEmpty {
             return ChatMessage(id: item.id ?? "\(turnID)-images-\(fallbackIndex)", role: .assistant,
                                text: item.renderedText, createdAt: item.createdAt, sourceTurnID: turnID, attachments: attachments)
         }
@@ -849,9 +896,9 @@ final class AppViewModel: ObservableObject {
         }
         if item.type == "commandExecution" || item.command != nil || item.activity == "edited" || item.diff != nil {
             let command = item.command?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let execution = command.map { semanticExecution(command: $0, activity: item.activity, status: item.status) }
+            let execution = command.map { semanticExecution(command: $0, activity: item.activity) }
             let text = item.activity == "edited"
-                ? editSummary(from: item.diff) ?? execution?.text ?? "Edited files"
+                ? editSummary(from: item.diff) ?? execution?.text ?? cloudexLocalized("文件已修改")
                 : execution?.text ?? item.renderedText
             let kind = execution?.kind ?? (item.activity == "edited" ? "edit" : "run")
             return ChatMessage(
@@ -862,12 +909,12 @@ final class AppViewModel: ObservableObject {
                 executionDuration: DateFormatting.wholeSecondDuration(from: item.duration),
                 executionExitCode: item.exitCode,
                 executionKind: kind,
+                executionCommand: item.type == "commandExecution" ? execution?.command : nil,
                 editDiff: item.diff,
                 createdAt: item.createdAt
             )
         }
         guard item.type == "userMessage" || item.type == "agentMessage" else { return nil }
-        if item.type == "agentMessage", shouldHidePersistedLiveMessage(item, turnID: turnID) { return nil }
         let presentation = item.type == "userMessage"
             ? userMessagePresentation(for: item)
             : (text: item.renderedText, attachments: [MessageAttachment]())
@@ -990,13 +1037,7 @@ final class AppViewModel: ObservableObject {
             .nilIfEmpty
             ?? DateFormatting.duration(fromSeconds: durationSeconds(for: turn)).nilIfEmpty
         guard let duration else { return nil }
-        let statusText: String
-        switch turn.status {
-        case "failed": statusText = cloudexLocalized("任务失败")
-        case "interrupted": statusText = cloudexLocalized("任务已中断")
-        case "cancelled", "canceled": statusText = cloudexLocalized("任务已取消")
-        default: statusText = cloudexLocalized("任务完成")
-        }
+        let statusText = turn.failureDescription ?? cloudexLocalized("任务完成")
         return ChatMessage(
             id: "\(turn.id)-duration",
             role: .taskSummary,
@@ -1023,57 +1064,41 @@ final class AppViewModel: ObservableObject {
         return completedAt - startedAt
     }
 
-    private func semanticExecution(command: String, activity: String?, status: String?) -> (text: String, kind: String) {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let operation = abstractOperationDisplay(from: trimmed) {
-            return operation
-        }
-        if let readTargets = readTargets(from: trimmed) {
-            return ("Read \(joinedTargets(readTargets))", "read")
-        }
-        if let search = searchDisplay(from: trimmed) {
-            return ("Search \(search.query) in \(joinedTargets(search.targets))", "search")
-        }
-        if activity == "approval" {
-            return (trimmed, "approval")
-        }
-        if activity == "edited" {
-            return ("Edited \(editedDisplay(from: trimmed))", "edit")
-        }
-        if activity == "explored" {
-            return ("Explored \(joinedTargets(fileTargets(from: trimmed), fallback: trimmed))", "explore")
-        }
-        return ("\(status == "inProgress" ? "Running" : "Ran") \(unwrappedShellCommand(trimmed))", "run")
-    }
-
-    private func editedDisplay(from command: String) -> String {
-        if command.contains("\n") { return command }
-        return joinedTargets(fileTargets(from: command), fallback: command)
-    }
-
-    private func readTargets(from command: String) -> [String]? {
-        guard containsCommand(command, names: ["read", "sed", "cat", "head", "tail"]) else { return nil }
-        let targets = fileTargets(from: command)
-        return targets.isEmpty ? ["files"] : targets
-    }
-
-    private func abstractOperationDisplay(from command: String) -> (text: String, kind: String)? {
+    private func semanticExecution(command: String, activity: String?) -> (text: String, kind: String, command: String?) {
+        // The mobile projection supplies a redacted command. Do not derive one
+        // from output, approval text, diffs or tool arguments.
+        if activity == "approval" { return (command, "approval", nil) }
+        if activity == "edited" { return (cloudexLocalized("已编辑 %@", command), "edit", nil) }
+        let plain = (command, "run", nil as String?)
+        guard !command.isEmpty, command.utf8.count < 4096,
+              !command.contains(where: { ";&|<>\n".contains($0) }) else { return plain }
         let tokens = semanticCommandTokens(command)
-        guard let operation = tokens.first?.lowercased(), ["browse", "search"].contains(operation) else { return nil }
-        let value = tokens.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return (operation == "browse" ? "Browse web" : "Search workspace", operation) }
-        return ("\(operation == "browse" ? "Browse" : "Search") \(value)", operation)
+        guard let executable = tokens.first else { return plain }
+        let name = (executable as NSString).lastPathComponent.lowercased()
+        let arguments = Array(tokens.dropFirst())
+        switch name {
+        case "browse", "search":
+            let value = arguments.joined(separator: " ")
+            let text = value.isEmpty ? cloudexLocalized(name == "browse" ? "浏览网页" : "搜索工作区")
+                : cloudexLocalized(name == "browse" ? "浏览 %@" : "搜索 %@", value)
+            return (text, name, command)
+        case "cat", "head", "tail", "read", "sed":
+            guard name != "sed" || arguments.first == "-n" else { return plain }
+            let targets = displayTargets(from: arguments.dropFirst(name == "sed" ? 2 : 0).filter {
+                !$0.hasPrefix("-") && Int($0) == nil
+            })
+            guard !targets.isEmpty else { return plain }
+            return (cloudexLocalized("读取 %@", joinedTargets(targets)), "read", command)
+        case "rg", "grep", "find", "fd":
+            guard !arguments.contains(where: { ["-delete", "-exec", "-execdir", "-x", "--exec"].contains($0) }),
+                  let search = searchDisplay(commandName: name, arguments: arguments) else { return plain }
+            let text = cloudexLocalized("在 %@ 中搜索 %@", joinedTargets(search.targets), search.query)
+            return (text, "search", command)
+        default: return plain
+        }
     }
 
-    private func searchDisplay(from command: String) -> (query: String, targets: [String])? {
-        let searchCommands = Set(["rg", "grep", "find", "fd"])
-        let tokens = semanticCommandTokens(command)
-        guard let commandIndex = tokens.firstIndex(where: {
-            searchCommands.contains(($0 as NSString).lastPathComponent.lowercased())
-        }) else { return nil }
-
-        let commandName = (tokens[commandIndex] as NSString).lastPathComponent.lowercased()
-        let arguments = Array(tokens.dropFirst(commandIndex + 1))
+    private func searchDisplay(commandName: String, arguments: [String]) -> (query: String, targets: [String])? {
         var query: String?
         var pathTokens: [String] = []
 
@@ -1126,7 +1151,7 @@ final class AppViewModel: ObservableObject {
         let cleanedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let cleanedQuery, !cleanedQuery.isEmpty else { return nil }
         let targets = displayTargets(from: pathTokens)
-        return (cleanedQuery, targets.isEmpty ? ["workspace"] : targets)
+        return (cleanedQuery, targets.isEmpty ? [cloudexLocalized("工作区")] : targets)
     }
 
     private func semanticCommandTokens(_ command: String) -> [String] {
@@ -1139,73 +1164,19 @@ final class AppViewModel: ObservableObject {
         return shellLikeTokens(tokens[commandFlagIndex + 1])
     }
 
-    private func unwrappedShellCommand(_ command: String) -> String {
-        let tokens = shellLikeTokens(command)
-        let shells = Set(["sh", "bash", "zsh", "fish"])
-        guard let first = tokens.first,
-              shells.contains((first as NSString).lastPathComponent.lowercased()),
-              let commandFlagIndex = tokens.firstIndex(where: { $0 == "-c" || $0 == "-lc" }),
-              commandFlagIndex + 1 < tokens.count else { return command }
-        return tokens.dropFirst(commandFlagIndex + 1).joined(separator: " ")
-    }
-
     private func displayTargets(from tokens: [String]) -> [String] {
         tokens.reduce(into: [String]()) { result, token in
             let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: ","))
             guard !cleaned.isEmpty else { return }
             let display: String
             if cleaned == "." || cleaned == "./" {
-                display = "workspace"
+                display = cloudexLocalized("工作区")
             } else {
                 let name = (cleaned as NSString).lastPathComponent
                 display = name.isEmpty ? cleaned : name
             }
             if !result.contains(display) { result.append(display) }
         }
-    }
-
-    private func containsCommand(_ command: String, names: [String]) -> Bool {
-        let escaped = names.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
-        let pattern = "(?:^|[;&|()]\\s*|\\b)(?:" + escaped + ")(?:\\s|$)"
-        return command.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
-    }
-
-    private func firstCommandName(_ command: String) -> String {
-        let sanitized = command.replacingOccurrences(of: #"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'[^']*'|\S+)\s+)*"#, with: "", options: .regularExpression)
-        let tokens = shellLikeTokens(sanitized)
-        guard let first = tokens.first else { return "" }
-        let name = (first as NSString).lastPathComponent
-        return name.lowercased()
-    }
-
-    private func fileTargets(from command: String) -> [String] {
-        let tokens = semanticCommandTokens(command)
-        let ignoredCommands = Set(["read", "sed", "cat", "head", "tail", "rg", "grep", "find", "fd", "git", "ps", "aux", "ls", "pwd", "wc", "stat", "which", "sh", "bash", "zsh", "fish", "env"])
-        let ignoredOptionArguments = Set(["-n", "-e", "-f", "-m", "-A", "-B", "-C", "--max-count", "--after-context", "--before-context", "--context", "--glob", "-g", "--type", "-t"])
-        var values: [String] = []
-        var skipNext = false
-        for token in tokens {
-            if skipNext {
-                skipNext = false
-                continue
-            }
-            if ignoredOptionArguments.contains(token) {
-                skipNext = true
-                continue
-            }
-            if token.hasPrefix("-") { continue }
-            let bare = token.trimmingCharacters(in: CharacterSet(charactersIn: ","))
-            if bare.isEmpty { continue }
-            let executableName = (bare as NSString).lastPathComponent.lowercased()
-            if ignoredCommands.contains(bare.lowercased()) || ignoredCommands.contains(executableName) { continue }
-            if bare.range(of: #"^\d+,\d+p$"#, options: .regularExpression) != nil { continue }
-            if bare.range(of: #"^\d+p$"#, options: .regularExpression) != nil { continue }
-            if bare.contains("/") || bare.contains(".") {
-                let name = (bare as NSString).lastPathComponent
-                if !name.isEmpty && !values.contains(name) { values.append(name) }
-            }
-        }
-        return values
     }
 
     private func shellLikeTokens(_ command: String) -> [String] {
@@ -1248,62 +1219,9 @@ final class AppViewModel: ObservableObject {
         return tokens
     }
 
-    private func joinedTargets(_ targets: [String], fallback: String? = nil) -> String {
-        let cleaned = targets
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let unique = cleaned.reduce(into: [String]()) { result, value in
-            if !result.contains(value) { result.append(value) }
-        }
-        let values = unique.isEmpty ? fallback.map { [$0] } ?? [] : unique
-        guard !values.isEmpty else { return "" }
+    private func joinedTargets(_ values: [String]) -> String {
         if values.count <= 4 { return values.joined(separator: ", ") }
-        return "\(values.prefix(3).joined(separator: ", ")) and \(values.count - 3) more"
-    }
-
-    private func mergeSemanticExecutionItems(_ items: [ChatMessage]) -> [ChatMessage] {
-        // Preserve every fine-grained execution item. Time-bucket merging made
-        // rapid live Read/Search events collapse across intervening messages,
-        // which looked like missing commands and also changed their order.
-        items
-    }
-
-    private func mergedExecutionItem(_ first: ChatMessage, with second: ChatMessage, kind: String) -> ChatMessage {
-        let prefix = kind == "read" ? "Read " : "Search "
-        let targets = (targetsText(from: first.text, prefix: prefix) + targetsText(from: second.text, prefix: prefix))
-            .reduce(into: [String]()) { result, value in
-                if !result.contains(value) { result.append(value) }
-            }
-        let status = first.executionStatus == "failed" || second.executionStatus == "failed"
-            ? "failed"
-            : (first.executionStatus == "inProgress" || second.executionStatus == "inProgress" ? "inProgress" : first.executionStatus ?? second.executionStatus)
-        return ChatMessage(
-            id: "\(first.id)-merged-\(second.id)",
-            role: .execution,
-            text: "\(prefix)\(joinedTargets(targets))",
-            executionStatus: status,
-            executionDuration: first.executionDuration ?? second.executionDuration,
-            executionExitCode: first.executionExitCode ?? second.executionExitCode,
-            executionKind: kind,
-            createdAt: minTimestamp(first.createdAt, second.createdAt)
-        )
-    }
-
-    private func targetsText(from text: String, prefix: String) -> [String] {
-        guard text.hasPrefix(prefix) else { return [] }
-        return text.dropFirst(prefix.count)
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
-
-    private func minTimestamp(_ first: Double?, _ second: Double?) -> Double? {
-        switch (first, second) {
-        case let (left?, right?): return min(left, right)
-        case let (left?, nil): return left
-        case let (nil, right?): return right
-        case (nil, nil): return nil
-        }
+        return cloudexLocalized("%@，另有 %lld 项", values.prefix(3).joined(separator: ", "), Int64(values.count - 3))
     }
 
     private func processSummaryText(_ taskSummary: String?) -> String {
@@ -1311,15 +1229,14 @@ final class AppViewModel: ObservableObject {
         return cloudexLocalized("查看过程 · %@", taskSummary)
     }
 
-    private func shouldHidePersistedLiveMessage(_ item: TurnItem, turnID: String) -> Bool {
-        guard !liveMessages.isEmpty else { return false }
-        if let id = item.id, liveMessages.contains(where: { $0.id == id }) { return true }
+    private func shouldHidePersistedLiveMessage(_ item: TurnItem, matching candidates: [ChatMessage]) -> Bool {
+        guard !candidates.isEmpty else { return false }
         let persisted = normalizedMessageText(item.renderedText)
         guard !persisted.isEmpty else { return false }
-        return liveMessages.contains { message in
-            guard liveMessageTurnIDs[message.id] == turnID else { return false }
+        return candidates.contains { message in
+            guard message.role == .assistant, (message.phase == "commentary") == (item.phase == "commentary") else { return false }
             let streaming = normalizedMessageText(message.text)
-            return !streaming.isEmpty && (streaming == persisted || streaming.hasPrefix(persisted))
+            return streaming.hasPrefix(persisted)
         }
     }
 
@@ -1401,6 +1318,7 @@ final class AppViewModel: ObservableObject {
             return
         }
         guard !suppressedCompactionMessageIDs.contains(id) else { return }
+        let turnID = turnID ?? liveMessageTurnIDs[id]
         liveMessageTurnIDs[id] = turnID
         if let index = liveMessages.firstIndex(where: { $0.id == id }) {
             let previous = liveMessages[index]
@@ -1566,7 +1484,7 @@ final class AppViewModel: ObservableObject {
         } else {
             rawText = liveText(from: item).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let execution = rawCommand.map { semanticExecution(command: $0, activity: activity, status: status) }
+        let execution = rawCommand.map { semanticExecution(command: $0, activity: activity) }
         let duration: String? = {
             guard let milliseconds = (item["durationMs"] as? NSNumber)?.doubleValue else { return nil }
             return DateFormatting.duration(fromMilliseconds: milliseconds)
@@ -1579,15 +1497,16 @@ final class AppViewModel: ObservableObject {
                 ?? execution?.text
                 ?? ((activity == "thinking" || type == "mcptoolcall") && !rawText.isEmpty ? rawText : nil)
                 ?? previous?.text
-                ?? (activity == "edited" ? "Edited files" : activity == "explored" ? "Explored workspace" : "Ran tool"),
+                ?? cloudexLocalized(activity == "edited" ? "文件已修改" : "工具调用"),
             executionStatus: status,
             executionDuration: duration ?? previous?.executionDuration,
             executionExitCode: (item["exitCode"] as? NSNumber)?.intValue ?? previous?.executionExitCode,
             executionKind: execution?.kind ?? previous?.executionKind ?? (activity == "edited" ? "edit" : activity == "thinking" ? "thinking" : "run"),
+            executionCommand: item["command"] == nil ? previous?.executionCommand : execution?.command,
             editDiff: editDiff ?? previous?.editDiff,
             createdAt: createdAt
         )
-        liveMessageTurnIDs[id] = turnID
+        if let turnID { liveMessageTurnIDs[id] = turnID }
         if let index = existingIndex {
             liveMessages[index] = message
         } else {
@@ -1627,21 +1546,44 @@ final class AppViewModel: ObservableObject {
     private func removePersistedLiveMessages(from result: ThreadDetail, authoritative: Bool = false) {
         guard !liveMessages.isEmpty else { return }
         let turnsByID = Dictionary(result.turns.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let liveTurns = resolvedLiveTurns(for: result.turns)
+        // Index once per page instead of rescanning a long turn for each live tool.
+        var persisted: [String: TurnItem] = [:]
+        for turn in result.turns {
+            for item in turn.items ?? [] {
+                guard let id = item.id else { continue }
+                if liveTurns[id] == turn.id { persisted[id] = item }
+                if item.type == "imageArtifact", liveTurns[id + "-images"] == turn.id {
+                    persisted[id + "-images"] = item
+                }
+            }
+        }
         liveMessages.removeAll { message in
             if authoritative, result.hasMoreBefore == false,
-               let turnID = liveMessageTurnIDs[message.id], turnsByID[turnID] == nil {
+               let turnID = liveTurns[message.id], turnsByID[turnID] == nil {
                 liveMessageTurnIDs.removeValue(forKey: message.id)
                 return true
             }
-            guard let turnID = liveMessageTurnIDs[message.id], let turn = turnsByID[turnID] else { return false }
-            if message.role == .execution && message.executionKind != "approval" &&
-                (!isTurnInProgress(turn) || (turn.items ?? []).contains(where: { $0.id == message.id && $0.status != "inProgress" })) {
+            guard let turnID = liveTurns[message.id], let turn = turnsByID[turnID] else { return false }
+            let item = persisted[message.id]
+            if message.role == .execution {
+                // A compact terminal page can omit a completed tool entirely.
+                // Retain the record until the server supplies its own copy.
+                if let item {
+                    guard !isTurnInProgress(turn) || item.status != "inProgress" else { return false }
+                } else if isTurnInProgress(turn) || message.executionState != .running {
+                    return false
+                }
                 liveMessageTurnIDs.removeValue(forKey: message.id)
                 summaryPartIndices.removeValue(forKey: message.id)
                 return true
             }
-            guard message.role == .assistant,
-                  let item = (turn.items ?? []).first(where: { ($0.type == "agentMessage" || $0.type == "plan") && $0.id == message.id }) else { return false }
+            guard message.role == .assistant, let item else { return false }
+            if !message.attachments.isEmpty && item.attachments?.isEmpty == false {
+                liveMessageTurnIDs.removeValue(forKey: message.id)
+                return true
+            }
+            guard item.type == "agentMessage" || item.type == "plan" else { return false }
             let incoming = normalizedMessageText(item.renderedText)
             let displayed = normalizedMessageText(message.text)
             // Same ID or terminal status alone does not acknowledge the displayed text.
@@ -2064,6 +2006,84 @@ final class AppViewModel: ObservableObject {
         app.pollTask?.cancel()
     }
 
+    private func checkActivityHistory() {
+        let model = AppViewModel(conversationCache: conversationCache, readOnlyParent: self)
+        let history = try! JSONDecoder().decode(ThreadDetail.self, from: Data(#"""
+        {"thread":{"id":"history"},"turns":[
+          {"id":"brief","status":"completed","durationMs":2200,"detailsLoaded":true,"items":[
+            {"id":"answer","type":"agentMessage","text":"OK","phase":"final_answer"}]},
+          {"id":"run","status":"completed","items":[
+            {"id":"permission","type":"commandExecution","activity":"approval","status":"completed","command":"用户已允许操作\n命令：cat /tmp/file"},
+            {"id":"note","type":"agentMessage","phase":"commentary","text":"Reading"},
+            {"id":"result","type":"agentMessage","phase":"final_answer","text":"Read"}]}
+        ]}
+        """#.utf8))
+        model.detail = history
+        model.beginLiveMessage(id: "note", turnID: "run", text: "Reading files", phase: "commentary")
+        model.beginLiveMessage(id: "answer", turnID: nil, text: "OK!", phase: "final_answer")
+        let rows = model.buildMessages()
+        precondition(rows.map(\.id) == ["answer", "brief-duration", "run-process-summary", "result"])
+        precondition(rows[0].text == "OK!" && rows[1].role == .taskSummary)
+        let activity = rows[2].processItems ?? []
+        precondition(activity.map(\.id) == ["permission", "note"] && activity.last?.text == "Reading files")
+        var quiet = ChatDetailPreferences()
+        precondition(quiet.visibleMessages(rows).map(\.id) == ["answer", "run-process-summary", "result"])
+        quiet.process = false
+        let visible = quiet.visibleMessages(rows)
+        precondition(visible.map(\.id) == ["answer", "permission", "result"])
+        precondition(visible[1].executionKind == "approval" && visible[1].text == "用户已允许操作\n命令：cat /tmp/file")
+        model.beginLiveMessage(id: "extra", turnID: "run", text: "Reading more", phase: "commentary")
+        precondition(model.buildMessages().last?.id == "result", "A live progress prefix hid the final reply")
+        model.beginLiveMessage(id: "note", turnID: "run", text: "Earlier text", phase: "commentary")
+        model.removePersistedLiveMessages(from: history)
+        precondition(model.buildMessages()[2].processItems?.first(where: { $0.id == "note" })?.text == "Reading")
+        model.removePersistedLiveMessages(from: history, authoritative: true)
+        precondition(model.buildMessages().first?.text == "OK", "Unscoped replay obscured an authoritative correction")
+        model.beginLiveMessage(id: "older-id", turnID: "brief", text: "OK")
+        precondition(model.buildMessages().first?.id == "answer", "An unlabelled echo hid the final answer")
+
+        let completed = try! JSONDecoder().decode(ThreadDetail.self, from: Data(#"""
+        {"thread":{"id":"history"},"turns":[
+          {"id":"task","status":"completed","items":[
+            {"id":"before","type":"commandExecution","command":"cat Sources/State.swift","status":"completed"},
+            {"id":"approval-7-decline","type":"commandExecution","command":"cat secrets","activity":"approval","status":"declined"},
+            {"id":"after","type":"commandExecution","command":"pwd","status":"completed"},
+            {"id":"reply","type":"agentMessage","text":"Done","phase":"final_answer"}]}]}
+        """#.utf8))
+        model.clearLiveMessages()
+        model.appendApprovalSystemMessage(approvalID: "7", threadID: "history", decision: .decline, requestedAt: nil)
+        model.selectedThreadID = "history"
+        precondition(model.systemMessages.last?.executionState == .declined)
+        model.detail = completed
+        let steps = model.buildMessages()
+        precondition(steps.first?.processItems?.first?.executionCommand == "cat Sources/State.swift")
+        precondition(quiet.visibleMessages(steps).map(\.id) == ["approval-7-decline", "reply"])
+        let repeated = quiet.visibleMessages(steps + steps)
+        precondition(Set(repeated.map(\.id)).count == repeated.count)
+        var compact = completed
+        compact.turns[0].items?.removeAll { ["before", "after"].contains($0.id ?? "") }
+        compact.turns[0].processItemCount = 2
+        compact.turns[0].detailsLoaded = false
+        let restored = model.mergingLatestPage(compact, into: completed)
+        precondition(restored.turns[0].items == completed.turns[0].items, "Refresh reordered the approval")
+        compact.turns[0].processItemCount = 3
+        precondition(!model.mergingLatestPage(compact, into: restored).turns[0].processDetailsAreLoaded)
+
+        model.detail = try! JSONDecoder().decode(ThreadDetail.self, from: Data(#"""
+        {"thread":{"id":"history"},"turns":[{"id":"task","status":"interrupted","items":[
+          {"id":"before","type":"commandExecution","command":"cat Sources/New.swift","status":"inProgress"},
+          {"id":"bad","type":"commandExecution","command":"npm test","exitCode":1,"status":"completed"},
+          {"id":"partial","type":"agentMessage","text":"Checking","phase":"commentary"}]}]}
+        """#.utf8))
+        let interrupted = model.buildMessages()
+        let tools = interrupted.first?.processItems ?? []
+        precondition(tools.first?.executionCommand == "cat Sources/New.swift", "A changed command reused a stale row")
+        precondition(tools.first?.executionState == .interrupted && tools[1].executionState == .failed)
+        precondition(interrupted.contains { $0.role == .system && $0.executionState == .interrupted }
+                     && !interrupted.contains { $0.role == .assistant })
+        model.cacheCheckpointTask?.cancel()
+    }
+
     private func runCacheRegression() async {
         do {
             try await Task.detached { try ServerProfileStore.checkMigration() }.value
@@ -2074,6 +2094,7 @@ final class AppViewModel: ObservableObject {
         checkComposerIsolation()
         checkModelSelection()
         checkIncrementalHistory()
+        checkActivityHistory()
         let wire = Data("\u{FEFF}: heartbeat\r\nid: 7\r\nevent: notification\r\ndata: 你好\r\ndata:  spaced \r\n\r\nevent:\rdata:\r\ndata: done\n\n".utf8)
         for boundary in 0...wire.count {
             let parser = SSEParser()
@@ -2119,6 +2140,9 @@ final class AppViewModel: ObservableObject {
             .init(id: "duration", role: .taskSummary, text: "12s")
         ]
         precondition(quiet.visibleMessages(rows).map(\.id) == ["user", "final", "legacy", "failure", "error", "file"])
+        precondition(quiet.inspectingActivity.visibleMessages(rows).map(\.id) ==
+            ["user", "tool", "progress", "final", "legacy", "failure", "error", "file"])
+        precondition(all.inspectingActivity == all && quiet == ChatDetailPreferences())
         precondition(all.visibleMessages(rows) == rows)
         for field in [\ChatDetailPreferences.thinking, \.tools, \.progress, \.statistics] {
             var single = quiet; single[keyPath: field] = true
@@ -2128,6 +2152,7 @@ final class AppViewModel: ObservableObject {
         let process = ChatMessage(id: "process", role: .processSummary, text: "process",
             processItems: rows.filter { !["user", "final", "legacy"].contains($0.id) }, attachments: [artifact])
         var hidden = quiet; hidden.process = false
+        precondition(hidden.inspectingActivity == hidden)
         let kept = hidden.visibleMessages([rows[0], process, rows[4]])
         precondition(kept.map(\.id) == ["user", "process", "failure", "error", "file", "final"])
         precondition(kept[1].attachments == [artifact])
@@ -2154,6 +2179,25 @@ final class AppViewModel: ObservableObject {
         precondition(nativeRestore.detail.turns[0].items?.contains { $0.id == "native-file" } == true,
                      "Offline compaction lost a tool attachment")
         precondition(nativeRestore.detail.turns[0].items?.last?.text == "Final plan")
+        let partial = try! JSONDecoder().decode(ThreadDetail.self, from: Data(#"""
+        {"thread":{"id":"receipts"},"turns":[{"id":"partial","status":"completed","processItemCount":2,
+          "detailsLoaded":false,"items":[
+          {"id":"normal","type":"commandExecution","command":"pwd","status":"completed"},
+          {"id":"failed","type":"commandExecution","status":"failed"},
+          {"id":"exit","type":"commandExecution","exitCode":1},
+          {"id":"receipt","type":"commandExecution","activity":"approval"},
+          {"id":"link","type":"agentMessage","text":"[File](guide.md)","phase":"commentary"},
+          {"id":"answer","type":"agentMessage","text":"Done","phase":"final_answer"}]}]}
+        """#.utf8))
+        var snapshot = CachedThreadDetail(threadID: "receipts", detail: partial, savedAt: 0)
+        for _ in 0..<2 {
+            cache.saveThread(snapshot, profileID: "native-test")
+            await cache.flush()
+            snapshot = cache.loadThread(threadID: "receipts", profileID: "native-test")!
+            let turn = snapshot.detail.turns[0]
+            precondition(turn.processItemCount == 3 && !turn.processDetailsAreLoaded)
+            precondition(turn.items?.compactMap(\.id) == ["failed", "exit", "receipt", "link", "answer"])
+        }
         let model = AppViewModel(conversationCache: cache)
         model.selectedServerProfileID = "cache-test-host"
         model.selectedThreadID = "native"
@@ -2278,6 +2322,19 @@ final class AppViewModel: ObservableObject {
             let data = try! JSONSerialization.data(withJSONObject: ["method": method, "params": params])
             model.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: data), expectedThreadID: model.selectedThreadID ?? "native")
         }
+        let imageResult: [String: Any] = ["turnId": "native-turn", "item": ["id": "native-file-images",
+            "type": "imageArtifact", "attachments": [["name": "result.audio", "path": "/result.audio", "kind": "file"]]]]
+        model.threadStreamReplaying = true
+        nativeEvent("item/started", ["turnId": "native-turn", "item": ["id": "native-file", "type": "mcpToolCall"]])
+        nativeEvent("item/completed", imageResult)
+        precondition(model.liveMessages.first(where: { $0.id == "native-file" })?.executionState == .completed)
+        model.removePersistedLiveMessages(from: native)
+        precondition(!model.liveMessages.contains { $0.id.hasPrefix("native-file") }, "A tool result was duplicated")
+        nativeEvent("item/completed", imageResult)
+        nativeEvent("item/removed", ["turnId": "native-turn", "itemId": "native-file"])
+        nativeEvent("item/updated", imageResult)
+        precondition(!model.liveMessages.contains { $0.id.hasPrefix("native-file") })
+        model.threadStreamReplaying = false
         nativeEvent("item/started", ["turnId": "native-turn", "item": ["id": "live-plan", "type": "plan", "text": "Draft"]])
         nativeEvent("item/plan/delta", ["turnId": "native-turn", "itemId": "live-plan", "delta": " continuation"])
         precondition(model.liveMessages.last?.text == "Draft continuation")
@@ -2963,7 +3020,7 @@ final class AppViewModel: ObservableObject {
             bindProfile(host)
             selectedAgentProvider = .codex
             modelsLoaded = true
-            chatDetails = ChatDetailPreferences(process: true, thinking: true, tools: true, progress: true, statistics: true)
+            chatDetails = ChatDetailPreferences()
             streamsStarted = true
             startHealthMonitor()
             connectGlobalStream()
@@ -3777,11 +3834,20 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    private func wasRemoved(_ item: TurnItem) -> Bool {
+        guard let id = item.id else { return false }
+        return removedItemIDs.contains(id) || (item.type == "imageArtifact" && removedImageSource(id))
+    }
+
+    private func removedImageSource(_ id: String) -> Bool {
+        id.hasSuffix("-images") && removedItemIDs.contains(String(id.dropLast("-images".count)))
+    }
+
     private func filteringRemovedItems(_ input: ThreadDetail) -> ThreadDetail {
         guard !removedItemIDs.isEmpty else { return input }
         var page = input
         for index in page.turns.indices {
-            page.turns[index].items?.removeAll { removedItemIDs.contains($0.id ?? "") }
+            page.turns[index].items?.removeAll(where: wasRemoved)
         }
         return page
     }
@@ -3982,7 +4048,7 @@ final class AppViewModel: ObservableObject {
         rebuildRenderedMessages()
     }
 
-    func loadTurnDetails(turnID: String, expanding summaryID: String) async -> Bool {
+    func loadTurnDetails(turnID: String, expanding summaryID: String, retry: Bool = true) async -> Bool {
         guard let threadID = selectedThreadID,
               let current = detail,
               let index = current.turns.firstIndex(where: { $0.id == turnID }) else { return false }
@@ -3992,14 +4058,22 @@ final class AppViewModel: ObservableObject {
         }
         let openGeneration = threadOpenGeneration
         let history = historyGeneration
+        let refreshing = expandedProcessIDs.contains(summaryID)
         do {
             let result = try await turnDetailsPage(threadID: threadID, turnID: turnID)
             guard selectedThreadID == threadID, threadOpenGeneration == openGeneration, history == historyGeneration,
+                  !Task.isCancelled, !refreshing || expandedProcessIDs.contains(summaryID),
                   result.turn.id == turnID, let latest = detail,
                   let latestIndex = latest.turns.firstIndex(where: { $0.id == turnID }) else { return false }
+            // The compact view may have advanced while the detail request was in flight.
+            if latest.turns[latestIndex] != current.turns[index] {
+                guard retry, !isTurnInProgress(latest.turns[latestIndex]) else { return false }
+                return await loadTurnDetails(turnID: turnID, expanding: summaryID, retry: false)
+            }
             var turns = latest.turns
             var loaded = result.turn
-            if !removedItemIDs.isEmpty { loaded.items?.removeAll { removedItemIDs.contains($0.id ?? "") } }
+            if !removedItemIDs.isEmpty { loaded.items?.removeAll(where: wasRemoved) }
+            removePersistedLiveMessages(from: ThreadDetail(thread: latest.thread, turns: [loaded]))
             turns[latestIndex] = CloudexTurn(id: loaded.id, items: loaded.items, status: loaded.status,
                 error: loaded.error, startedAt: loaded.startedAt, completedAt: loaded.completedAt,
                 durationMs: loaded.durationMs, compressed: loaded.compressed, itemsView: "full",
@@ -4017,7 +4091,8 @@ final class AppViewModel: ObservableObject {
             await renderPreparationTask?.value
             return selectedThreadID == threadID
         } catch {
-            guard selectedThreadID == threadID, threadOpenGeneration == openGeneration, history == historyGeneration else { return false }
+            guard !Task.isCancelled, selectedThreadID == threadID, threadOpenGeneration == openGeneration,
+                  history == historyGeneration else { return false }
             status = cloudexLocalized("读取过程详情失败：%@", error.localizedDescription)
             return false
         }
@@ -4083,21 +4158,28 @@ final class AppViewModel: ObservableObject {
                 return compactTurn
             }
             guard !compactTurn.processDetailsAreLoaded else { return compactTurn }
-            // Keep loaded process rows, but replace visible user/final items with
-            // the current server version (completed replies can still be corrected).
-            let incomingIDs = Set((compactTurn.items ?? []).compactMap(\.id))
-            let existingItems = existing.items ?? []
-            let oldFinalIndex = existingItems.lastIndex { $0.type == "agentMessage" && $0.phase == "final_answer" }
-                ?? existingItems.lastIndex { $0.type == "agentMessage" }
-            let process = existingItems.enumerated().compactMap { index, item -> TurnItem? in
-                guard item.type != "userMessage", index != oldFinalIndex, !incomingIDs.contains(item.id ?? "") else { return nil }
-                return item
+            // A late command changes the compact page's omitted count. Don't
+            // advertise the old, shorter list as complete or reorder a failure
+            // or receipt that was interleaved with the hidden steps.
+            let visible = compactTurn.items ?? []
+            var full = existing.items ?? []
+            guard let missing = compactTurn.processItemCount, missing > 0,
+                  full.count - visible.count == missing else { return compactTurn }
+            var next = 0
+            for index in full.indices {
+                if next < visible.count, full[index].type == visible[next].type,
+                   let id = full[index].id, id == visible[next].id {
+                    full[index] = visible[next]
+                    next += 1
+                } else if full[index].type == "userMessage" || full[index].phase == "final_answer"
+                            || full[index].attachments?.isEmpty == false || full[index].activity == "approval" {
+                    return compactTurn
+                }
             }
-            return CloudexTurn(id: compactTurn.id, items: process + (compactTurn.items ?? []),
-                status: compactTurn.status, error: compactTurn.error, startedAt: compactTurn.startedAt,
-                completedAt: compactTurn.completedAt, durationMs: compactTurn.durationMs,
-                compressed: compactTurn.compressed, itemsView: "full", processItemCount: compactTurn.processItemCount,
-                detailsLoaded: true)
+            guard next == visible.count else { return compactTurn }
+            compactTurn.items = full
+            compactTurn.detailsLoaded = true
+            return compactTurn
         }
         // A versioned latest page is the entire suffix, even when an older
         // prefix was paged in. A rollback can remove rows after its first ID.
@@ -4125,8 +4207,7 @@ final class AppViewModel: ObservableObject {
     private func rebuildMessageIndex(from detail: ThreadDetail, threadID: String) {
         let items = detail.turns.flatMap { turn in
             let turnItems = turn.items ?? []
-            let finalAgentIndex = turnItems.lastIndex { $0.type == "agentMessage" && $0.phase == "final_answer" }
-                ?? turnItems.lastIndex { $0.type == "agentMessage" }
+            let finalAgentIndex = turn.finalAnswerIndex
             return turnItems.enumerated().compactMap { index, item -> MessageIndexItem? in
                 guard item.type == "userMessage" || index == finalAgentIndex else { return nil }
                 let text = item.renderedText
@@ -5304,7 +5385,7 @@ final class AppViewModel: ObservableObject {
             id: id,
             role: .execution,
             text: text ?? decision.systemTitle,
-            executionStatus: "completed",
+            executionStatus: [.decline, .cancel].contains(decision) ? "declined" : "completed",
             executionKind: "approval",
             createdAt: normalizedTimestamp(requestedAt) ?? Date().timeIntervalSince1970,
             threadID: threadID
@@ -5459,6 +5540,17 @@ final class AppViewModel: ObservableObject {
            let attachments = try? JSONDecoder().decode([MessageAttachment].self, from: data), !attachments.isEmpty {
             let turnID = liveTurnID(from: params, item: item, threadID: expectedThreadID)
             let id = item["id"] as? String ?? "\(turnID ?? expectedThreadID)-images"
+            guard !removedItemIDs.contains(id), !removedImageSource(id) else { return }
+            // A tool starts as X and publishes its result as X-images. Finish
+            // the corresponding row even if the final event only carries media.
+            if method == "item/completed", id.hasSuffix("-images") {
+                let source = String(id.dropLast("-images".count))
+                if let index = liveMessages.firstIndex(where: { $0.id == source && $0.role == .execution }),
+                   turnID == nil || liveMessageTurnIDs[source] == nil || liveMessageTurnIDs[source] == turnID,
+                   liveMessages[index].executionState == .running {
+                    liveMessages[index].executionStatus = item["status"] as? String ?? "completed"
+                }
+            }
             let message = ChatMessage(id: id, role: .assistant, text: "", sourceTurnID: turnID, attachments: attachments)
             liveMessageTurnIDs[id] = turnID
             if let index = liveMessages.firstIndex(where: { $0.id == id }) { liveMessages[index] = message }
@@ -5534,29 +5626,18 @@ final class AppViewModel: ObservableObject {
             }
         } else if method.lowercased().contains("compact") || method.lowercased().contains("compress") {
             recordLiveCompaction(turnID: liveTurnID(from: params, threadID: expectedThreadID))
-        } else if ["turn/failed", "turn/interrupted", "turn/cancelled", "turn/canceled"].contains(method) {
-            liveRunning = false
-            if let errorText = notificationErrorText(params) {
-                localError = errorText
-                status = cloudexLocalized("任务失败：%@", errorText)
-                notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false, detail: errorText)
-            } else {
-                notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false)
-            }
-            reloadAfterEvent(expectedThreadID, waitForTerminalSnapshot: true)
-        } else if method == "turn/completed" {
+        } else if terminal {
             liveRunning = false
             let turn = params["turn"] as? [String: Any]
-            let turnStatus = turn?["status"] as? String
+            let result = method == "turn/completed" ? turn?["status"] as? String : String(method.dropFirst("turn/".count))
             if let errorText = notificationErrorText(params) {
                 localError = errorText
                 status = cloudexLocalized("任务失败：%@", errorText)
                 notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false, detail: errorText)
-            } else if turnStatus == "failed" || turnStatus == "interrupted" {
-                let detail = turnStatus == "interrupted" ? cloudexLocalized("任务已中断") : cloudexLocalized("任务失败")
-                localError = detail
-                status = detail
-                notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false, detail: detail)
+            } else if let title = CloudexTurn.failureDescription(for: result) {
+                localError = result == "failed" ? title : nil
+                status = title
+                notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false, detail: title)
             } else {
                 localError = nil
                 notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: true)
@@ -5582,10 +5663,14 @@ final class AppViewModel: ObservableObject {
         replayedMessageText.removeValue(forKey: id)
         summaryPartIndices.removeValue(forKey: id)
         liveMessageTurnIDs.removeValue(forKey: id)
-        liveMessages.removeAll { $0.id == id }
+        liveMessages.removeAll { message in
+            guard message.id == id || (!message.attachments.isEmpty && message.id == id + "-images") else { return false }
+            liveMessageTurnIDs.removeValue(forKey: message.id)
+            return true
+        }
         func strip(_ turns: inout [CloudexTurn]) {
-            for index in turns.indices where turns[index].items?.contains(where: { $0.id == id }) == true {
-                turns[index].items?.removeAll { $0.id == id }
+            for index in turns.indices where turns[index].items?.contains(where: wasRemoved) == true {
+                turns[index].items?.removeAll(where: wasRemoved)
             }
         }
         strip(&cachedOlderTurns)

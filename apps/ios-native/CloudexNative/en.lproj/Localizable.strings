@@ -294,10 +294,10 @@
 
 "历史过程入口" = "Past activity";
 "思考摘要" = "Reasoning summaries";
-"工具调用与文件改动" = "Tool calls and file changes";
-"中间进展" = "Progress updates";
+"对话中的工具与改动" = "Tools and changes in chat";
+"对话中的中间进展" = "Progress updates in chat";
 "时间与 Token 用量" = "Timing and token usage";
-"只影响本机。回复、附件、错误和确认请求始终可见。" = "Only affects this device. Replies, attachments, errors, and approval requests stay visible.";
+"开启历史过程入口后，点开过程或子智能体即可看到工具和进展。关闭后，子智能体沿用主对话的显示设置。" = "With past activity on, opening an activity or a subagent shows tools and progress. Turn it off to use the main chat’s display settings for subagents.";
 "关闭通知后，仍可在应用内查看任务进展和确认请求。" = "You can still check progress and approval requests in the app when notifications are off.";
 "服务器" = "Server";
 "地址" = "Address";
@@ -524,3 +524,11 @@
 "隐藏会话列表" = "Hide conversation list";
 "未发送" = "Not sent";
 "核对发送结果" = "Check delivery";
+"工具调用" = "Tool call";
+"浏览网页" = "Browse the web";
+"搜索工作区" = "Search workspace";
+"浏览 %@" = "Browse %@";
+"搜索 %@" = "Search for %@";
+"读取 %@" = "Read %@";
+"在 %@ 中搜索 %@" = "Search %1$@ for %2$@";
+"%@，另有 %lld 项" = "%@ and %lld more";

@@ -740,6 +740,27 @@ struct CloudexTurn: Codable, Equatable {
     var processItemCount: Int? = nil
     var detailsLoaded: Bool? = nil
 
+    var failureDescription: String? { Self.failureDescription(for: status) }
+
+    static func failureDescription(for status: String?) -> String? {
+        switch status {
+        case "failed": return cloudexLocalized("任务失败")
+        case "interrupted", "aborted": return cloudexLocalized("任务已中断")
+        case "cancelled", "canceled": return cloudexLocalized("任务已取消")
+        default: return nil
+        }
+    }
+
+    var finalAnswerIndex: Int? {
+        guard let items else { return nil }
+        if let index = items.lastIndex(where: { $0.type == "agentMessage" && $0.phase == "final_answer" }) {
+            return index
+        }
+        // Older completed rollouts may not label their final answer.
+        let stopped = failureDescription != nil
+        return items.lastIndex { $0.type == "agentMessage" && (!stopped || $0.phase != "commentary") }
+    }
+
     var processDetailsAreLoaded: Bool {
         if let detailsLoaded { return detailsLoaded }
         switch itemsView?.lowercased() {
@@ -771,6 +792,13 @@ struct TurnItem: Codable, Equatable {
     let createdAt: Double?
     let compressed: Bool?
     let diff: [EditDiffPayload]?
+
+    // Older app-server snapshots gave images their tool ID, while SSE
+    // and local rollouts used the corresponding suffixed ID.
+    func matchesArtifact(_ liveID: String) -> Bool {
+        guard type == "imageArtifact", let id, attachments?.isEmpty == false else { return false }
+        return liveID == id || liveID == id + "-images"
+    }
 
     private enum CodingKeys: String, CodingKey {
         case attachments, summary, clientId, type, id, text, content, command, activity, status
@@ -1234,6 +1262,15 @@ struct ChatDetailPreferences: Codable, Equatable {
         return value
     }
 
+    // Opening activity is an explicit request. Keep the main timeline and optional summaries unchanged.
+    var inspectingActivity: Self {
+        guard process else { return self }
+        var details = self
+        details.tools = true
+        details.progress = true
+        return details
+    }
+
     func includes(_ message: ChatMessage) -> Bool {
         // Artifacts and failures remain accessible even in the quietest display.
         if !message.attachments.isEmpty || mustKeep(message) { return true }
@@ -1254,8 +1291,9 @@ struct ChatDetailPreferences: Codable, Equatable {
     }
 
     func visibleMessages(_ messages: [ChatMessage]) -> [ChatMessage] {
-        messages.flatMap { message -> [ChatMessage] in
-            guard message.role == .processSummary, !process else {
+        if process { return messages.filter(includes) }
+        let visible = messages.flatMap { message -> [ChatMessage] in
+            guard message.role == .processSummary else {
                 return includes(message) ? [message] : []
             }
             // Keep the original row identity for artifacts; never change cached history.
@@ -1267,7 +1305,13 @@ struct ChatDetailPreferences: Codable, Equatable {
             rows += (message.processItems ?? []).filter { mustKeep($0) }
             return rows
         }
+        // Flattening can bring identical item IDs from different turns into one section.
+        return ChatMessage.uniquelyIdentified(visible)
     }
+}
+
+enum ChatExecutionState {
+    case running, completed, failed, declined, interrupted, unknown
 }
 
 struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
@@ -1289,6 +1333,7 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     var executionDuration: String? = nil
     var executionExitCode: Int? = nil
     var executionKind: String? = nil
+    var executionCommand: String? = nil
     var editDiff: [EditDiffPayload]? = nil
     var processItems: [ChatMessage]? = nil
     var createdAt: Double? = nil
@@ -1302,9 +1347,33 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     var attachments: [MessageAttachment] = []
     var markdown: PreparedMarkdown? = nil
 
+    var executionState: ChatExecutionState {
+        if executionStatus == "declined" { return .declined }
+        if let executionExitCode, executionExitCode != 0 { return .failed }
+        switch executionStatus {
+        case "inProgress", "in_progress", "running": return .running
+        case "completed", "success", "succeeded": return .completed
+        case "failed", "error": return .failed
+        case "cancelled", "canceled", "interrupted", "aborted": return .interrupted
+        default: return executionExitCode == 0 ? .completed : .unknown
+        }
+    }
+
+    static func uniquelyIdentified(_ rows: [Self]) -> [Self] {
+        // Keep both rows if an older host reuses an item ID across turns.
+        var result = rows
+        var ids = Set<String>(minimumCapacity: rows.count)
+        for (index, message) in rows.enumerated() where !ids.insert(message.id).inserted {
+            var suffix = index
+            while !ids.insert("\(message.id)-duplicate-\(suffix)").inserted { suffix += 1 }
+            result[index].id = "\(message.id)-duplicate-\(suffix)"
+        }
+        return result
+    }
+
     // Persist content, never the in-memory Markdown rendering cache.
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, executionStatus, executionDuration, executionExitCode, executionKind
+        case id, role, text, executionStatus, executionDuration, executionExitCode, executionKind, executionCommand
         case editDiff, processItems, createdAt, isCompressed, threadID, sourceTurnID
         case phase, processItemCount, processDetailsLoaded, attachments
     }

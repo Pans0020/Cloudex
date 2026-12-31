@@ -32,6 +32,12 @@ async function updateHistory(action) {
   if (action === "complete") {
     return fs.appendFile(rollout(1), answer("断网重试通过。恢复网络后，只下载缺失的地图切片。") + event("task_complete"));
   }
+  if (action === "late-command") {
+    return fs.appendFile(rollout(1), event("item_completed", {
+      item: { id: "verify", type: "CommandExecution", status: "completed",
+        command: "cat Tests/OfflineMap.log", exit_code: 0 },
+    }));
+  }
   if (action === "restart") {
     return fs.appendFile(rollout(1), event("task_started", {}, "second") +
       event("user_message", { message: "再测一次切换网络的情况。" }, "second"));

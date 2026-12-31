@@ -79,23 +79,23 @@ final class LocalConversationCache: Sendable {
             let items = turn.items ?? []
             let finalAgentIndex = items.lastIndex { $0.type == "agentMessage" && $0.phase == "final_answer" || $0.type == "plan" }
                 ?? items.lastIndex { $0.type == "agentMessage" || $0.type == "plan" }
-            let visibleItems = items.enumerated().compactMap { index, item in
-                item.type == "userMessage" || index == finalAgentIndex || !(item.attachments ?? []).isEmpty ? item : nil
+            let visibleItems = items.enumerated().compactMap { index, item -> TurnItem? in
+                // Keep the same receipts and artifacts as a compact server page, even offline.
+                if item.type == "userMessage" || index == finalAgentIndex || item.attachments?.isEmpty == false
+                    || item.activity == "approval" || item.status == "failed" || item.status == "declined"
+                    || (item.exitCode ?? 0) != 0 { return item }
+                guard item.type == "agentMessage" else { return nil }
+                let text = item.renderedText
+                return text.contains("](") || text.contains("]:") ? item : nil
             }
-            let processItemCount = max(turn.processItemCount ?? 0, items.count - visibleItems.count)
-            return CloudexTurn(
-                id: turn.id,
-                items: visibleItems,
-                status: turn.status,
-                error: turn.error,
-                startedAt: turn.startedAt,
-                completedAt: turn.completedAt,
-                durationMs: turn.durationMs,
-                compressed: turn.compressed,
-                itemsView: turn.itemsView,
-                processItemCount: processItemCount,
-                detailsLoaded: processItemCount == 0 && turn.processDetailsAreLoaded
-            )
+            // A full response (including an empty one) supersedes its old compact count.
+            let omitted = items.count - visibleItems.count
+            let missing = turn.processDetailsAreLoaded ? 0 : max(0, turn.processItemCount ?? 0)
+            var compact = turn
+            compact.items = visibleItems
+            compact.processItemCount = min(missing, Int.max - omitted) + omitted
+            compact.detailsLoaded = turn.processDetailsAreLoaded && omitted == 0
+            return compact
         }
         return ThreadDetail(
             thread: detail.thread,

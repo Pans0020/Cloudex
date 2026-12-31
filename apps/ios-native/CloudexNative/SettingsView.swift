@@ -23,16 +23,16 @@ struct SettingsView: View {
                         .accessibilityLabel("显示历史过程入口")
                     Toggle("思考摘要", isOn: $viewModel.chatDetails.thinking)
                         .accessibilityLabel("显示思考摘要")
-                    Toggle("工具调用与文件改动", isOn: $viewModel.chatDetails.tools)
+                    Toggle("对话中的工具与改动", isOn: $viewModel.chatDetails.tools)
                         .accessibilityLabel("显示工具调用与文件改动")
-                    Toggle("中间进展", isOn: $viewModel.chatDetails.progress)
+                    Toggle("对话中的中间进展", isOn: $viewModel.chatDetails.progress)
                         .accessibilityLabel("显示中间进展")
                     Toggle("时间与 Token 用量", isOn: $viewModel.chatDetails.statistics)
                         .accessibilityLabel("显示时间与 Token 用量")
                 } header: {
                     Text("对话显示").foregroundStyle(CloudexTheme.secondary)
                 } footer: {
-                    Text("只影响本机。回复、附件、错误和确认请求始终可见。")
+                    Text("开启历史过程入口后，点开过程或子智能体即可看到工具和进展。关闭后，子智能体沿用主对话的显示设置。")
                         .foregroundStyle(CloudexTheme.secondary)
                 }
                 .listRowInsets(toggleInsets)
