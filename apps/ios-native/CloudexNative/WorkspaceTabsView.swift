@@ -101,7 +101,7 @@ struct WorkspaceFilesView: View {
         )) {
             Button("好", role: .cancel) {}
         } message: {
-            Text(errorText ?? "未知错误")
+            Text(errorText ?? cloudexLocalized("未知错误"))
         }
     }
 
@@ -134,13 +134,17 @@ struct WorkspaceFilesView: View {
 
     private func load() async {
         guard !currentPath.isEmpty else { return }
+        let requestedPath = currentPath
+        let scope = viewModel.client.cacheScope
         isLoading = true
         errorText = nil
         do {
-            let result = try await viewModel.listFiles(path: currentPath)
+            let result = try await viewModel.listFiles(path: requestedPath)
+            guard !Task.isCancelled, currentPath == requestedPath, viewModel.client.cacheScope == scope else { return }
             currentPath = result.path
             entries = result.entries
         } catch {
+            guard !Task.isCancelled, currentPath == requestedPath, viewModel.client.cacheScope == scope else { return }
             entries = []
             errorText = error.localizedDescription
         }
@@ -185,7 +189,13 @@ struct ProjectReviewView: View {
             } else if isLoading && review == nil {
                 ProgressView("读取改动…")
             } else if let errorText, review == nil {
-                ContentUnavailableView("无法读取审阅内容", systemImage: "exclamationmark.triangle", description: Text(errorText))
+                ContentUnavailableView {
+                    Label("无法读取审阅内容", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorText)
+                } actions: {
+                    Button("重新读取") { Task { await load() } }.buttonStyle(.bordered)
+                }
             } else if let review, review.displayableFiles.isEmpty {
                 ContentUnavailableView("没有可显示的文本改动", systemImage: "checkmark.circle", description: Text("二进制文件不会显示，当前没有可展开的文本差异。"))
             } else if review == nil {
@@ -216,7 +226,7 @@ struct ProjectReviewView: View {
         )) {
             Button("好", role: .cancel) {}
         } message: {
-            Text(errorText ?? "未知错误")
+            Text(errorText ?? cloudexLocalized("未知错误"))
         }
     }
 
@@ -521,10 +531,10 @@ struct ProjectReviewView: View {
 
     private func statusTitle(_ status: String) -> String {
         switch status {
-        case "added": return "新增文件"
-        case "deleted": return "文件已删除"
-        case "renamed": return "文件已重命名"
-        default: return "文件已修改"
+        case "added": return cloudexLocalized("新增文件")
+        case "deleted": return cloudexLocalized("文件已删除")
+        case "renamed": return cloudexLocalized("文件已重命名")
+        default: return cloudexLocalized("文件已修改")
         }
     }
 
@@ -556,7 +566,9 @@ struct ProjectReviewView: View {
         hiddenLineContents.removeAll()
         loadingHiddenSegmentIDs.removeAll()
         do {
-            review = try await viewModel.loadProjectReview(path: rootPath)
+            let result = try await viewModel.loadProjectReview(path: rootPath)
+            guard generation == reviewLoadGeneration, !Task.isCancelled else { return }
+            review = result
         } catch {
             guard generation == reviewLoadGeneration else { return }
             if Task.isCancelled || isCancellationError(error) {
@@ -564,7 +576,6 @@ struct ProjectReviewView: View {
                 return
             }
             errorText = error.localizedDescription
-            if review == nil { review = nil }
         }
         guard generation == reviewLoadGeneration else { return }
         isLoading = false
@@ -630,7 +641,7 @@ struct WorkspacePathBar: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel(isCurrent ? "当前文件夹，\(item.name)" : "返回文件夹，\(item.name)")
+                                .accessibilityLabel(cloudexLocalized(isCurrent ? "当前文件夹，%@" : "返回文件夹，%@", item.name))
                                 .id(item.path)
                             }
                         }
@@ -674,12 +685,12 @@ struct WorkspacePathBar: View {
     private var pathItems: [WorkspacePathItem] {
         let root = WorkspacePathDescriptor(rootPath)
         let current = WorkspacePathDescriptor(currentPath)
-        let rootName = root.lastComponent ?? "工作区"
+        let rootName = root.lastComponent ?? cloudexLocalized("工作区")
         var items = [WorkspacePathItem(name: rootName, path: rootPath)]
 
         guard current.isDescendant(of: root) else {
             return [WorkspacePathItem(
-                name: current.lastComponent ?? "工作区",
+                name: current.lastComponent ?? cloudexLocalized("工作区"),
                 path: currentPath
             )]
         }

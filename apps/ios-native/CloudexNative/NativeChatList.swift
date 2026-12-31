@@ -26,12 +26,16 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> ChatCollectionView {
-        let item = NSCollectionLayoutItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .estimated(120)))
-        let group = NSCollectionLayoutGroup.vertical(layoutSize: item.layoutSize, subitems: [item])
-        let section = NSCollectionLayoutSection(group: group)
-        section.interGroupSpacing = 18
-        section.contentInsets = .init(top: 16, leading: 16, bottom: 12, trailing: 16)
-        let view = ChatCollectionView(frame: .zero, collectionViewLayout: UICollectionViewCompositionalLayout(section: section))
+        let layout = UICollectionViewCompositionalLayout { _, environment in
+            let largeText = environment.traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+            let item = NSCollectionLayoutItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .estimated(120)))
+            let group = NSCollectionLayoutGroup.vertical(layoutSize: item.layoutSize, subitems: [item])
+            let section = NSCollectionLayoutSection(group: group)
+            section.interGroupSpacing = largeText ? 12 : 18
+            section.contentInsets = .init(top: largeText ? 12 : 16, leading: 16, bottom: largeText ? 6 : 12, trailing: 16)
+            return section
+        }
+        let view = ChatCollectionView(frame: .zero, collectionViewLayout: layout)
         view.backgroundColor = CloudexTheme.canvasUI
         view.alwaysBounceVertical = true
         view.keyboardDismissMode = .interactive
@@ -57,28 +61,27 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         var parent: NativeChatList
         weak var view: ChatCollectionView?
         var dataSource: UICollectionViewDiffableDataSource<Int, String>!
-        var values: [String: Row] = [:]
+        var indexByID: [String: Int] = [:]
         var ordered: [Row] = []
         var conversationID = ""
         var presentationKey = ""
         var following = true
         var positioned = false
         var applying = false
-        var needsUpdate = false
+        var pendingUpdate: NativeChatList?
         var adjusting = false
         var requestedOlder = false
         var pendingTarget: String?
         var anchor: (id: String, distance: CGFloat)?
-        var interactionGeneration = 0
 
         init(_ parent: NativeChatList) { self.parent = parent }
 
         func attach(_ view: ChatCollectionView) {
             self.view = view
             dataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: view) { [weak self] collection, path, id in
-                guard let self, let row = self.values[id] else { return nil }
+                guard let self, let index = self.indexByID[id] else { return nil }
                 let cell = collection.dequeueReusableCell(withReuseIdentifier: "message", for: path)
-                cell.contentConfiguration = UIHostingConfiguration { self.parent.rowContent(row).id(id) }.margins(.all, 0)
+                self.configure(cell, row: self.ordered[index])
                 cell.backgroundColor = .clear
                 return cell
             }
@@ -87,46 +90,70 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             parent.actions.preserve = { [weak self] in self?.preservePosition() }
         }
 
+        private func configure(_ cell: UICollectionViewCell, row: Row) {
+            cell.contentConfiguration = UIHostingConfiguration {
+                parent.rowContent(row).id(row.id).id(conversationID)
+            }.margins(.all, 0)
+        }
+
         func update(_ next: NativeChatList) {
-            parent = next
             guard let view else { return }
-            if conversationID != next.conversationID {
+            // Keep the row provider and its conversation together until the gesture ends.
+            guard !applying, !view.isDragging, !view.isDecelerating else { pendingUpdate = next; return }
+            pendingUpdate = nil
+            parent = next
+            let switched = conversationID != next.conversationID
+            if switched {
                 conversationID = next.conversationID
-                interactionGeneration += 1
                 positioned = false
+                let wasFollowing = following
                 following = true
+                if !wasFollowing { reportFollowing() }
                 anchor = nil
                 pendingTarget = nil
                 requestedOlder = false
             }
             if !next.loadingOlder { requestedOlder = false }
-            guard !applying else { needsUpdate = true; return }
-            // Never insert/resize rows under an active gesture. Capture its final
-            // visible ID before applying the queued snapshot at gesture end.
-            guard !view.isDragging, !view.isDecelerating else { needsUpdate = true; return }
-            let presentationChanged = presentationKey != next.presentationKey
+            let presentationChanged = switched || presentationKey != next.presentationKey
             presentationKey = next.presentationKey
-            guard ordered != next.rows || presentationChanged else { settlePosition(); return }
             if positioned && !following && anchor == nil { anchor = visibleAnchor() }
-            let previous = values
-            values = Dictionary(next.rows.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+            // UIKit returns prepared as well as visible cells. Future cells read the new rows
+            // from the provider, so streaming text never needs a new diffable snapshot.
+            if ordered.count == next.rows.count, ordered.indices.allSatisfy({ ordered[$0].id == next.rows[$0].id }) {
+                let previous = ordered
+                ordered = next.rows
+                // Self-sizing otherwise animates every line wrap into the next stream update.
+                UIView.performWithoutAnimation {
+                    var updated = false
+                    for index in ordered.indices where presentationChanged || previous[index] != ordered[index] {
+                        if let cell = view.cellForItem(at: IndexPath(item: index, section: 0)) {
+                            configure(cell, row: ordered[index])
+                            updated = true
+                        }
+                    }
+                    if updated { view.layoutIfNeeded() }
+                    settlePosition()
+                }
+                return
+            }
+            let changed = next.rows.compactMap { row -> String? in
+                guard let index = indexByID[row.id], presentationChanged || ordered[index] != row else { return nil }
+                return row.id
+            }
             ordered = next.rows
+            indexByID = Dictionary(uniqueKeysWithValues: ordered.indices.map { (ordered[$0].id, $0) })
+            if let anchor, indexByID[anchor.id] == nil { self.anchor = visibleAnchor() }
             var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
             snapshot.appendSections([0])
             snapshot.appendItems(ordered.map(\.id))
-            snapshot.reconfigureItems(ordered.filter { previous[$0.id] != nil && (presentationChanged || previous[$0.id] != $0) }.map(\.id))
+            snapshot.reconfigureItems(changed)
             applying = true
-            let generation = interactionGeneration
             dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
                 guard let self else { return }
                 self.applying = false
-                if generation != self.interactionGeneration { self.anchor = nil }
                 view.layoutIfNeeded()
-                self.settlePosition()
-                if self.needsUpdate {
-                    self.needsUpdate = false
-                    self.update(self.parent)
-                }
+                if let pending = self.pendingUpdate { self.update(pending) }
+                else { self.settlePosition() }
             }
         }
 
@@ -135,7 +162,7 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             for path in view.indexPathsForVisibleItems.sorted() {
                 guard let attributes = view.layoutAttributesForItem(at: path),
                       attributes.frame.maxY > view.contentOffset.y + view.adjustedContentInset.top,
-                      let id = dataSource.itemIdentifier(for: path) else { continue }
+                      let id = dataSource.itemIdentifier(for: path), indexByID[id] != nil else { continue }
                 return (id, attributes.frame.minY - view.contentOffset.y)
             }
             return nil
@@ -148,18 +175,18 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         }
 
         func scroll(to id: String?) {
-            interactionGeneration += 1
             anchor = nil
             pendingTarget = id
             following = id == nil
             view?.setContentOffset(view?.contentOffset ?? .zero, animated: false)
-            settlePosition()
+            if let pendingUpdate { update(pendingUpdate) }
+            else { settlePosition() }
             reportFollowing()
         }
 
         func settlePosition() {
             guard let view, view.bounds.height > 0, view.bounds.width > 0,
-                  !applying, !adjusting, parent.ready, !ordered.isEmpty,
+                  !applying, pendingUpdate == nil, !adjusting, parent.ready, !ordered.isEmpty,
                   !view.isDragging, !view.isDecelerating else { return }
             adjusting = true
             defer { adjusting = false }
@@ -188,7 +215,6 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-            interactionGeneration += 1
             following = false
             pendingTarget = nil
             anchor = nil
@@ -215,10 +241,7 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
                 scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
             following = bottom - scrollView.contentOffset.y <= 24
             anchor = following ? nil : visibleAnchor()
-            if needsUpdate {
-                needsUpdate = false
-                update(parent)
-            }
+            if let pendingUpdate { update(pendingUpdate) }
             reportFollowing()
         }
 

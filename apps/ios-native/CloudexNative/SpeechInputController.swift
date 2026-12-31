@@ -11,25 +11,42 @@ final class SpeechInputController: ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var tapInstalled = false
     private var sessionActive = false
+    private var recordingID: UUID?
 
-    func start(onText: @escaping (String) -> Void) async {
-        guard !isRecording else { return }
+    func start(onText: @escaping @MainActor (String) -> Void) {
+        guard recordingID == nil else { return }
+        let id = UUID()
+        recordingID = id
+        Task { [weak self] in await self?.record(id: id, onText: onText) }
+    }
+
+    private func record(id: UUID, onText: @escaping @MainActor (String) -> Void) async {
+        guard recordingID == id else { return }
         let speechAllowed = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status == .authorized)
             }
+        }
+        guard recordingID == id else { return }
+        guard speechAllowed else {
+            stop()
+            errorMessage = cloudexLocalized("请在系统设置中允许麦克风和语音识别")
+            return
         }
         let microphoneAllowed = await withCheckedContinuation { continuation in
             AVAudioApplication.requestRecordPermission { granted in
                 continuation.resume(returning: granted)
             }
         }
-        guard speechAllowed, microphoneAllowed else {
-            errorMessage = "请在系统设置中允许麦克风和语音识别"
+        guard recordingID == id else { return }
+        guard microphoneAllowed else {
+            stop()
+            errorMessage = cloudexLocalized("请在系统设置中允许麦克风和语音识别")
             return
         }
         guard let recognizer = SFSpeechRecognizer(locale: Locale.current), recognizer.isAvailable else {
-            errorMessage = "当前语言暂时无法识别"
+            stop()
+            errorMessage = cloudexLocalized("当前语言暂时无法识别")
             return
         }
         do {
@@ -50,17 +67,20 @@ final class SpeechInputController: ObservableObject {
             isRecording = true
             recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
                 Task { @MainActor in
+                    guard let self, self.recordingID == id else { return }
                     if let result { onText(result.bestTranscription.formattedString) }
-                    if error != nil || result?.isFinal == true { self?.stop() }
+                    if error != nil || result?.isFinal == true { self.stop() }
                 }
             }
         } catch {
             stop()
-            errorMessage = "无法开始录音：\(error.localizedDescription)"
+            errorMessage = cloudexLocalized("无法开始录音：%@", error.localizedDescription)
         }
     }
 
     func stop() {
+        // Invalidate callbacks even if permission is still pending.
+        recordingID = nil
         // Merely leaving a conversation must not synchronously touch the audio server.
         guard sessionActive || tapInstalled || request != nil || recognitionTask != nil else { return }
         if engine.isRunning { engine.stop() }

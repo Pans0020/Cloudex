@@ -1,0 +1,119 @@
+import Foundation
+import Combine
+
+@MainActor
+final class ComposerDraft: ObservableObject {
+    private let defaults: UserDefaults
+    private(set) var key: String?
+    private(set) var unresolved: [ChatMessage] = []
+    private var unassigned = false
+
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+
+    @Published var text = "" {
+        didSet {
+            guard let key, text != oldValue else { return }
+            defaults.set(text.isEmpty ? nil : text, forKey: key)
+        }
+    }
+
+    func saveFiles(_ files: [RemoteFileEntry]) {
+        guard let key else { return }
+        defaults.set(files.isEmpty ? nil : try? JSONEncoder().encode(files), forKey: key + ".files")
+    }
+
+    func saveSteering(_ pending: String) {
+        guard let key else { return }
+        defaults.set(pending.isEmpty ? nil : pending, forKey: key + ".steer")
+    }
+
+    // A POST can finish after navigation or an app restart. Save its contents before
+    // clearing the editor and resolve by the original scope and request ID only.
+    private func savedSends(at scope: String) -> [ChatMessage] {
+        guard let data = defaults.data(forKey: scope + ".outgoing") else { return [] }
+        return (try? JSONDecoder().decode([ChatMessage].self, from: data)) ?? []
+    }
+
+    private func store(_ messages: [ChatMessage], at scope: String) {
+        if messages.isEmpty { defaults.removeObject(forKey: scope + ".outgoing") }
+        else if let data = try? JSONEncoder().encode(messages) { defaults.set(data, forKey: scope + ".outgoing") }
+        if key == scope { unresolved = messages }
+    }
+
+    func track(_ message: ChatMessage) {
+        guard let key, !unresolved.contains(where: { $0.id == message.id }) else { return }
+        var copy = message
+        copy.executionStatus = "unconfirmed"
+        store(unresolved + [copy], at: key)
+    }
+
+    private func storageKey(_ profile: String, _ target: String) -> String {
+        "cloudex.composer.\(profile.utf8.count):\(profile)\(target.utf8.count):\(target)"
+    }
+
+    // Thread creation may succeed even when its first turn fails. Keep that
+    // request on the created thread without moving unrelated new-chat drafts.
+    func moveSend(_ id: String, from source: String?, profile: String, thread: String) -> String? {
+        guard let source else { return nil }
+        let destination = storageKey(profile, "thread:" + thread)
+        guard source != destination, let message = savedSends(at: source).first(where: { $0.id == id }) else { return source }
+        var messages = savedSends(at: destination)
+        if !messages.contains(where: { $0.id == id }) { messages.append(message) }
+        store(messages, at: destination)
+        finish(id, at: source)
+        return destination
+    }
+
+    func finish(_ id: String, at scope: String?, rejected: Bool = false) {
+        guard let scope else { return }
+        var messages = key == scope ? unresolved : savedSends(at: scope)
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        if rejected { messages[index].executionStatus = "failed" }
+        else { messages.remove(at: index) }
+        store(messages, at: scope)
+    }
+
+    // Build 12 stored a single active draft, plus one per inactive connection.
+    // Retain it until a writable conversation without a draft can claim it.
+    func importLegacy(profileID: String?, active: Bool) {
+        guard let profileID else { return }
+        let base = "cloudex.draft." + profileID
+        for (old, suffix) in [("cloudex.draft", ""), ("cloudex.pendingSteerDraft", ".steer")] {
+            let previous = old + "." + profileID
+            let source = active && defaults.object(forKey: old) != nil ? old : previous
+            let destination = base + suffix
+            if source != destination, let value = defaults.string(forKey: source) {
+                defaults.set(value, forKey: destination)
+                defaults.removeObject(forKey: source)
+            }
+            if previous != destination { defaults.removeObject(forKey: previous) }
+        }
+    }
+
+    // Persist only paths and file metadata. The server revalidates them at send time.
+    func activate(profileID: String?, target: String?, move: Bool, files: [RemoteFileEntry],
+                  steering: String) -> (files: [RemoteFileEntry], steering: String)? {
+        let next = profileID.map { profile in
+            target.map { storageKey(profile, $0) } ?? "cloudex.draft." + profile
+        }
+        guard key != next else { return nil }
+        let previous = key
+        let claim = unassigned && previous == profileID.map({ "cloudex.draft." + $0 }) && target != nil && next.map { newKey in
+            ["", ".files", ".steer"].allSatisfy { defaults.object(forKey: newKey + $0) == nil }
+        } == true
+        unassigned = target == nil && next != nil
+        key = next
+        unresolved = next.map { savedSends(at: $0) } ?? []
+        if let next, let previous, move || claim {
+            defaults.set(text.isEmpty ? nil : text, forKey: next)
+            saveFiles(files)
+            saveSteering(steering)
+            for suffix in ["", ".files", ".steer"] { defaults.removeObject(forKey: previous + suffix) }
+            return nil
+        }
+        text = next.flatMap { defaults.string(forKey: $0) } ?? ""
+        let metadata = next.flatMap { defaults.data(forKey: $0 + ".files") }
+        let restored = metadata.flatMap { try? JSONDecoder().decode([RemoteFileEntry].self, from: $0) } ?? []
+        return (restored, next.flatMap { defaults.string(forKey: $0 + ".steer") } ?? "")
+    }
+}

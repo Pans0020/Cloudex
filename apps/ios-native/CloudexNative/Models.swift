@@ -151,7 +151,7 @@ enum ClaudeExecutionMode: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .manual: return cloudexLocalized("手动确认")
         case .acceptEdits: return cloudexLocalized("接受编辑")
-        case .plan: return "Plan"
+        case .plan: return cloudexLocalized("计划")
         case .bypassPermissions: return cloudexLocalized("绕过权限")
         }
     }
@@ -191,6 +191,10 @@ enum AgentProvider: String, CaseIterable, Identifiable, Codable {
 struct HealthResponse: Codable {
     let ok: Bool
     let codexConnected: Bool?
+    let pendingApprovalCount: Int?
+    let pendingInputCount: Int?
+
+    var hasNoPendingRequests: Bool { pendingApprovalCount == 0 && pendingInputCount == 0 }
 }
 
 struct CollaborationModesResponse: Decodable {
@@ -270,7 +274,16 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     }
 
     var activeURL: String {
-        connectionMode == .tailscale ? tailscaleURL : lanURL
+        switch connectionMode {
+        case .automatic: return preferredURL
+        case .lan: return lanURL
+        case .tailscale: return tailscaleURL
+        }
+    }
+
+    func matchesHost(addresses: [String], token: String) -> Bool {
+        guard self.token == token else { return false }
+        return addresses.contains { !$0.isEmpty && ($0 == lanURL || $0 == tailscaleURL) }
     }
 
     var maskedToken: String {
@@ -317,6 +330,7 @@ struct ProjectsResponse: Codable {
 
 struct ProjectSnapshot: Codable {
     let projects: [CloudexProject]
+    var reason: String? = nil
 }
 
 struct ApprovalsResponse: Codable {
@@ -340,6 +354,7 @@ struct InputRequest: Codable, Identifiable, Equatable {
     let url: String?
     let questions: [InputQuestion]?
     let fields: [InputField]?
+    var requestKey: String? = nil
 }
 
 struct InputQuestion: Codable, Equatable, Identifiable {
@@ -370,18 +385,21 @@ struct ApprovalResolvedEvent: Codable {
     let threadId: String?
     let decision: String?
     let approval: ApprovalRequest?
+    var requestKey: String? = nil
 }
 
-enum ApprovalDecision: String {
+enum ApprovalDecision: String, CaseIterable {
     case accept
     case acceptForSession
     case decline
+    case cancel
 
     var systemTitle: String {
         switch self {
         case .accept: return cloudexLocalized("用户已允许操作")
-        case .acceptForSession: return cloudexLocalized("用户已永久允许当前会话")
+        case .acceptForSession: return cloudexLocalized("用户已允许本会话中的同类操作")
         case .decline: return cloudexLocalized("用户已禁止操作")
+        case .cancel: return cloudexLocalized("用户已取消任务")
         }
     }
 }
@@ -400,15 +418,17 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
     let availableDecisions: [String]?
     let permissionSummary: String?
     let requestedAt: Double?
+    var requestKey: String? = nil
 
     var isFileChange: Bool { method == "item/fileChange/requestApproval" }
     var isPermissionRequest: Bool { method == "item/permissions/requestApproval" }
 
     func supports(_ decision: ApprovalDecision) -> Bool {
-        // Cloudex exposes the complete approval policy even when Codex omits
-        // optional decisions from availableDecisions for a specific request.
-        // Keep all three actions tappable; the server remains authoritative.
-        return true
+        availableDecisions?.contains(decision.rawValue) ?? (decision != .cancel)
+    }
+
+    var decisions: [ApprovalDecision] {
+        availableDecisions?.compactMap(ApprovalDecision.init(rawValue:)) ?? [.accept, .acceptForSession, .decline]
     }
 }
 
@@ -439,7 +459,7 @@ struct CloudexProject: Codable, Identifiable, Equatable {
         if components.count >= 2 {
             return "\(components[components.count - 2]) / \(components[components.count - 1])"
         }
-        return trimmed.isEmpty ? "未命名项目" : trimmed
+        return trimmed.isEmpty ? cloudexLocalized("未命名项目") : trimmed
     }
 
     var isNoProjectLike: Bool {
@@ -462,6 +482,7 @@ struct CloudexThread: Codable, Identifiable, Equatable {
     let updatedAt: Double?
     let usage: CloudexUsage?
     let provider: String?
+    var reasoningEffort: String? = nil
     var syncRevision: String? = nil
     var parentThreadId: String? = nil
     var agentNickname: String? = nil
@@ -477,10 +498,13 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         if let value, !value.isEmpty, !Self.isNoiseTitle(value) { return value }
         let fallback = preview?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let fallback, !fallback.isEmpty { return fallback }
-        return "未命名对话"
+        return cloudexLocalized("未命名对话")
     }
 
     var isActive: Bool { status?.type == "active" }
+    var awaitingAction: Bool {
+        status?.activeFlags?.contains { $0 == "waitingOnApproval" || $0 == "waitingOnUserInput" } == true
+    }
 
     var isSubagent: Bool { parentThreadId != nil || threadSource == "subagent" }
     var agentTitle: String {
@@ -627,9 +651,41 @@ struct ThreadStatus: Codable, Equatable {
 
 struct ThreadDetail: Codable, Equatable {
     let thread: CloudexThread
-    let turns: [CloudexTurn]
+    var turns: [CloudexTurn]
     var hasMoreBefore: Bool? = nil
     var nextBefore: String? = nil
+}
+
+// A mobile refresh can omit exact prefixes of the last wire page. Only
+// that page can restore them. Disk snapshots and expanded UI rows cannot.
+struct MobileHistoryPage: Decodable {
+    private enum CodingKeys: String, CodingKey { case syncToken, baseToken, retained }
+    let syncToken: String?
+    private let baseToken: String?
+    private let retained: [String: Int]
+    var detail: ThreadDetail
+
+    init(from decoder: Decoder) throws {
+        detail = try ThreadDetail(from: decoder)
+        let keys = try decoder.container(keyedBy: CodingKeys.self)
+        syncToken = try keys.decodeIfPresent(String.self, forKey: .syncToken)
+        baseToken = try keys.decodeIfPresent(String.self, forKey: .baseToken)
+        retained = try keys.decodeIfPresent([String: Int].self, forKey: .retained) ?? [:]
+    }
+
+    func restoring(from base: Self?) -> Self? {
+        guard !retained.isEmpty else { return self }
+        guard let base, let baseToken, base.syncToken == baseToken,
+              base.detail.thread.id == detail.thread.id else { return nil }
+        var page = self
+        for (id, count) in retained {
+            guard count > 0, let index = page.detail.turns.firstIndex(where: { $0.id == id }),
+                  let old = base.detail.turns.first(where: { $0.id == id })?.items,
+                  count <= old.count, let suffix = page.detail.turns[index].items else { return nil }
+            page.detail.turns[index].items = count == old.count && suffix.isEmpty ? old : Array(old.prefix(count)) + suffix
+        }
+        return page
+    }
 }
 
 struct MessageIndexResponse: Codable {
@@ -673,7 +729,7 @@ struct ThreadNavigationRequest: Equatable {
 
 struct CloudexTurn: Codable, Equatable {
     let id: String
-    let items: [TurnItem]?
+    var items: [TurnItem]?
     let status: String?
     let error: TurnErrorPayload?
     let startedAt: Double?
@@ -701,6 +757,7 @@ struct TurnDetailResponse: Codable {
 struct TurnItem: Codable, Equatable {
     var attachments: [MessageAttachment]? = nil
     var summary: [String]? = nil
+    var clientId: String? = nil
     let type: String
     let id: String?
     let text: String?
@@ -716,7 +773,7 @@ struct TurnItem: Codable, Equatable {
     let diff: [EditDiffPayload]?
 
     private enum CodingKeys: String, CodingKey {
-        case attachments, summary, type, id, text, content, command, activity, status
+        case attachments, summary, clientId, type, id, text, content, command, activity, status
         case exitCode, duration, phase, createdAt, compressed, diff
     }
 
@@ -743,6 +800,7 @@ extension TurnItem {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let rawType = try values.decode(String.self, forKey: .type)
+        clientId = try? values.decode(String.self, forKey: .clientId)
         // Native plans share the existing answer, reconciliation and cache path.
         type = rawType == "plan" ? "agentMessage" : rawType
         phase = (try? values.decode(String.self, forKey: .phase)) ?? (rawType == "plan" ? "final_answer" : nil)
@@ -865,7 +923,7 @@ struct TurnErrorPayload: Codable, Equatable {
     }
 
     var displayText: String {
-        [message, code.map { "错误代码：\($0)" }].compactMap { $0 }.joined(separator: "\n")
+        [message, code.map { cloudexLocalized("错误代码：%@", $0) }].compactMap { $0 }.joined(separator: "\n")
     }
 
     private enum EncodingKeys: String, CodingKey {
@@ -887,6 +945,18 @@ struct ModelsResponse: Codable {
     let data: [CodexModel]
 }
 
+struct ModelServiceTier: Codable, Equatable, Identifiable {
+    let id: String
+    let name: String?
+    let description: String?
+
+    var title: String {
+        if id == "priority" { return cloudexLocalized("优先加速") }
+        if let name, !name.isEmpty { return name }
+        return id
+    }
+}
+
 struct CodexModel: Codable, Equatable {
     let rawID: String?
     let model: String?
@@ -895,6 +965,7 @@ struct CodexModel: Codable, Equatable {
     let isDefault: Bool?
     let supportedReasoningEfforts: [ReasoningEffortOption]?
     let defaultReasoningEffort: String?
+    let serviceTiers: [ModelServiceTier]
     let provider: String?
 
     private enum CodingKeys: String, CodingKey {
@@ -909,6 +980,7 @@ struct CodexModel: Codable, Equatable {
         case defaultReasoningEffort
         case defaultReasoningLevel
         case defaultReasoningLevelSnake = "default_reasoning_level"
+        case serviceTiers
         case provider
     }
 
@@ -922,11 +994,18 @@ struct CodexModel: Codable, Equatable {
         let nativeEfforts = try container.decodeIfPresent([ReasoningEffortOption].self, forKey: .supportedReasoningEfforts)
         let camelLevels = try container.decodeIfPresent([ReasoningEffortOption].self, forKey: .supportedReasoningLevels)
         let snakeLevels = try container.decodeIfPresent([ReasoningEffortOption].self, forKey: .supportedReasoningLevelsSnake)
-        supportedReasoningEfforts = nativeEfforts ?? camelLevels ?? snakeLevels
+        var efforts = Set<String>()
+        supportedReasoningEfforts = (nativeEfforts ?? camelLevels ?? snakeLevels)?.filter {
+            !$0.id.isEmpty && efforts.insert($0.id).inserted
+        }
         let nativeDefault = try container.decodeIfPresent(String.self, forKey: .defaultReasoningEffort)
         let camelDefault = try container.decodeIfPresent(String.self, forKey: .defaultReasoningLevel)
         let snakeDefault = try container.decodeIfPresent(String.self, forKey: .defaultReasoningLevelSnake)
         defaultReasoningEffort = nativeDefault ?? camelDefault ?? snakeDefault
+        var tiers: Set<String> = ["", "default"]
+        serviceTiers = try container.decodeIfPresent([ModelServiceTier].self, forKey: .serviceTiers)?.filter {
+            tiers.insert($0.id).inserted
+        } ?? []
         provider = try container.decodeIfPresent(String.self, forKey: .provider)
     }
 
@@ -939,6 +1018,7 @@ struct CodexModel: Codable, Equatable {
         try container.encodeIfPresent(isDefault, forKey: .isDefault)
         try container.encodeIfPresent(supportedReasoningEfforts, forKey: .supportedReasoningEfforts)
         try container.encodeIfPresent(defaultReasoningEffort, forKey: .defaultReasoningEffort)
+        try container.encode(serviceTiers, forKey: .serviceTiers)
         try container.encodeIfPresent(provider, forKey: .provider)
     }
 
@@ -989,12 +1069,16 @@ struct ReasoningEffortOption: Codable, Equatable, Identifiable {
 
     var title: String {
         switch reasoningEffort {
+        case "none": return cloudexLocalized("无")
+        case "minimal": return cloudexLocalized("极低")
+        case "auto": return cloudexLocalized("自动")
         case "low": return cloudexLocalized("低")
         case "medium": return cloudexLocalized("中")
         case "high": return cloudexLocalized("高")
         case "xhigh": return cloudexLocalized("超高")
         case "max": return cloudexLocalized("最大")
         case "ultra": return cloudexLocalized("极限")
+        case "persistent": return cloudexLocalized("持续")
         default: return reasoningEffort
         }
     }
@@ -1003,10 +1087,24 @@ struct ReasoningEffortOption: Codable, Equatable, Identifiable {
 struct CreateThreadResponse: Codable {
     let thread: CloudexThread
     let turn: SubmittedTurn?
+    var sendError: String? = nil
+    var sendUnconfirmed: Bool? = nil
 }
 
-struct SendMessageResponse: Codable {
-    let turn: SubmittedTurn?
+struct SendMessageResponse: Decodable {
+    let turn: SubmittedTurn
+
+    init(from decoder: Decoder) throws {
+        struct Receipt: Decodable { let turn: SubmittedTurn }
+        turn = try Receipt(from: decoder).turn
+        guard turn.id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+            throw APIClientError.invalidResponse
+        }
+    }
+}
+
+struct SteerResponse: Decodable {
+    let turnId: String
 }
 
 struct SubmittedTurn: Codable {
@@ -1172,7 +1270,7 @@ struct ChatDetailPreferences: Codable, Equatable {
     }
 }
 
-struct ChatMessage: Identifiable, Equatable, Codable {
+struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     enum Role: String, Codable {
         case user
         case assistant
@@ -1200,6 +1298,7 @@ struct ChatMessage: Identifiable, Equatable, Codable {
     var phase: String? = nil
     var processItemCount: Int? = nil
     var processDetailsLoaded: Bool = true
+    var processExpanded = false // Presentation only, never restored from disk.
     var attachments: [MessageAttachment] = []
     var markdown: PreparedMarkdown? = nil
 
@@ -1218,6 +1317,21 @@ struct SSEEvent {
 }
 
 enum DateFormatting {
+    private static let monthDay: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.setLocalizedDateFormatFromTemplate("MMMd")
+        return formatter
+    }()
+
+    static func compact(from timestamp: Double?) -> String {
+        guard let timestamp, timestamp > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: timestamp)
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return messageFormatter.string(from: date) }
+        if calendar.isDate(date, equalTo: Date(), toGranularity: .year) { return monthDay.string(from: date) }
+        return date.formatted(date: .numeric, time: .omitted)
+    }
+
     static let formatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short
