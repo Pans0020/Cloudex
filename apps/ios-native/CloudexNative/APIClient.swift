@@ -231,6 +231,7 @@ struct ThreadStreamLease {
 #if DEBUG
 // Local-only transport for the profile handoff test. No DNS or sockets.
 final class RouteHandoffFixture: URLProtocol {
+    static let directoryScope = UUID()
     static let events = AsyncStream.makeStream(of: URLRequest.self)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -248,7 +249,9 @@ final class RouteHandoffFixture: URLProtocol {
         case "/api/threads/route-thread":
             body = #"{"thread":{"id":"route-thread"},"turns":[],"syncToken":"home"}"#
         case "/api/projects":
-            body = #"{"data":[{"id":"one","name":"First","cwd":"/sample","threads":[{"id":"route-thread","subagents":[{"id":"worker","parentThreadId":"route-thread"}]},{"id":"question-thread","subagents":[{"id":"helper","parentThreadId":"question-thread"}]}]}]}"#
+            let scope = request.value(forHTTPHeaderField: "Authorization") == "Bearer cold-route"
+                ? #""directoryScope":"\#(Self.directoryScope)","# : ""
+            body = #"{\#(scope)"data":[{"id":"one","name":"First","cwd":"/sample","threads":[{"id":"route-thread","subagents":[{"id":"worker","parentThreadId":"route-thread"}]},{"id":"question-thread","subagents":[{"id":"helper","parentThreadId":"question-thread"}]}]}]}"#
         case "/api/inputs":
             body = #"{"data":[{"id":"question","method":"item/tool/requestUserInput","threadId":"helper"}]}"#
         case "/api/approvals":

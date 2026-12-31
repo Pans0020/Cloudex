@@ -61,6 +61,8 @@ async function updateReadFixture(action) {
     readConflict = true;
   } else if (action === "elsewhere") {
     publishReceipt(null);
+  } else if (action === "new-reply") {
+    publishReceipt({ type: "turn", turnId: "release2" });
   }
 }
 function publishReceipt(firstUnread) {
@@ -280,6 +282,11 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(503, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "Health check unavailable" })); return;
     }
+  }
+  if (fault.threadOffline && req.method === "GET" && remoteAccount &&
+      [`/api/threads/${remoteAccount.id}`, `/api/threads/${remoteAccount.id}/stream`].includes(url.pathname)) {
+    res.writeHead(503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "Thread temporarily unavailable" })); return;
   }
   if (req.method === "GET" && url.pathname === "/api/read-states" && fault.readStates === "offline") {
     res.writeHead(503, { "content-type": "application/json" });

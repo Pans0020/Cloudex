@@ -1840,7 +1840,8 @@ final class AppViewModel: ObservableObject {
                 hasMoreBefore: detail.hasMoreBefore, nextBefore: detail.nextBefore), savedAt: 0,
             liveMessages: liveMessages,
             pendingOutgoing: pending,
-            liveRunning: liveRunning
+            liveRunning: liveRunning,
+            directoryScope: directoryScope
         )
         guard snapshot != lastCachedConversation else { return }
         lastCachedConversation = snapshot
@@ -2134,13 +2135,21 @@ final class AppViewModel: ObservableObject {
         precondition(remote.connectionGeneration == generation && remote.projects == old)
         let selected = old[0].threads[0].id
         remote.selectedThreadID = selected
+        remote.detail = ThreadDetail(thread: old[0].threads[0], turns: [])
+        remote.beginLiveMessage(id: "previous", turnID: "reply", text: "first account only")
         remote.openConversationDraft(selected)
         remote.draft = "pending in the first account"
         ready(next)
         precondition(remote.connectionGeneration != generation && remote.projects.isEmpty && remote.selectedThreadID == nil)
         precondition(remote.draft.isEmpty && remote.selectedServerProfileID == current.id)
         precondition(conversationCache.loadProjects(profileID: current.id, scope: next) == [])
-        remote.openConversationDraft(selected)
+        let saved = conversationCache.loadThread(threadID: selected, profileID: current.id, scope: first)
+        precondition(saved?.liveMessages?.first?.text == "first account only")
+        precondition(conversationCache.loadThread(threadID: selected, profileID: current.id, scope: next) == nil)
+        precondition(conversationCache.loadThread(threadID: selected, profileID: current.id) == nil)
+        // Same thread ID, but the new directory's detail request is offline.
+        await remote.openThread(old[0].threads[0], projectCWD: nil)
+        precondition(remote.liveMessages.isEmpty && remote.detail?.turns.isEmpty == true)
         precondition(remote.draft == "pending in the first account", "Retiring a directory lost an unsent draft")
         remote.draft = ""
     }
@@ -2174,6 +2183,24 @@ final class AppViewModel: ObservableObject {
         endEditing(editor)
         await Task.yield()
         precondition(selectedThreadID == nil && deferredNavigation == nil && threadNavigationRequest == nil)
+
+        // A widget may reach the directory before the global stream is ready.
+        let cold = AppViewModel(conversationCache: conversationCache)
+        var host = activeServerProfile!
+        host.token = "cold-route"
+        cold.serverProfiles = [host]
+        cold.bindProfile(host)
+        cold.readSession = readSession
+        let generation = cold.connectionGeneration
+        await cold.openFromSystem(.task(target))
+        let scope = RouteHandoffFixture.directoryScope
+        precondition(cold.directoryScope == scope && cold.selectedThreadID == id)
+        let payload = try! JSONEncoder().encode(["directoryScope": scope])
+        cold.handleGlobalEvent(SSEEvent(id: nil, name: "ready", data: payload))
+        precondition(cold.connectionGeneration == generation && cold.selectedThreadID == id)
+        precondition(cold.serverURL == host.tailscaleURL)
+        precondition(!cold.acceptDirectoryScope(UUID()))
+        precondition(cold.connectionCandidates.first == host.tailscaleURL && cold.selectedThreadID == nil)
     }
 
     private func checkPinIsolation() {
@@ -4106,7 +4133,6 @@ final class AppViewModel: ObservableObject {
     }
 
     private func resetProfileSession() {
-        directoryScope = nil
         overviewGeneration += 1
         serverOverviews.removeAll()
         taskSyncTime = nil
@@ -4114,6 +4140,7 @@ final class AppViewModel: ObservableObject {
         deferredNavigation = nil
         syncDiagnostics.reset()
         checkpointConversation()
+        directoryScope = nil
         selectDraft(profileID: nil, target: nil)
         connectionGeneration += 1
         threadOpenGeneration += 1
@@ -4666,6 +4693,7 @@ final class AppViewModel: ObservableObject {
         liveRunning = pendingMessage != nil || thread.isActive
         let cache = conversationCache
         let profileID = selectedServerProfileID ?? "default"
+        let scope = directoryScope
         let history = historyGeneration
         let openingEventRevision = threadEventRevision
         initialCacheLoadGeneration = openGeneration
@@ -4698,9 +4726,9 @@ final class AppViewModel: ObservableObject {
             if uiCacheReadDelay != .zero { try? await Task.sleep(for: uiCacheReadDelay) }
             #endif
             let snapshot = await Task.detached(priority: .userInitiated) {
-                cache.loadThread(threadID: thread.id, profileID: profileID)
+                cache.loadThread(threadID: thread.id, profileID: profileID, scope: scope)
             }.value
-            guard selectedThreadID == thread.id, threadOpenGeneration == openGeneration,
+            guard scope == directoryScope, selectedThreadID == thread.id, threadOpenGeneration == openGeneration,
                   connectionGeneration == connection, historyGeneration == history else { return }
             guard let snapshot else { startUpdates(); return }
             if acceptedNetwork {
@@ -6722,6 +6750,7 @@ final class AppViewModel: ObservableObject {
         guard let response: ProjectsResponse = try? await routedGet("/api/projects"),
               generation == connectionGeneration, opening == threadOpenGeneration,
               resolvingTask == token, !Task.isCancelled, !deferIfEditing(route) else { return }
+        if revision == projectEventRevision, !acceptDirectoryScope(response.directoryScope) { return }
         let current = revision == projectEventRevision ? response.data : projects
         let destination: (CloudexThread, String?)?
         switch route {
@@ -6752,7 +6781,11 @@ final class AppViewModel: ObservableObject {
         // Retire callbacks, open pages and menus together. Preserve drafts,
         // pins and unsent messages using the existing profile switch path.
         let profile = activeServerProfile
+        // Reconnect to the endpoint that supplied this scope. Resetting to a
+        // slower primary could bounce between two different controllers.
+        let address = serverURL
         selectProfile(profile)
+        if connectionCandidates.contains(address) { serverURL = address }
         directoryScope = scope
         if !isReadOnlyViewer, let profile {
             conversationCache.saveProjects([], profileID: profile.id, scope: scope)

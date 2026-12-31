@@ -28,6 +28,7 @@ final class DirectoryReadStates: ObservableObject {
     @Published private(set) var rows: [String: ThreadReadState] = [:]
     @Published private(set) var saving = Set<String>()
     @Published private(set) var isStale = false
+    @Published private(set) var awaitingSnapshot = false
     @Published var notice: String?
 
     private(set) var menuGeneration = 0
@@ -47,7 +48,10 @@ final class DirectoryReadStates: ObservableObject {
     }
 
     func invalidate(reset: Bool = false, immediate: Bool = false) {
-        if reset { clearAccount() }
+        if reset {
+            clearAccount()
+            if awaitingSnapshot != available { awaitingSnapshot = available }
+        }
         if reset || immediate { retryAfter = .now }
         version += 1
         reader?.yield(())
@@ -124,6 +128,9 @@ final class DirectoryReadStates: ObservableObject {
                 }
                 retryAfter = ContinuousClock.now.advanced(by: .seconds(delay))
             }
+            // Keep the filter on a transient failure. A successful empty
+            // snapshot or revoked access can retire it.
+            if awaitingSnapshot && !isStale { awaitingSnapshot = false }
             // Other app-server processes share durable state but not notifications.
             // Start the fallback clock after completion, never during a request.
             refresh = Task { [weak self, delay] in

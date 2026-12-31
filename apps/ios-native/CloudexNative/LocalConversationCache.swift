@@ -8,6 +8,7 @@ struct CachedThreadDetail: Codable, Equatable, Sendable {
     var liveMessageTurnIDs: [String: String]? = nil
     var pendingOutgoing: ChatMessage? = nil
     var liveRunning: Bool? = nil
+    var directoryScope: UUID? = nil
 }
 
 final class LocalConversationCache: Sendable {
@@ -50,9 +51,10 @@ final class LocalConversationCache: Sendable {
         return rootURL.appendingPathComponent("projects-v2-\(safeID).json")
     }
 
-    func loadThread(threadID: String, profileID: String) -> CachedThreadDetail? {
+    func loadThread(threadID: String, profileID: String, scope: UUID? = nil) -> CachedThreadDetail? {
         queue.sync {
             guard let snapshot = read(CachedThreadDetail.self, from: threadFileURL(threadID, profileID: profileID)),
+                  snapshot.directoryScope == scope,
                   snapshot.threadID == threadID, snapshot.detail.thread.id == threadID else { return nil }
             return snapshot
         }
@@ -71,7 +73,7 @@ final class LocalConversationCache: Sendable {
             let compact = CachedThreadDetail(threadID: snapshot.threadID, detail: self.compactDetail(snapshot.detail),
                 savedAt: Date().timeIntervalSince1970, liveMessages: snapshot.liveMessages,
                 liveMessageTurnIDs: snapshot.liveMessageTurnIDs, pendingOutgoing: snapshot.pendingOutgoing,
-                liveRunning: snapshot.liveRunning)
+                liveRunning: snapshot.liveRunning, directoryScope: snapshot.directoryScope)
             self.write(compact, to: self.threadFileURL(snapshot.threadID, profileID: profileID))
         }
     }

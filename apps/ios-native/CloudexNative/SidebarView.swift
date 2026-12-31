@@ -395,7 +395,12 @@ struct CloudexRootView: View {
                     }
                 }
                 Section {
-                    if visible.isEmpty { emptyFilter(filter) }
+                    if filter == .unread, viewModel.readStates.awaitingSnapshot {
+                        if !viewModel.readStates.isStale {
+                            ProgressView().accessibilityLabel("正在加载")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                    } else if visible.isEmpty { emptyFilter(filter) }
                     ForEach(visible) { entry in
                         conversationButton(entry.thread, projectCWD: entry.projectCWD,
                                            projectTitle: entry.project.displayName,
@@ -479,7 +484,7 @@ struct CloudexRootView: View {
         .task(id: readScope) {
             if let readScope { await viewModel.readStates.monitor(viewModel, generation: readScope) }
         }
-        .onChange(of: activity.hasReadStates) { _, available in
+        .onChange(of: activity.hasReadStates || viewModel.readStates.awaitingSnapshot) { _, available in
             if !available, conversationFilter == .unread { conversationFilter = .all }
         }
         .alert(cloudexLocalized("未读标记"), isPresented: Binding(
@@ -568,9 +573,11 @@ struct CloudexRootView: View {
     }
 
     private func statusFilters(_ activity: DirectoryActivity, total: Int, selected: ConversationFilter) -> some View {
+        let checkingUnread = selected == .unread && viewModel.readStates.awaitingSnapshot
+        let showUnread = activity.hasReadStates || checkingUnread
         func choice(_ filter: ConversationFilter) -> some View {
             let count = activity.ids(for: filter)?.count ?? total
-            let loading = filter == .drafts && homeUpdates.draftIDs == nil
+            let loading = (filter == .drafts && homeUpdates.draftIDs == nil) || (filter == .unread && checkingUnread)
             let active = selected == filter
             let label = cloudexLocalized(filter.label)
             return Button {
@@ -597,12 +604,12 @@ struct CloudexRootView: View {
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
                 choice(.all)
-                if activity.hasReadStates { choice(.unread) }
+                if showUnread { choice(.unread) }
                 choice(.pending)
                 choice(.running)
                 choice(.drafts)
             }
-            if activity.hasReadStates {
+            if showUnread {
                 VStack(spacing: 6) {
                     HStack(spacing: 6) { choice(.all); choice(.unread); choice(.drafts) }
                     HStack(spacing: 6) { choice(.pending); choice(.running) }
@@ -611,11 +618,11 @@ struct CloudexRootView: View {
             VStack(spacing: 6) {
                 HStack(spacing: 6) { choice(.all); choice(.pending) }
                 HStack(spacing: 6) { choice(.running); choice(.drafts) }
-                if activity.hasReadStates { choice(.unread) }
+                if showUnread { choice(.unread) }
             }
             VStack(spacing: 6) {
                 choice(.all)
-                if activity.hasReadStates { choice(.unread) }
+                if showUnread { choice(.unread) }
                 choice(.pending)
                 choice(.running)
                 choice(.drafts)

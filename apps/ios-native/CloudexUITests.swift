@@ -335,11 +335,17 @@ final class CloudexUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5)
                       || app.state == .runningBackgroundSuspended)
-        previewFixture(["account": "east"])
+        previewFixture(["account": "east", "threadOffline": true])
         app.activate()
         XCTAssertTrue(east.waitForExistence(timeout: 8))
         XCTAssertFalse(west.exists || second.exists)
         east.tap()
+        // The old ID returned, but the controller hasn't confirmed the content.
+        XCTAssertTrue(app.staticTexts["读取会话失败，请检查连接后重试"].waitForExistence(timeout: 6))
+        XCTAssertFalse(first.exists || second.exists)
+        XCTAssertEqual(composer.value as? String, "east draft")
+        previewFixture(["threadOffline": false])
+        app.buttons["重试"].firstMatch.tap()
         XCTAssertTrue(first.waitForExistence(timeout: 6))
         XCTAssertEqual(composer.value as? String, "east draft")
     }
@@ -574,6 +580,26 @@ final class CloudexUITests: XCTestCase {
         XCTAssertEqual(previewFixture(["goal": "clear"])["goalReads"] as? Int, initial)
     }
 
+    // Start before the fixture's HTTP call. End only when the mobile control
+    // can be reached through accessibility. This includes test runner overhead.
+    private func verifyLiveUpdate(_ action: String, timeout: Duration, visible: () -> Bool,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        let start = ContinuousClock.now
+        previewFixture(["history": action])
+        repeat {
+            if visible() {
+                let elapsed = start.duration(to: .now)
+                let parts = elapsed.components
+                let ms = Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
+                print("Cloudex live \(action) \(Int(ms.rounded())) ms")
+                XCTAssertLessThan(elapsed, timeout, "Late mobile update for \(action)", file: file, line: line)
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        } while start.duration(to: .now) < timeout
+        XCTFail("No visible mobile update for \(action)", file: file, line: line)
+    }
+
     func testLiveHistoryUpdatesChildAndParentFromDisk() {
         continueAfterFailure = false
         previewFixture(["history": "reset"])
@@ -603,9 +629,8 @@ final class CloudexUITests: XCTestCase {
         XCTAssertTrue(command.exists)
         XCTAssertFalse(app.textViews["message-input"].isHittable)
         snapshot("live-child")
-        previewFixture(["history": "complete"])
         let result = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "只下载缺失的地图切片")).firstMatch
-        XCTAssertTrue(result.waitForExistence(timeout: 3), "The open child should update before the four-second polling fallback")
+        verifyLiveUpdate("complete", timeout: .seconds(3)) { result.exists && result.isHittable }
         XCTAssertFalse(app.textViews["message-input"].isHittable)
         snapshot("live-child-complete")
         let process = app.buttons["process-toggle-map"]
@@ -615,9 +640,8 @@ final class CloudexUITests: XCTestCase {
         XCTAssertTrue(command.exists)
         XCTAssertFalse(app.buttons["滚动到最新消息"].exists)
         snapshot("live-child-expanded")
-        previewFixture(["history": "late-command"])
         let verify = app.buttons["execution-toggle-verify"]
-        XCTAssertTrue(verify.waitForExistence(timeout: 4), "Open activity should pick up a late tool record")
+        verifyLiveUpdate("late-command", timeout: .seconds(4)) { verify.exists && verify.isHittable }
         XCTAssertTrue(progress.exists && command.exists && result.exists)
         let fullCommand = app.staticTexts["cat Tests/OfflineMap.log"]
         XCTAssertFalse(fullCommand.exists)
@@ -634,9 +658,7 @@ final class CloudexUITests: XCTestCase {
         summary.tap()
         XCTAssertTrue(agent.waitForExistence(timeout: 5))
         XCTAssertEqual(status.label, "已完成")
-        previewFixture(["history": "restart"])
-        let running = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "运行中"), object: status)
-        wait(for: [running], timeout: 3)
+        verifyLiveUpdate("restart", timeout: .seconds(3)) { status.label == "运行中" && agent.isHittable }
         agent.tap()
         let latest = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "再测一次切换网络")).firstMatch
         XCTAssertTrue(latest.waitForExistence(timeout: 5))
@@ -1368,6 +1390,22 @@ final class CloudexUITests: XCTestCase {
         XCTAssertEqual(previewFixture()["readWrites"] as? Int, 3)
         previewFixture(["readStates": "elsewhere"])
         expectCount("0")
+        XCTAssertEqual(previewFixture()["readWrites"] as? Int, 3)
+
+        // Losing stream continuity must discard old account data without
+        // quietly changing a user's filter to "all" while it revalidates.
+        unread.tap()
+        XCTAssertTrue(app.staticTexts["没有未读对话"].waitForExistence(timeout: 5))
+        XCTAssertTrue(unread.isSelected)
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5)
+                      || app.state == .runningBackgroundSuspended)
+        previewFixture(["readStates": "new-reply"])
+        app.activate()
+        expectCount("1")
+        XCTAssertTrue(unread.isSelected)
+        XCTAssertTrue(parent.waitForExistence(timeout: 5))
+        XCTAssertFalse(conversationRow("优化离线地图", in: app).exists)
         XCTAssertEqual(previewFixture()["readWrites"] as? Int, 3)
     }
 
