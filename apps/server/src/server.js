@@ -1455,7 +1455,12 @@ function mergeSubagentActivity(threads) {
       if (!parent || !child || threadRelationship(child).parentThreadId !== parentId) continue;
       const current = { status: threadAgentStatus(child), updatedAt: child._statusFromHistory
         ? child._agentStatusUpdatedAt || child.updatedAt || 0 : Math.max(child._agentStatusUpdatedAt || 0, child.updatedAt || 0) };
-      if (!supersedesAgentState(state, current) || !supersedesAgentState(state, parent._subagentStates?.[id])) {
+      // App-server rounds thread timestamps to seconds. A spawn receipt
+      // (milliseconds) from that second must not rewind a fast child.
+      const observedStart = !child._statusFromHistory && ["pending", "active"].includes(state.status)
+        && (child.status?.type === "active" || Math.floor(state.updatedAt) <= current.updatedAt
+          && ["completed", "failed", "interrupted", "closed"].includes(current.status));
+      if (observedStart || !supersedesAgentState(state, current) || !supersedesAgentState(state, parent._subagentStates?.[id])) {
         states.delete(id);
         continue;
       }
@@ -1501,29 +1506,37 @@ async function remoteDescendants(parent, archived, list) {
   return cached.reading;
 }
 
+function checkHistoryAccount(account) {
+  if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+}
+
 async function listCodexThreads(archived, fresh) {
   if (config.historySource === "cli-local") {
     return mergeSubagentActivity(await listCliThreads({ archived, fresh, includeSubagents: true, includeArchivedSubagents: true }));
   }
+  const account = historyAccount;
   const list = async (archiveFilter, sourceKinds, ancestorThreadId) => {
+    checkHistoryAccount(account);
     const threads = [];
     for await (const page of codexPages(client, "thread/list", {
       limit: 100, archived: archiveFilter, sortDirection: "desc", sortKey: "updated_at", currentAccountOnly: true,
       sourceKinds, ...(ancestorThreadId ? { ancestorThreadId } : {}),
-    })) threads.push(...page.data);
+    })) {
+      checkHistoryAccount(account);
+      threads.push(...page.data);
+    }
     return threads;
   };
   // Completed child threads may be archived independently of their parent.
-  const [current, otherChildren, local] = await Promise.all([
+  const [current, otherChildren] = await Promise.all([
     list(archived, CODEX_SOURCE_KINDS), list(!archived, SUBAGENT_SOURCE_KINDS),
-    listCliThreads({ archived: null, fresh, includeSubagents: true }).catch(() => []),
   ]);
-  const localById = new Map(local.map(thread => [thread.id, thread]));
-  // General thread/list omits untitled spawned tasks. Local history supplies
-  // them for shared homes. A remote peer needs an explicit ancestor filter.
+  checkHistoryAccount(account);
+  // A matching rollout on disk need not belong to the remote account.
+  // Request untitled descendants from the same peer as the visible roots.
   const listed = [...otherChildren.filter(thread => threadRelationship(thread).isSubagent), ...current];
   const remoteRoots = threadsWithHierarchy(listed).filter(thread => thread.historyMode === "paginated"
-    && !localById.has(thread.id) && projectCwdForThread(thread) !== null);
+    && projectCwdForThread(thread) !== null);
   const roots = new Set(remoteRoots.map(root => root.id));
   for (const [id, cached] of descendantCache) if (cached.archived === archived && !roots.has(id)) descendantCache.delete(id);
   const descendants = [];
@@ -1534,42 +1547,47 @@ async function listCodexThreads(archived, fresh) {
       descendants.push(...await remoteDescendants(parent, archived, list));
     }
   }));
-  const merged = new Map([...descendants, ...listed].map(thread => {
-    const persisted = localById.get(thread.id);
-    if (!persisted) return [thread.id, { ...thread, _statusFromHistory: false }];
-    const relationship = threadRelationship(thread);
-    return [thread.id, { ...persisted, ...thread,
-      parentThreadId: relationship.parentThreadId || persisted.parentThreadId,
-      agentNickname: relationship.agentNickname || persisted.agentNickname,
-      agentRole: relationship.agentRole || persisted.agentRole,
-      agentPath: relationship.agentPath || persisted.agentPath,
-      agentStatus: thread.status?.type === "idle" && persisted.agentStatus === "active" ? "unknown" : persisted.agentStatus,
-      syncRevision: persisted.syncRevision,
-      _subagentStates: persisted._subagentStates,
-      _agentStatusUpdatedAt: persisted._agentStatusUpdatedAt,
-      _statusFromHistory: false,
-    }];
-  }));
-  for (const thread of local) if (!merged.has(thread.id) && threadRelationship(thread).isSubagent) merged.set(thread.id, thread);
+  checkHistoryAccount(account);
+  const merged = new Map(descendants.map(thread => [thread.id, { ...thread }]));
+  for (const thread of listed) {
+    // The ordinary list carries live status but can omit a spawned child's
+    // parent. Only borrow an explicit edge for a row identified as a child.
+    const ancestorRow = merged.get(thread.id);
+    const relation = ancestorRow && threadRelationship(thread);
+    const parent = relation?.isSubagent && !relation.parentThreadId && !thread.forkedFromId
+      ? threadRelationship(ancestorRow).parentThreadId : null;
+    merged.set(thread.id, parent ? { ...thread, parentThreadId: parent } : { ...thread });
+  }
   const visibleChildren = flattenThreads(threadsWithHierarchy([...merged.values()])).filter(thread => thread.parentThreadId);
   const needsLifecycle = visibleChildren.filter(thread => ["unknown", "pending"].includes(thread.agentStatus) && thread.status?.type !== "active");
+  // A child may start and finish again within a single updatedAt second.
+  for (const thread of visibleChildren) {
+    if (["active", "systemError"].includes(thread.status?.type)) apiAgentStatusCache.delete(thread.id);
+  }
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(4, needsLifecycle.length) }, async () => {
     while (next < needsLifecycle.length) {
+      checkHistoryAccount(account);
       const summary = needsLifecycle[next++];
       const thread = merged.get(summary.id);
       const revision = `${thread.updatedAt || 0}:${thread.status?.type || ""}`;
       let cached = apiAgentStatusCache.get(thread.id);
-      if (!cached || cached.revision !== revision || cached.failed && Date.now() - cached.loadedAt > 30_000) {
-        cached = { revision, loadedAt: Date.now(), failed: false };
+      if (!cached || cached.revision !== revision || Date.now() >= cached.retryAt) {
+        cached = { revision, retryAt: Infinity };
         cached.reading = client.request("thread/turns/list", { threadId: thread.id, limit: 1, sortDirection: "desc", itemsView: "notLoaded" })
-          .then(result => threadAgentStatus({ turns: result.data || [] }))
-          .catch(() => { cached.failed = true; return "unknown"; });
+          .then(result => {
+            const status = threadAgentStatus({ turns: result.data || [] });
+            // The idle notification can precede persistence of the final turn.
+            if (status === "unknown") cached.retryAt = Date.now() + (result.data?.length ? 1000 : 5000);
+            return status;
+          })
+          .catch(() => { cached.retryAt = Date.now() + 30_000; return "unknown"; });
         apiAgentStatusCache.set(thread.id, cached);
       }
       thread.agentStatus = await cached.reading;
     }
   }));
+  checkHistoryAccount(account);
   for (const id of apiAgentStatusCache.keys()) if (!merged.has(id)) apiAgentStatusCache.delete(id);
   return mergeSubagentActivity([...merged.values()]);
 }
@@ -1588,18 +1606,19 @@ function visibleTurns(threadId, turns, sources = forkSources.get(threadId)) {
 }
 
 async function readThreadDetail(threadId, options = {}) {
-  options.checkCurrent?.();
   const account = historyAccount;
+  const checkCurrent = options.checkCurrent ?? (() => checkHistoryAccount(account));
+  checkCurrent();
   const owned = ownedRunningThreads.get(threadId);
   const checkingWrite = owned?.unconfirmed;
   const provider = await providerForThread(threadId);
-  options.checkCurrent?.();
+  checkCurrent();
   const fullDetail = provider !== "codex"
     ? await cliProviders[provider].readThread(threadId)
     : config.historySource === "cli-local"
     ? await readCliThreadById(threadId, options)
-    : await readNativeThread(client, threadId, options);
-  options.checkCurrent?.();
+    : await readNativeThread(client, threadId, { ...options, checkCurrent });
+  checkCurrent();
   rememberProvider(threadId, provider);
   if (checkingWrite && ownedRunningThreads.get(threadId) === owned) {
     // Persisted CLI history can lag an accepted write. Ask the live peer only
@@ -1615,14 +1634,15 @@ async function readThreadDetail(threadId, options = {}) {
     ? turnWindow(fullDetail.turns || [], options) : fullDetail;
   const parent = fullDetail.thread.forkedFromId ?? remoteForkParents.get(threadId);
   if (parent && provider === "codex" && config.historySource !== "cli-local") {
-    if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+    checkCurrent();
     remoteForkParents.set(threadId, parent);
-    if (removedItems.size || subscribers.has(threadId)) await completeRemoteLineage(parent, options.checkCurrent);
+    if (removedItems.size || subscribers.has(threadId)) await completeRemoteLineage(parent, checkCurrent);
   }
   const merged = await mergeApprovalHistory(threadId, turns);
   const known = listedThread(threadId);
-  const localHierarchy = known || provider !== "codex" ? [] : threadsWithHierarchy(await listCliThreads({ archived: null, includeSubagents: true }).catch(() => []));
-  if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+  const localHierarchy = known || provider !== "codex" || config.historySource !== "cli-local" ? []
+    : threadsWithHierarchy(await listCliThreads({ archived: null, includeSubagents: true }).catch(() => []));
+  checkCurrent();
   const inheritedSources = fullDetail.inheritedSources?.length ? fullDetail.inheritedSources
     : forkLineage(parent) ?? forkSources.get(threadId);
   registerFork(threadId, inheritedSources);
@@ -1641,19 +1661,23 @@ async function readThreadDetail(threadId, options = {}) {
       JSON.stringify([fullDetail.historyBase, fullDetail.visibilityRevision, hidden]), "base64url");
   }
   const summary = known || flattenThreads(localHierarchy).find(summary => summary.id === threadId);
-  const { isSubagent, ...relationship } = threadRelationship({ ...summary, ...thread, parentThreadId: thread.parentThreadId || summary?.parentThreadId });
+  const { isSubagent, ...relationship } = threadRelationship({ ...summary, ...thread,
+    parentThreadId: threadRelationship(thread).parentThreadId ?? summary?.parentThreadId });
+  const ownStatus = isSubagent && threadAgentStatus(fullDetail.thread, fullDetail.latestTurnStatus);
   // Only the exact rollout revision can inherit a parent-reported terminal state.
   const useKnownAgentStatus = isSubagent && summary && !["unknown", "pending"].includes(summary.agentStatus)
     && (thread._statusFromHistory && thread.syncRevision
       ? summary.syncRevision === thread.syncRevision && summary.status?.type === "idle"
-      : thread.status?.type !== "active" && summary.status?.type === thread.status?.type && (summary.updatedAt || 0) >= (thread.updatedAt || 0));
+      : thread.status?.type !== "active" && summary.status?.type === thread.status?.type
+        && (summary.updatedAt || 0) >= (thread.updatedAt || 0)
+        && (ownStatus === "unknown" || summary.agentStatus === "closed" || summary.updatedAt > thread.updatedAt));
   if (useKnownAgentStatus && thread.status?.type === "active") thread.status = summary.status;
   delete thread._subagentStates;
   delete thread._agentStatusUpdatedAt;
   delete thread._statusFromHistory;
   return {
     thread: { ...thread, ...relationship,
-      ...(isSubagent ? { canAcceptDirectInput: false, agentStatus: useKnownAgentStatus ? summary.agentStatus : threadAgentStatus(fullDetail.thread) } : {}),
+      ...(isSubagent ? { canAcceptDirectInput: false, agentStatus: useKnownAgentStatus ? summary.agentStatus : ownStatus } : {}),
       subagents: summary?.subagents || [],
     },
     turns: page,
@@ -1674,7 +1698,7 @@ function normalizedSearchTerm(query) {
 function messageSearchOptions(term, res) {
   const account = historyAccount;
   function checkCurrent() {
-    if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+    checkHistoryAccount(account);
     if (res.destroyed || res.writableEnded) throw Object.assign(new Error("Search canceled"), { status: 409 });
   }
   if (!term || config.historySource === "cli-local") return { messagesOnly: true, checkCurrent };
@@ -2154,7 +2178,7 @@ async function writableThread(threadId, { live = false } = {}) {
   const known = listedThread(threadId);
   if (known) assertWritableThread(known);
   const windows = usesWindowsCliFallback();
-  if (windows || config.historySource === "cli-local" || !known) {
+  if (windows || config.historySource === "cli-local") {
     const local = await readCliThreadById(threadId, { includeTurns: false }).catch(error => {
       if (error.status !== 404 || windows) throw error;
       return null;
@@ -2774,14 +2798,14 @@ export async function handle(req, res, url) {
       if (!latestThreadHierarchy.length && eventHistory.has(threadId) && removedItems.size) await listAllThreads(false);
       const parent = remoteForkParents.get(threadId);
       if (parent) uncertainSource = !await completeRemoteLineage(parent) && removedItems.size > 0;
-      if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+      checkHistoryAccount(account);
       registerFork(threadId, forkLineage(parent));
     }
     if (provider === "codex" && config.historySource === "cli-local" && !forkSources.has(threadId)
         && (eventHistory.has(threadId) || removedItems.size)) {
       const account = historyAccount;
       const sources = await cliForkSources(threadId).catch(() => null);
-      if (account !== historyAccount) throw Object.assign(new Error("Account changed"), { status: 409 });
+      checkHistoryAccount(account);
       if (sources) registerFork(threadId, sources);
       else uncertainSource = removedItems.size > 0 && eventHistory.has(threadId);
     }

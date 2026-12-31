@@ -1,5 +1,5 @@
 // On macOS, from the repository root after npm ci:
-// node docs/bugfix/probes/codex-roundtrip.mjs /absolute/path/to/codex [cli-local|api-only]
+// node docs/bugfix/probes/codex-roundtrip.mjs /absolute/path/to/codex [cli-local|api-only] [--subagents]
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -9,7 +9,10 @@ import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const mode = process.argv[3] || "cli-local";
+const args = process.argv.slice(3);
+const subagents = args.includes("--subagents");
+const [mode = "cli-local", extra] = args.filter(arg => arg !== "--subagents");
+assert.equal(extra, undefined);
 assert.ok(["cli-local", "api-only"].includes(mode));
 assert.equal(process.platform, "darwin");
 assert.ok(path.isAbsolute(process.argv[2]), "Provide an absolute path to the Codex binary");
@@ -50,6 +53,9 @@ async function until(check, label, timeout = 12000) {
 }
 
 const calls = [];
+const childPrompt = "只输出合成子任务回执，不执行命令，不使用其他工具。";
+const childGate = Promise.withResolvers();
+let spawnError;
 const mock = http.createServer(async (req, res) => {
   if (req.method !== "POST" || !req.url.startsWith("/v1/responses")) return res.writeHead(404).end();
   let data = "";
@@ -62,28 +68,50 @@ const mock = http.createServer(async (req, res) => {
   const part = { type: "output_text", text: "", annotations: [] };
   res.writeHead(200, { "Content-Type": "text/event-stream", "cache-control": "no-cache" });
   const send = (type, props) => res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...props }) + "\n\n");
+  function finish(output) {
+    send("response.output_item.done", { output_index: 0, item: output });
+    response.output.push(output);
+    response.status = "completed";
+    response.usage = { input_tokens: 12, output_tokens: 4, total_tokens: 16 };
+    send("response.completed", { response });
+    res.end();
+  }
   send("response.created", { response });
+  if (subagents && number === 1) {
+    const group = input.tools?.find(tool => tool.type === "namespace" && tool.tools?.some(t => t.name === "spawn_agent"));
+    const tool = (group?.tools ?? input.tools)?.find(t => t.type === "function" && t.name === "spawn_agent");
+    if (!tool?.parameters?.properties?.message) {
+      spawnError = new Error("Peer did not advertise spawn_agent(message)");
+      return res.end();
+    }
+    const call = { type: "function_call", id: "fc_1", call_id: "call_spawn", namespace: group?.name,
+      name: tool.name, arguments: "" };
+    send("response.output_item.added", { output_index: 0, item: call });
+    call.arguments = JSON.stringify({ message: childPrompt });
+    send("response.function_call_arguments.delta", { output_index: 0, item_id: call.id, delta: call.arguments });
+    send("response.function_call_arguments.done", { output_index: 0, item_id: call.id, arguments: call.arguments });
+    return finish(call);
+  }
+  // Hold only the real child request. The parent's follow-up and the child
+  // can reach the mock in either order.
+  const child = subagents && input.input.some(row => row.role === "user" && row.content?.some?.(part => part.text === childPrompt));
+  if (child) await childGate.promise;
   send("response.output_item.added", { output_index: 0, item });
   const at = { item_id: id, output_index: 0, content_index: 0 };
   send("response.content_part.added", { ...at, part });
-  await delay(150);
-  for (const delta of ["本地", "回执 ", String(number)]) {
+  if (!child) await delay(150);
+  for (const delta of child ? ["合成", "子任务回执"] : ["本地", "回执 ", String(number)]) {
     send("response.output_text.delta", { ...at, delta });
     part.text += delta;
-    await delay(55);
+    if (!child) await delay(55);
   }
   send("response.output_text.done", { ...at, text: part.text });
   send("response.content_part.done", { ...at, part });
   item.content.push(part);
-  send("response.output_item.done", { output_index: 0, item });
-  response.output.push(item);
-  response.status = "completed";
-  response.usage = { input_tokens: 12, output_tokens: 4, total_tokens: 16 };
-  send("response.completed", { response });
-  res.end();
+  finish(item);
 });
 let logs = "", base = "";
-try {
+async function probe() {
   fs.mkdirSync(env.CODEX_HOME, { recursive: true });
   fs.mkdirSync(project);
   fs.mkdirSync(env.TMPDIR);
@@ -106,6 +134,11 @@ try {
   peer.stdout.resume();
   peer.stderr.on("data", c => { logs += c; });
   await until(() => fs.existsSync(socket), "Unix control socket");
+  if (subagents && mode === "api-only") {
+    // A remote child must be discoverable without a shared local index.
+    env.CODEX_HOME = path.join(work, "controller-home");
+    fs.mkdirSync(env.CODEX_HOME);
+  }
   const cloudex = start(process.execPath, [controller]);
   cloudex.stdout.on("data", c => { base ||= String(c).match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1]; });
   cloudex.stderr.on("data", c => { logs += c; });
@@ -143,6 +176,71 @@ try {
   const modes = await httpCall("collaboration-modes");
   console.log("Connected, modes", modes.data.map(m => m.mode));
   const settings = { model: "gpt-5.4", approvalPolicy: "never", sandbox: "read-only" };
+  if (subagents) {
+    const global = await events("events?view=mobile");
+    const root = await httpCall("threads", { ...settings, cwd: project, clientUserMessageId: randomUUID(),
+      prompt: "请创建一个子任务生成合成文字，并输出合成主任务回执。不执行命令或其他操作。" });
+    const output = await until(() => {
+      if (spawnError) throw spawnError;
+      return calls.flatMap(call => call.input).find(row => row.type === "function_call_output" && row.call_id === "call_spawn");
+    }, "spawn_agent result");
+    const { agent_id: childID } = JSON.parse(output.output);
+    assert.ok(childID && childID !== root.thread.id, "Missing spawn_agent ID");
+    function checkChild(child) {
+      assert.ok(child, "Missing child in thread detail");
+      assert.equal(child.id, childID);
+      assert.equal(child.parentThreadId, root.thread.id);
+      assert.equal(child.canAcceptDirectInput, false);
+    }
+    function childFrom(projects, rows) {
+      assert.equal(projects.directoryScope, empty.directoryScope);
+      const roots = rows.flatMap(project => project.threads);
+      if (!roots.length) return;
+      assert.deepEqual(roots.map(t => t.id), [root.thread.id]);
+      assert.equal(projects.total, 1);
+      if (!roots[0].subagents.length) return;
+      assert.equal(roots[0].subagents.length, 1);
+      const child = roots[0].subagents[0];
+      checkChild(child);
+      return child;
+    }
+    async function pushed(status) {
+      for (;;) {
+        const { name, data } = await global.nextEvent();
+        if (name !== "threads/changed") continue;
+        const child = childFrom(data, data.projects);
+        if (child?.agentStatus === status) return;
+      }
+    }
+    async function checkStatus(status) {
+      const projects = await httpCall("projects");
+      if (childFrom(projects, projects.data)?.agentStatus !== status) return false;
+      const page = await httpCall("threads/" + childID + "?view=compact");
+      checkChild(page.thread);
+      if (page.thread.agentStatus !== status) return false;
+      if (status === "completed") {
+        const turn = page.turns.at(-1);
+        if (turn?.status !== "completed") return false;
+        assert.ok(turn.items.some(item => item.type === "agentMessage" && item.text === "合成子任务回执"));
+      }
+      return true;
+    }
+    // No polling while waiting for a transition. A page read must not be
+    // what triggers discovery of the child or its final state.
+    await pushed("active");
+    await until(() => checkStatus("active"), "active child");
+    const start = performance.now();
+    childGate.resolve();
+    await pushed("completed");
+    console.log("Child response released to completed SSE", (performance.now() - start).toFixed(1), "ms");
+    await global.reader.cancel();
+    await until(() => checkStatus("completed"), "completed child");
+    const parent = await httpCall("threads/" + root.thread.id + "?view=compact");
+    checkChild(parent.thread.subagents[0]);
+    assert.equal(parent.thread.subagents[0].agentStatus, "completed");
+    console.log("spawn_agent, sole parent, active → completed and read-only child history OK");
+    return;
+  }
   const ids = [randomUUID(), randomUUID(), randomUUID()];
   const first = await httpCall("threads", { ...settings, cwd: project, clientUserMessageId: ids[0], prompt: "第一轮" });
   assert.ok(first.turn.id);
@@ -323,10 +421,15 @@ try {
   assert.equal((await search("第一轮")).length, 7);
   assert.deepEqual((await directory(extra.route, "回执 1")).map(row => row.text), ["第一轮", "本地回执 1"]);
   console.log("Nested, earlier, first-turn and through forks OK");
+}
+
+try {
+  await probe();
 } catch (error) {
   console.error(logs.replaceAll(token, "[redacted]").slice(-1100));
   throw error;
 } finally {
+  childGate.resolve();
   for (const child of children) {
     if (child.exitCode !== null || child.signalCode !== null) continue;
     child.kill("SIGTERM");

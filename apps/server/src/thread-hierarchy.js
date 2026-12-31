@@ -61,14 +61,13 @@ export function recordAgentStates(states, item, updatedAt, activeStaleSeconds) {
   }
 }
 
-export function threadAgentStatus(thread) {
+export function threadAgentStatus(thread, latestStatus = thread.turns?.at(-1)?.status) {
   if (thread.status?.type === "active") {
     return thread.status.activeFlags?.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag)) ? "waiting" : "active";
   }
   if (thread.status?.type === "systemError") return "failed";
   if (thread.agentStatus) return agentStatus(thread.agentStatus);
-  const latest = thread.turns?.at(-1);
-  return latest?.status === "inProgress" ? "unknown" : agentStatus(latest?.status);
+  return latestStatus === "inProgress" ? "unknown" : agentStatus(latestStatus);
 }
 
 export function threadsWithHierarchy(threads) {

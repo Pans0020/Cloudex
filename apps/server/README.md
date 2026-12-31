@@ -91,6 +91,14 @@ unset token
 
 `thread.inheritedRevision` 反映主会话及其继承内容的可见性。旧轮被隐藏或撤回时，即便最新 12 轮没有变化，客户端也能发现旧页失效。来源会话被撤回的条目从相关分支、搜索和回放中移除，打开的分支收到 `history/changed`。版本变化或不再可用时，应重新核对旧页，保留未落盘的实时输出、草稿和待确认请求。控制器把撤回标识与有容量限制的回放分开保存，版本不含正文。
 
+### 子任务和状态更新
+
+`GET /api/projects` 和 `threads/changed` 只把主会话列在项目下。子任务按 `subagents` 逐层挂到父级，`parentThreadId` 指向直接父级。子任务的 `canAcceptDirectInput` 为假。点开后通过 `GET /api/threads/<id>?view=compact` 读取详情。不要把没有可验证父级的子任务改为主会话，独立的编辑分支仍是主会话。
+
+- `cli-local` 从会话记录读取父子关系，并监听正在查看的主会话和子任务。子任务结束后补写的命令也会触发刷新。
+- `api-only` 只用当前账号的 app-server 列表和详情，按来源类型查找已归档及未归档的子任务。分页会话还会按祖先查询未命名任务。旧版本拒绝此筛选时保留普通列表里有明确父级的任务。相同 ID 的本机记录不能给远端会话补标题、父级或状态。
+- `agentStatus` 可能为 `pending`、`active`、`waiting`、`completed`、`failed`、`interrupted`、`closed` 或 `unknown`。空闲本身不等于完成。控制器核对最近一轮，避免把同一秒内的启动回执当成完成之后的新状态。打开旧页时，顶部状态仍取自最新回合。
+
 ### 已读状态
 
 `threadReadState` 为真时可以按需查询。`firstUnread: null` 表示已读，`{"type":"turn","turnId":"…"}` 指向最早的未读回合，`{"type":"threadStart"}` 表示用户手动标记整条会话。缺少对应条目表示该会话没有可用状态。每批最多 100 个 ID。查询使用 `currentAccountOnly` 和 `useStateDbOnly` 核实索引。主目录和正文的首次读取独立于此接口。

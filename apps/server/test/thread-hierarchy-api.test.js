@@ -159,6 +159,148 @@ test("remote paginated parents discover untitled child threads via the ancestor 
   assert.equal(projects.data[0].threads[0].subagents[0].id, "hidden");
 });
 
+test("a partial child row keeps its live state and uses an explicit remote spawn relationship", async t => {
+  const parent = { ...main, id: "remote-parent", historyMode: "paginated" };
+  const linked = (id, sourceParent) => ({ id, source: { subAgent: { thread_spawn: { parent_thread_id: sourceParent } } } });
+  const live = { type: "active", activeFlags: ["waitingOnApproval"] };
+  let peer;
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    if (method === "thread/read") return { thread: { ...linked(params.threadId, "new-parent"), status: live, turns: [] } };
+    assert.equal(method, "thread/list");
+    if (params.archived) return { data: [] };
+    if (params.ancestorThreadId) return { data: [linked("waiting", parent.id), linked("fork", parent.id)] };
+    return { data: [parent, { id: "waiting", source: "subAgent", status: live },
+      { id: "fork", cwd: parent.cwd, source: "cli", forkedFromId: parent.id }] };
+  });
+  t.after(() => peer?.emit("disconnected"));
+  const rows = (await get("/api/projects")).data.flatMap(project => project.threads);
+  assert.deepEqual(rows.map(row => row.id).sort(), ["fork", parent.id]);
+  const children = rows.find(row => row.id === parent.id).subagents;
+  assert.deepEqual(children.map(row => [row.id, row.agentStatus, row.canAcceptDirectInput]), [["waiting", "waiting", false]]);
+  const detail = await get("/api/threads/waiting");
+  assert.equal(detail.thread.parentThreadId, "new-parent", "newer detail carries a nested, explicit parent");
+});
+
+test("retired account pages stop before paging further or caching stale descendants", async t => {
+  const parent = { ...main, id: "account-root", historyMode: "paginated" };
+  let peer, reset = true;
+  const cursors = [];
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    assert.equal(method, "thread/list");
+    if (params.cursor) cursors.push(params.cursor);
+    if (params.archived) return { data: [] };
+    if (!params.ancestorThreadId) return { data: [parent] };
+    if (reset) {
+      reset = false;
+      this.emit("notification", { method: "account/updated", params: {} });
+      return { data: [{ id: "old", parentThreadId: parent.id }], nextCursor: "retired" };
+    }
+    return { data: [] };
+  });
+  t.after(() => peer?.emit("disconnected"));
+  await assert.rejects(get("/api/projects"), { status: 409 });
+  assert.deepEqual((await get("/api/projects")).data[0].threads[0].subagents, []);
+  assert.deepEqual(cursors, []);
+});
+
+test("a millisecond spawn receipt cannot put a completed same-second child back into pending", async t => {
+  const now = Math.floor(Date.now() / 1000);
+  const parent = { ...main, id: "parent", updatedAt: now };
+  const worker = { id: "quick", parentThreadId: parent.id, updatedAt: now, status: { type: "active" } };
+  let peer;
+  let final = "completed";
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    if (method === "thread/list") return { data: params.archived ? [] : [parent, worker] };
+    if (method === "thread/read") return { thread: { ...worker, historyMode: "paginated" } };
+    if (method === "thread/turns/list") return { data: [{ id: "last", status: final, completedAt: now }] };
+    if (method === "thread/items/list") return { data: [] };
+    throw new Error(method);
+  });
+  t.after(() => peer?.emit("disconnected"));
+  const state = async () => (await get("/api/projects")).data[0].threads[0].subagents[0].agentStatus;
+  const spawn = () => peer.emit("notification", { method: "item/completed", params: {
+    threadId: parent.id, completedAtMs: now * 1000 + 631,
+    item: { type: "collabAgentToolCall", agentsStates: { quick: { status: "pendingInit" } } },
+  } });
+  assert.equal(await state(), "active");
+  spawn();
+  assert.equal(await state(), "active");
+  worker.status = { type: "idle" };
+  assert.equal(await state(), "completed");
+  spawn(); // A duplicate can also arrive after the child has finished.
+  assert.equal(await state(), "completed");
+  assert.equal((await get("/api/threads/quick")).thread.agentStatus, "completed");
+  worker.status = { type: "active" };
+  assert.equal(await state(), "active");
+  worker.status = { type: "idle" };
+  final = "failed";
+  assert.equal(await state(), "failed", "a restart in the same second invalidates the cached terminal state");
+});
+
+test("an idle child with an inconclusive last turn is checked again without a timestamp change", async t => {
+  let now = Date.now(), peer, reads = 0;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    if (method === "thread/list") return { data: params.archived ? [] : [main, child("lag", { type: "idle" })] };
+    assert.equal(method, "thread/turns/list");
+    return { data: [{ id: "end", status: ++reads === 1 ? "inProgress" : "completed" }] };
+  });
+  t.after(() => peer?.emit("disconnected"));
+  const status = async () => (await get("/api/projects")).data[0].threads[0].subagents[0].agentStatus;
+  assert.equal(await status(), "unknown");
+  assert.equal(await status(), "unknown");
+  assert.equal(reads, 1);
+  now += 1100;
+  assert.equal(await status(), "completed");
+  now += 12000;
+  assert.equal(await status(), "completed");
+  assert.equal(reads, 2);
+});
+
+test("cold child details use the latest turn even when opening an older page", async t => {
+  const recent = { id: "recent", status: "interrupted", items: [] };
+  const past = { id: "past", status: "completed", items: [] };
+  let peer;
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    if (method === "thread/read") return { thread: { ...child(params.threadId), historyMode: params.threadId,
+      turns: params.includeTurns ? [past, recent] : [] } };
+    if (method === "thread/turns/list") return { data: [recent, past] };
+    if (method === "thread/items/list") return { data: [] };
+    throw new Error(method);
+  });
+  t.after(() => peer?.emit("disconnected"));
+  for (const mode of ["paginated", "legacy"]) {
+    const page = await get("/api/threads/" + mode + "?before=recent&limit=1");
+    assert.deepEqual(page.turns.map(row => row.id), ["past"]);
+    assert.equal(page.thread.agentStatus, "interrupted");
+    assert.equal(page.thread.canAcceptDirectInput, false);
+    assert.equal(page.latestTurnStatus, undefined);
+  }
+});
+
+test("a change of account during a child detail stops the old item cursor", async t => {
+  const calls = [];
+  let peer;
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    calls.push(method);
+    if (method === "thread/read") return { thread: { ...child("switch"), historyMode: "paginated" } };
+    if (method === "thread/turns/list") {
+      this.emit("notification", { method: "account/updated", params: {} });
+      return { data: [{ id: "turn", status: "completed" }] };
+    }
+    return { data: [] };
+  });
+  t.after(() => peer?.emit("disconnected"));
+  await assert.rejects(get("/api/threads/switch"), { status: 409 });
+  assert.deepEqual(calls, ["thread/read", "thread/turns/list"]);
+});
+
 test("native paging consumes opaque cursors, fetches only visible items, and preserves same-turn steers", async t => {
   const requested = [];
   t.mock.method(CodexClient.prototype, "request", async (method, params) => {

@@ -99,6 +99,9 @@ async function paginatedHistory(client, thread, options) {
       if (index >= 0 && newest.length - index >= limit + (before ? 1 : 0)) break;
     }
   }
+  // Capture the real tip before slicing at a history anchor. A filtered
+  // search result need not contain the latest turn.
+  const latestTurnStatus = matches ? undefined : newest[0]?.status;
   const window = turnWindow(newest.reverse(), options);
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(window.turns.length, 3) }, async () => {
@@ -111,7 +114,7 @@ async function paginatedHistory(client, thread, options) {
         ...(items.some(item => item.compressed) ? { compressed: true } : {}) };
     }
   }));
-  return { thread, turns: window.turns, hasMoreBefore: more || window.hasMoreBefore };
+  return { thread, turns: window.turns, latestTurnStatus, hasMoreBefore: more || window.hasMoreBefore };
 }
 
 export async function readNativeThread(peer, threadId, options = {}) {
@@ -146,5 +149,5 @@ export async function readNativeThread(peer, threadId, options = {}) {
     const omitted = (turn.items?.length || 0) - items.length;
     return { ...turn, items, ...(options.compact && omitted ? { omitted } : {}) };
   });
-  return { thread: summary, ...page };
+  return { thread: summary, ...page, latestTurnStatus: turns.at(-1)?.status };
 }

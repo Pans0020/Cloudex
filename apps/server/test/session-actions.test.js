@@ -858,6 +858,97 @@ test("mismatched, hidden and switched-account peers cannot authorize a rename", 
   assert.deepEqual(writes, []);
 });
 
+test("API-only detail and writes ignore a local parent even before the first project list", async t => {
+  config.historySource = "api-only";
+  await create(904);
+  await create(905, { parent_thread_id: id(904), agent_nickname: "old-local-agent" });
+  const writes = [];
+  let peer;
+  t.mock.method(CodexClient.prototype, "request", async function (method, params) {
+    peer = this;
+    if (method === "thread/read") return { thread: row(params.threadId === id(904) ? 904 : 905, { turns: [] }) };
+    if (method === "thread/list") return { data: [row(905)] };
+    writes.push(method);
+    return {};
+  });
+  t.after(async () => {
+    peer?.emit("disconnected");
+    await Promise.all([904, 905].map(n => fs.unlink(file(n))));
+  });
+  const parent = await request("threads/" + id(904) + "?view=compact");
+  assert.deepEqual(parent.thread.subagents, []);
+  const target = await request("threads/" + id(905));
+  assert.equal(target.thread.parentThreadId, null);
+  assert.notEqual(target.thread.canAcceptDirectInput, false);
+  await request(route(905, "rename"), { name: "Remote" });
+  assert.deepEqual(writes, ["thread/name/set"]);
+});
+
+test("API-only lists discover current-account descendants and never splice in local rollouts", async t => {
+  config.historySource = "api-only";
+  await create(906, { agent_nickname: "old-local-root" });
+  await create(907, { parent_thread_id: id(906), agent_nickname: "old-local-child" });
+  const remote = row(906, { historyMode: "paginated" });
+  const probes = [];
+  let peer;
+  t.mock.method(CodexClient.prototype, "request", async function (method, params) {
+    peer = this;
+    if (method === "thread/read") return { thread: { ...remote, turns: [] } };
+    if (method === "thread/turns/list") return { data: params.threadId === id(908) ? [{ id: "t", status: "completed" }] : [] };
+    assert.equal(method, "thread/list");
+    assert.equal(params.currentAccountOnly, true);
+    if (params.ancestorThreadId) {
+      probes.push(params.ancestorThreadId);
+      return { data: params.archived ? [row(908, { parentThreadId: id(906), agentNickname: "remote" })] : [] };
+    }
+    return { data: params.archived ? [] : [remote] };
+  });
+  t.after(async () => {
+    peer?.emit("disconnected");
+    await Promise.all([906, 907].map(n => fs.unlink(file(n))));
+  });
+  const directory = await request("projects");
+  assert.equal(directory.total, 1);
+  assert.doesNotMatch(JSON.stringify(directory), /old-local/);
+  for (const thread of [directory.data[0].threads[0], (await request("threads/" + id(906))).thread]) {
+    assert.deepEqual(thread.subagents.map(child => [child.id, child.agentStatus]), [[id(908), "completed"]]);
+    assert.equal(thread.subagents[0].canAcceptDirectInput, false);
+  }
+  await request("projects");
+  assert.deepEqual(probes, [id(906), id(906)], "unchanged roots reuse both archive queries");
+  peer.emit("notification", { method: "account/updated", params: {} });
+  assert.deepEqual((await request("threads/" + id(906))).thread.subagents, []);
+  await request("projects");
+  assert.equal(probes.length, 4);
+});
+
+test("a stale detail cannot replace a new provider with an ambiguous mapping", async t => {
+  const { QwenProvider } = await import("../src/qwen-provider.js");
+  config.historySource = "api-only";
+  config.providers = ["codex", "qwen"];
+  const target = row(909);
+  const owner = { ...target, provider: "qwen", preview: "current" };
+  t.mock.method(QwenProvider.prototype, "hasThread", async () => false);
+  t.mock.method(QwenProvider.prototype, "listThreads", async () => [owner]);
+  t.mock.method(QwenProvider.prototype, "readThread", async () => ({ thread: owner, turns: [] }));
+  const pending = Promise.withResolvers(), started = Promise.withResolvers();
+  t.mock.method(CodexClient.prototype, "request", async function(method) {
+    if (method === "thread/list") return { data: [] };
+    assert.equal(method, "thread/read");
+    started.resolve(this);
+    return pending.promise;
+  });
+  const route = "threads/" + target.id;
+  const stale = request(route, undefined, 409);
+  const peer = await started.promise;
+  t.after(() => peer.emit("disconnected"));
+  peer.emit("notification", { method: "account/updated", params: {} });
+  assert.equal((await request("projects")).data[0].threads[0].provider, "qwen");
+  pending.resolve({ thread: { ...target, turns: [] } });
+  await stale;
+  assert.equal((await request(route)).thread.preview, "current");
+});
+
 test("API-only restore verifies the archived root before writing and never leaks a thread body", async t => {
   config.historySource = "api-only";
   let present = true;
