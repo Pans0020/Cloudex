@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "cloudex-provider-"));
@@ -22,7 +22,7 @@ const { config } = await import("../src/config.js");
 const { CodexClient } = await import("../src/codex-client.js");
 const { QwenProvider } = await import("../src/qwen-provider.js");
 const { ClaudeProvider } = await import("../src/claude-provider.js");
-const { handle, errorResponse } = await import("../src/server.js");
+const { handle, errorResponse, subscribe } = await import("../src/server.js");
 
 const binary = async file => {
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -218,10 +218,30 @@ test("new conversations use the selected provider or a compatible default, never
 test("an ID shared by two listed providers cannot route a message to either tool", async t => {
   const { reads, writes, scans } = providers(t, { collision: true });
   config.providers = ["codex", "claude"];
-  await request("/api/threads");
+  assert.deepEqual((await request("/api/threads")).data, []);
+  assert.deepEqual((await request("/api/projects")).data, []);
   await request("/api/threads/conflicting", undefined, 409);
   await request("/api/threads/conflicting/message", { message: "not for either" }, 409);
   assert.deepEqual([...reads, ...writes, ...scans], []);
+});
+
+test("mixed projects keep Codex descendants under their own owner only", async t => {
+  config.providers = ["codex", "claude"];
+  const row = (id, parentThreadId) => ({ id, parentThreadId, cwd: "/fixture", status: { type: "active" } });
+  t.mock.method(CodexClient.prototype, "request", async (method, { archived }) => {
+    assert.equal(method, "thread/list");
+    return { data: archived ? [] : [row("owner"), row("worker", "owner"),
+      row("missing-parent", "other-tool"), row("shared-worker", "owner")] };
+  });
+  t.mock.method(ClaudeProvider.prototype, "listThreads", async ({ archived }) =>
+    archived ? [] : [row("other-tool"), row("shared-worker")]);
+  for (const list of [(await request("/api/threads")).data,
+    (await request("/api/projects")).data.flatMap(project => project.threads)]) {
+    assert.deepEqual(list.map(t => [t.id, t.subagents.map(child => child.id)]),
+      [["owner", ["worker"]], ["other-tool", []]]);
+    assert.equal(list[0].subagents[0].canAcceptDirectInput, false);
+  }
+  await request("/api/threads/shared-worker", undefined, 409);
 });
 
 test("on cold start a shared UUID cannot route a write before any list has loaded", async t => {
@@ -273,25 +293,65 @@ test("a unique cold import routes without a full scan and a failed ownership che
   assert.equal(read.mock.callCount(), 2);
 });
 
-test("a direct request arriving during discovery shares that scan and waits for both owners", async t => {
+for (const warm of [false, true]) test(`a direct request shares discovery and waits for both owners (${warm ? "cached" : "new"} ID)`, async t => {
   config.providers = ["qwen", "claude"];
-  const id = "0195ff83-9555-7882-b490-824c7db65008";
+  const id = warm ? "0195ff83-9555-7882-b490-824c7db65009" : "0195ff83-9555-7882-b490-824c7db65008";
   const pending = Promise.withResolvers();
   const probes = [];
+  let imported = !warm;
   for (const provider of [QwenProvider, ClaudeProvider]) {
     t.mock.method(provider.prototype, "listThreads", async () => {
+      if (provider === ClaudeProvider && !imported) return [];
       if (provider === ClaudeProvider) await pending.promise;
       return [{ id, cwd: "/fixture" }];
     });
     t.mock.method(provider.prototype, "hasThread", async () => { probes.push(provider.name); return true; });
     t.mock.method(provider.prototype, "readThread", async () => assert.fail("ambiguous thread"));
   }
-  const listing = request("/api/threads");
-  const detail = request(`/api/threads/${id}`, undefined, 409);
-  await new Promise(resolve => setImmediate(resolve));
-  pending.resolve();
-  await Promise.all([listing, detail]);
+  if (warm) assert.equal((await request("/api/threads")).data.length, 1);
+  imported = true;
+  const discovery = Promise.all([
+    request("/api/threads"),
+    request(`/api/threads/${id}`, undefined, 409),
+    request(`/api/threads/${id}/message`, { message: "avoid a stale route" }, 409),
+  ]);
+  setImmediate(pending.resolve);
+  await discovery;
   assert.deepEqual(probes, []);
+});
+
+test("a new ownership conflict retires only the affected phone stream and discards a late detail", async t => {
+  config.providers = ["qwen", "claude"];
+  const id = "imported-later";
+  const row = { id, cwd: "/fixture" };
+  const started = Promise.withResolvers(), pending = Promise.withResolvers();
+  let imported = false;
+  t.mock.method(QwenProvider.prototype, "listThreads", async () => [row, { ...row, id: "unrelated" }]);
+  t.mock.method(ClaudeProvider.prototype, "listThreads", async () => imported ? [row] : []);
+  t.mock.method(QwenProvider.prototype, "readThread", async () => {
+    started.resolve();
+    await pending.promise;
+    return { thread: row, turns: [] };
+  });
+  assert.equal((await request("/api/threads")).data.length, 2);
+  const open = threadId => {
+    const stream = new PassThrough();
+    t.after(subscribe(threadId, stream, true));
+    return stream;
+  };
+  const first = open(id), other = open("unrelated");
+  const detail = request(`/api/threads/${id}`, undefined, 409);
+  await started.promise;
+  imported = true;
+  const visible = (await request("/api/threads")).data;
+  pending.resolve();
+  await detail;
+  assert.deepEqual(visible.map(t => t.id), ["unrelated"]);
+  assert.ok(first.destroyed);
+  assert.equal(other.destroyed, false);
+  imported = false;
+  assert.deepEqual((await request("/api/threads")).data.map(t => t.id), ["unrelated"]);
+  await request(`/api/threads/${id}/message`, { message: "stale" }, 409);
 });
 
 test("Qwen and Claude guard creation and continuation, including accepted, rejected and uncertain writes", async t => {

@@ -63,6 +63,19 @@ test("hierarchy uses explicit ancestry, preserves forks, and hides missing paren
   assert.deepEqual(observedThreadIds(tree, ["main"]).sort(), ["main", "child", "nested"].sort());
 });
 
+test("rebuilding a mixed directory cannot duplicate roots or cross provider boundaries", () => {
+  const parent = { id: "main", provider: "codex" };
+  const tree = threadsWithHierarchy([parent, parent,
+    { id: "other", provider: "claude", subagents: [{ id: "nested", parentThreadId: "other" }] },
+    { id: "lost", provider: "codex", parentThreadId: "other" },
+    { id: "shared", provider: "claude" }, { id: "shared", parentThreadId: "main" },
+    { id: "hidden", parentThreadId: "shared" }, { id: "worker", parentThreadId: "main" }]);
+  for (const rows of [tree, threadsWithHierarchy(tree)]) {
+    assert.deepEqual(rows.map(t => [t.id, t.subagents.map(child => child.id)]),
+      [["main", ["worker"]], ["other", ["nested"]]]);
+  }
+});
+
 test("idle is unknown and late parent activity cannot turn failure or a live runtime into done", () => {
   assert.equal(threadAgentStatus({ status: { type: "idle" } }), "unknown");
   assert.equal(threadAgentStatus({ status: { type: "notLoaded" }, turns: [{ status: "interrupted" }] }), "interrupted");

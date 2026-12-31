@@ -315,13 +315,27 @@ async function requestThreadMethod(method, params, revision) {
 function rememberProvider(threadId, provider) {
   if (config.providers.length === 1) return;
   const previous = threadProviders.get(threadId);
-  threadProviders.set(threadId, previous === undefined || previous === provider ? provider : null);
+  if (previous === undefined) threadProviders.set(threadId, provider);
+  else if (previous !== null && previous !== provider) {
+    threadProviders.set(threadId, null);
+    eventHistory.delete(threadId);
+    for (const stream of subscribers.get(threadId) || []) stream.cloudexExpire();
+    latestProjectSnapshot = null;
+    scheduleThreadSync("provider-conflict");
+  }
+}
+
+function assertUniqueProvider(threadId) {
+  if (threadProviders.get(threadId) === null) {
+    throw Object.assign(new Error("Thread ID belongs to multiple providers"), { status: 409 });
+  }
 }
 
 async function providerForThread(threadId, verifyLocal = false) {
   if (config.providers.length === 1) return config.providers[0];
-  // Restored queues and direct links can arrive before the first project list.
-  if (!threadProviders.has(threadId)) await pendingThreadLists.get(false)?.read;
+  // A fresh import can invalidate even a previously unambiguous routing entry.
+  const discovery = pendingThreadLists.get(false);
+  if (discovery) await discovery.read;
   if (!threadProviders.has(threadId) || (verifyLocal && cliProviders[threadProviders.get(threadId)])) {
     const providers = config.providers.filter(name => name !== "codex");
     const found = await Promise.all(providers.map(name => cliProviders[name].hasThread(threadId)));
@@ -330,8 +344,8 @@ async function providerForThread(threadId, verifyLocal = false) {
     if (matches.length === 1 && hasCodexProvider() && await codexHasThread(threadId)) matches.push("codex");
     for (const name of matches) rememberProvider(threadId, name);
   }
+  assertUniqueProvider(threadId);
   const known = threadProviders.get(threadId);
-  if (known === null) throw Object.assign(new Error("Thread ID belongs to multiple providers"), { status: 409 });
   if (known) return known;
   if (hasCodexProvider()) return "codex";
   throw Object.assign(new Error("Thread not found"), { status: 404 });
@@ -498,6 +512,7 @@ async function submitWrite(threadId, clientId, write) {
   // Retain only IDs for recent accepted or uncertain requests. A known
   // rejection is safe to correct and retry, even on an already-created fork.
   const key = checkWriteKey(threadId, clientId);
+  if (threadId) assertUniqueProvider(threadId);
   if (key) pendingWrites.add(key);
   let retain = true;
   try {
@@ -1438,7 +1453,11 @@ async function listAllThreads(archived = false, { fresh = false } = {}) {
   if (!fresh && existing?.revision === revision) return existing.read;
   const read = listProviderThreads(archived, fresh).then(rows => {
     if (revision !== archiveRevision) return listAllThreads(archived);
-    if (config.providers.length > 1) for (const row of rows) rememberProvider(row.id, row.provider);
+    if (config.providers.length > 1) {
+      for (const row of rows) rememberProvider(row.id, row.provider);
+      // Keep known conflicts hidden even when a tool is temporarily offline.
+      rows = rows.filter(row => threadProviders.get(row.id) !== null);
+    }
     const threads = threadsWithHierarchy(rows).filter(thread => projectCwdForThread(thread) !== null);
     if (archived) {
       for (const thread of threads) {
@@ -1684,7 +1703,11 @@ function visibleTurns(threadId, turns, sources = forkSources.get(threadId)) {
 
 async function readThreadDetail(threadId, options = {}) {
   const account = historyAccount;
-  const checkCurrent = options.checkCurrent ?? (() => checkHistoryAccount(account));
+  const checkCurrent = () => {
+    if (options.checkCurrent) options.checkCurrent();
+    else checkHistoryAccount(account);
+    assertUniqueProvider(threadId);
+  };
   checkCurrent();
   const owned = ownedRunningThreads.get(threadId);
   const checkingWrite = owned?.unconfirmed;
@@ -2956,6 +2979,7 @@ export async function handle(req, res, url) {
     }
     if (res.destroyed || res.writableEnded) return;
     checkDirectoryScope(requestScope);
+    assertUniqueProvider(threadId);
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
