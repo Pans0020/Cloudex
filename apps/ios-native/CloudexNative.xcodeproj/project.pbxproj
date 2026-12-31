@@ -54,6 +54,8 @@
 		A00000000000000000000028 /* zh-Hant.lproj/Localizable.strings in Share Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000012 /* zh-Hant.lproj/Localizable.strings */; };
 		A00000000000000000000026 /* ja.lproj/Localizable.strings in Widget Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* ja.lproj/Localizable.strings */; };
 		A00000000000000000000029 /* ja.lproj/Localizable.strings in Share Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* ja.lproj/Localizable.strings */; };
+		A60000000000000000000006 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000006 /* PrivacyInfo.xcprivacy */; };
+		A60000000000000000000007 /* PrivacyInfo.xcprivacy in Widget Resources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000007 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -102,6 +104,8 @@
 		B0000000000000000000001F /* CloudexWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = CloudexWidget.entitlements; sourceTree = "<group>"; };
 		B00000000000000000000020 /* CloudexWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CloudexWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B00000000000000000000021 /* CloudexNative.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = CloudexNative.entitlements; sourceTree = "<group>"; };
+		B60000000000000000000006 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		B60000000000000000000007 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -177,6 +181,7 @@
 				B0000000000000000000000E /* CodePreviewView.swift */,
 				B00000000000000000000010 /* CloudexNotificationIcon.png */,
 				B0000000000000000000000A /* Info.plist */,
+				B60000000000000000000006 /* PrivacyInfo.xcprivacy */,
 				B00000000000000000000011 /* en.lproj/Localizable.strings */,
 				B00000000000000000000012 /* zh-Hant.lproj/Localizable.strings */,
 				B00000000000000000000013 /* ja.lproj/Localizable.strings */,
@@ -198,7 +203,7 @@
 			sourceTree = "<group>";
 		};
 		C00000000000000000000004 /* CloudexShare */ = {isa = PBXGroup; children = (B00000000000000000000019 /* ShareViewController.swift */, B0000000000000000000001A /* Info.plist */, B0000000000000000000001B /* CloudexShare.entitlements */, ); path = CloudexShare; sourceTree = "<group>"; };
-		C00000000000000000000005 /* CloudexWidget */ = {isa = PBXGroup; children = (B0000000000000000000001D /* CloudexCurrentTaskWidget.swift */, B0000000000000000000001E /* Info.plist */, B0000000000000000000001F /* CloudexWidget.entitlements */, ); path = CloudexWidget; sourceTree = "<group>"; };
+		C00000000000000000000005 /* CloudexWidget */ = {isa = PBXGroup; children = (B0000000000000000000001D /* CloudexCurrentTaskWidget.swift */, B0000000000000000000001E /* Info.plist */, B60000000000000000000007 /* PrivacyInfo.xcprivacy */, B0000000000000000000001F /* CloudexWidget.entitlements */, ); path = CloudexWidget; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -282,6 +287,7 @@
 			A00000000000000000000029 /* ja.lproj/Localizable.strings in Share Resources */,
 		); runOnlyForDeploymentPostprocessing = 0; };
 		D0000000000000000000000A /* Widget Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (
+			A60000000000000000000007 /* PrivacyInfo.xcprivacy in Widget Resources */,
 			A00000000000000000000024 /* en.lproj/Localizable.strings in Widget Resources */,
 			A00000000000000000000025 /* zh-Hant.lproj/Localizable.strings in Widget Resources */,
 			A00000000000000000000026 /* ja.lproj/Localizable.strings in Widget Resources */,
@@ -290,6 +296,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A60000000000000000000006 /* PrivacyInfo.xcprivacy in Resources */,
 				A0000000000000000000000E /* Cloudex.icon in Resources */,
 				A0000000000000000000000F /* CloudexNotificationIcon.png in Resources */,
 				A00000000000000000000010 /* en.lproj/Localizable.strings in Resources */,
