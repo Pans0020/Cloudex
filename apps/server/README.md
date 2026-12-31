@@ -42,6 +42,8 @@ npm run cli -- stop
 
 `CLOUDEX_HISTORY_SOURCE=api-only` 改为通过 app-server 获取历史，控制通道建立后才对外服务。控制套接字默认 `~/.codex/app-server-control/app-server-control.sock`，可用 `CODEX_CONTROL_SOCKET` 覆盖。
 
+当 Codex 使用 `api-only` 时，`/projects`、全局 SSE 的 `ready` 和 `threads/changed` 会带上同一个随机值 `directoryScope`。这个值在控制器重新启动、上游控制连接中断或账号更新时改变，不包含账号或会话信息。客户端应丢弃旧范围的在途响应，只恢复范围匹配的目录缓存。账号更新会先发布 `account-reset` 空目录，再重新获取可见会话。默认的 `cli-local` 目录以电脑上的历史文件为准，不按 Codex 登录账号隔离。请将服务访问令牌交给有权读取这些文件的人。
+
 订阅只读历史不会接管已有会话。服务直接控制的回合可接收流式事件。其他进程独立持有的会话，在它们发布事件或写入文件后通过增量读取更新。桌面客户端未写出的内容、其他进程持有的审批以及对话写入权无法通过文件同步转移。
 
 macOS 可选桥接使用本机回环地址，默认端口 8891。先从仓库根目录运行 `node apps/server/bin/connect-desktop.js --check`。退出码 0 表示初始化成功并检测到桌面连接，2 表示仅桥接初始化成功，1 表示检查失败。只有确定桌面任务已结束后才使用 `--restart` 或 `--rollback`，这两项会请求退出并重新打开桌面 App。保持桥接令牌私密。
@@ -124,6 +126,8 @@ Codex 主会话的重命名和恢复分别由 `threadRename` 和 `threadUnarchiv
 单会话重连使用 `Last-Event-ID`。按 `replay-start` 和 `replay-complete` 确认重放边界。收到 `history/changed` 或 `resetRequired` 时重读历史。重放在内存中按会话保留，单会话最多 250 条或 2 MiB。代理应关闭 SSE 缓冲并保持长连接。
 
 工具生成的图片使用独立的 `imageArtifact` 记录，ID 通常为原工具 ID 加 `-images`。历史页与事件流使用同一标识。收到 `item/removed` 时同步清除对应记录和本地缓存。若原记录和图片分别收到移除事件，等带事件 ID 的通知到达后再推进重放游标。服务端保留的移除信息受内存窗口限制，重启后以源历史的展示状态为准。移除展示记录不会删除原文件。
+
+分支可能继承未打开过的父会话。远端按当前账号逐层核对来源，包括已归档的中间会话。来源暂时无法确认时，先屏蔽与撤回记录相符的回合和消息，包括独立的图片记录。来源确认后，下次读取可以显示误碰同一组标识的无关记录。
 
 支持 `streamLeaseIds` 时，每条手机订阅生成独立 UUID，在流地址添加 `lease=1&leaseId=<uuid>`，20 秒内周期性请求 `POST /threads/:id/lease?leaseId=<uuid>` 续租。旧客户端省略 ID 时仅共用旧式租期。普通无租期订阅无需续租。
 

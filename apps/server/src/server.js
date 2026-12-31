@@ -86,6 +86,12 @@ let syncInterval = null;
 let stopWatchingSessions = null;
 let archiveRevision = 0;
 let accountRevision = 0;
+// The remote directory belongs to a single upstream session. An opaque
+// generation also lets a returning phone detect a missed account event.
+let remoteDirectoryScope = crypto.randomUUID();
+function directoryScope() {
+  return config.historySource !== "cli-local" && hasCodexProvider() ? remoteDirectoryScope : undefined;
+}
 const unsupportedThreadMethods = new Set();
 const metadataThreadId = /^[a-zA-Z0-9_.:-]{1,200}$/;
 let historyChangeTimer = null;
@@ -890,6 +896,10 @@ function publish(message) {
     setDirectory([]);
     threadProviders.clear();
     invalidateThreadList();
+    if (directoryScope()) {
+      remoteDirectoryScope = crypto.randomUUID();
+      broadcastGlobal("threads/changed", { reason: "account-reset", ...snapshotFromThreads([]) });
+    }
     scheduleThreadSync("account-changed", 0);
   }
   const activity = message.params?.item;
@@ -1013,13 +1023,17 @@ function resolveServerRequest(id, params = {}) {
   return recorded;
 }
 
-client.on("ready", () => broadcastGlobal("readStates/changed", {}));
+client.on("ready", () => {
+  broadcastGlobal("readStates/changed", {});
+  if (directoryScope()) scheduleThreadSync("control-ready", 0);
+});
 
 client.on("disconnected", () => {
   pendingReadStates = null;
   accountRevision++;
   broadcastGlobal("readStates/changed", { reset: true });
   if (config.historySource !== "cli-local") {
+    remoteDirectoryScope = crypto.randomUUID();
     remoteForkParents.clear();
     eventHistory.clear();
     historyAccount++;
@@ -1957,6 +1971,7 @@ function snapshotFromThreads(threads) {
   const projects = projectsFromThreads(threads);
   return {
     generatedAt: Date.now(),
+    directoryScope: directoryScope(),
     projects,
     total: visibleThreadCount(projects),
   };
@@ -2548,9 +2563,11 @@ export async function handle(req, res, url) {
     return json(res, 200, { ...result, supported: true });
   }
   if (req.method === "GET" && url.pathname === "/api/projects") {
+    const scope = directoryScope();
     const threads = await listAllThreads(false);
+    if (scope !== directoryScope()) throw Object.assign(new Error("Directory changed"), { status: 409 });
     const projects = projectsFromThreads(threads);
-    return json(res, 200, { data: projects, total: visibleThreadCount(projects) });
+    return json(res, 200, { data: projects, total: visibleThreadCount(projects), directoryScope: scope });
   }
   if (req.method === "GET" && url.pathname === "/api/read-states") {
     return json(res, 200, { data: await readStateSnapshot() });
@@ -2580,7 +2597,7 @@ export async function handle(req, res, url) {
       "access-control-allow-origin": "*",
     });
     const cleanup = subscribeGlobal(res);
-    writeSse(res, "ready", { mode: "api-only" });
+    writeSse(res, "ready", { mode: "api-only", directoryScope: directoryScope() });
     if (latestProjectSnapshot) writeSse(res, "threads/changed", { reason: "replay", ...latestProjectSnapshot });
     for (const { approval } of pendingApprovals.values()) writeSse(res, "approval/requested", approval);
     for (const { input } of pendingInputs.values()) writeSse(res, "input/requested", input);

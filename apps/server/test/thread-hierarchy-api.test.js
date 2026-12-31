@@ -26,6 +26,69 @@ const main = { id: "main", cwd: "/fixture-project", status: { type: "idle" }, up
 const child = (id, status = { type: "notLoaded" }) => ({ id, cwd: "/different-child-cwd", parentThreadId: "main",
   source: { subAgent: { thread_spawn: { parent_thread_id: "main", depth: 1, agent_nickname: id } } }, status, updatedAt: 1 });
 
+test("remote directories change scope across an account reset, including a missed mobile event", async t => {
+  let peer;
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    assert.equal(method, "thread/list");
+    return { data: params.archived ? [] : [main] };
+  });
+  const frames = [];
+  async function open() {
+    const stream = new EventEmitter();
+    stream.writeHead = () => {};
+    stream.write = value => {
+      const [, name, payload] = value.match(/^event: (.+)\ndata: (.+)\n\n$/);
+      frames.push({ name, payload: JSON.parse(payload) });
+    };
+    await handle(req, stream, new URL("http://localhost/api/events?view=mobile"));
+    return stream;
+  }
+  const first = await get("/api/projects");
+  assert.match(first.directoryScope, /^[a-f0-9-]{36}$/);
+  const stream = await open();
+  try {
+    assert.equal(frames[0].name, "ready");
+    assert.equal(frames[0].payload.directoryScope, first.directoryScope);
+    const change = { method: "account/updated", params: { private: "never-disclose" } };
+    peer.emit("notification", change);
+    const reset = frames.find(frame => frame.name === "threads/changed" && frame.payload.reason === "account-reset");
+    assert.deepEqual(reset.payload.projects, []);
+    assert.equal(reset.payload.total, 0);
+    assert.notEqual(reset.payload.directoryScope, first.directoryScope);
+    assert.ok(!JSON.stringify(frames).includes("never-disclose"));
+    assert.equal((await get("/api/projects")).directoryScope, reset.payload.directoryScope);
+    stream.emit("close");
+    frames.length = 0;
+    peer.emit("notification", change);
+    const reopened = await open();
+    try {
+      const next = frames[0].payload.directoryScope;
+      assert.notEqual(next, reset.payload.directoryScope);
+      assert.equal((await get("/api/projects")).directoryScope, next);
+      peer.emit("disconnected");
+      assert.notEqual((await get("/api/projects")).directoryScope, next);
+    } finally { reopened.emit("close"); }
+  } finally { stream.emit("close"); }
+});
+
+test("a GET that began before a remote account change cannot publish a directory", async t => {
+  let changed = false;
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    assert.equal(method, "thread/list");
+    if (params.archived) return { data: [] };
+    if (!changed) {
+      changed = true;
+      this.emit("notification", { method: "account/updated", params: {} });
+      return { data: [main] };
+    }
+    return { data: [{ ...main, id: "new" }] };
+  });
+  await assert.rejects(get("/api/projects"), { status: 409 });
+  const fresh = await get("/api/projects");
+  assert.deepEqual(fresh.data.flatMap(group => group.threads.map(thread => thread.id)), ["new"]);
+});
+
 test("API lists explicitly fetch child source kinds, paginate, and retain archived children", async t => {
   const requests = [];
   const statuses = { done: "completed", failed: "failed", interrupted: "interrupted", archived: "completed" };

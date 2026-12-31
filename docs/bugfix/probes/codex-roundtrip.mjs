@@ -119,7 +119,27 @@ try {
     return json;
   }
   await until(async () => (await httpCall("health")).codexConnected, "initialize");
-  assert.equal((await httpCall("projects")).total, 0);
+  async function events(route) {
+    const stream = await fetch(base + "/api/" + route, { headers, signal: AbortSignal.timeout(15000) });
+    const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    async function nextEvent() {
+      while (!buffer.includes("\n\n")) {
+        const chunk = await reader.read();
+        assert.ok(!chunk.done);
+        buffer += chunk.value;
+      }
+      const pos = buffer.indexOf("\n\n");
+      const block = buffer.slice(0, pos);
+      buffer = buffer.slice(pos + 2);
+      return { name: block.match(/^event: (.+)$/m)?.[1], data: JSON.parse(block.match(/^data: (.+)$/m)?.[1] || "null") };
+    }
+    return { nextEvent, reader };
+  }
+  const empty = await httpCall("projects");
+  assert.equal(empty.total, 0);
+  if (mode === "api-only") assert.match(empty.directoryScope, /^[a-f0-9-]{36}$/);
+  else assert.equal(empty.directoryScope, undefined);
   const modes = await httpCall("collaboration-modes");
   console.log("Connected, modes", modes.data.map(m => m.mode));
   const settings = { model: "gpt-5.4", approvalPolicy: "never", sandbox: "read-only" };
@@ -156,7 +176,16 @@ try {
   const unread = await until(receipt, "first durable read state");
   assert.deepEqual(unread.firstUnread, { type: "turn", turnId: first.turn.id });
   const mark = (operation, expectedRevision) => httpCall(thread + "/read-state", { operation, expectedRevision });
+  const global = await events("events?view=mobile");
+  const ready = await global.nextEvent();
+  assert.equal(ready.name, "ready");
+  assert.equal(ready.data.directoryScope, empty.directoryScope);
   const read = await mark("read", unread.revision);
+  let receiptEvent;
+  do { receiptEvent = await global.nextEvent(); } while (receiptEvent.name !== "readStates/changed");
+  assert.deepEqual(receiptEvent.data, {});
+  await global.reader.cancel();
+  console.log("Consistent directory scope and private read-state refresh signal OK");
   assert.equal(read.threadId, first.thread.id);
   assert.equal(read.readState.firstUnread, null);
   assert.deepEqual(await receipt(), read.readState);
@@ -168,20 +197,7 @@ try {
   await mark("read", manual.readState.revision);
   console.log("First unread turn, explicit read/unread and stale revision conflict OK");
   const initial = await httpCall(thread + "?view=compact&sync=1");
-  const stream = await fetch(base + "/api/" + thread + "/stream?view=mobile", { headers, signal: AbortSignal.timeout(15000) });
-  const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
-  async function nextEvent() {
-    while (!buffer.includes("\n\n")) {
-      const chunk = await reader.read();
-      assert.ok(!chunk.done);
-      buffer += chunk.value;
-    }
-    const pos = buffer.indexOf("\n\n");
-    const block = buffer.slice(0, pos);
-    buffer = buffer.slice(pos + 2);
-    return { name: block.match(/^event: (.+)$/m)?.[1], data: JSON.parse(block.match(/^data: (.+)$/m)?.[1] || "null") };
-  }
+  const { nextEvent, reader } = await events(thread + "/stream?view=mobile");
   while ((await nextEvent()).name !== "read-only") {}
   const goalPath = thread + "/goal";
   assert.ok((await httpCall("health")).threadGoal);
