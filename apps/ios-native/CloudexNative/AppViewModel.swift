@@ -399,6 +399,7 @@ final class AppViewModel: ObservableObject {
     private var activeTurnNotificationKeys: [String: String] = [:]
     private var sentTaskResultNotificationKeys = Set<String>()
     private var renderedMessagesRebuildTask: Task<Void, Never>?
+    private var nextLiveRefresh = ContinuousClock.now
     private var eventReloadTask: Task<Void, Never>?
     private var nextEventRead: ContinuousClock.Instant?
     private var terminalReloadPending = false
@@ -982,8 +983,7 @@ final class AppViewModel: ObservableObject {
         renderedMessagesRebuildTask = nil
         if invalidateInFlight { renderEpoch += 1 }
         renderRequestID += 1
-        let previous = Dictionary(uniqueKeysWithValues: renderedMessages.map { ($0.id, $0) })
-        let next = buildMessages().map { reuseMarkdown($0, previous: previous[$0.id]) }
+        let next = reusingMarkdown(buildMessages(), from: renderedMessages)
         if !next.contains(where: needsMarkdown) {
             pendingRender = nil
             publishedRenderID = renderRequestID
@@ -1005,10 +1005,11 @@ final class AppViewModel: ObservableObject {
         renderPreparationTask = Task { [weak self] in
             while let self, let request = self.pendingRender {
                 self.pendingRender = nil
-                var prepared: [ChatMessage] = []
-                for message in request.messages {
+                var prepared = request.messages
+                for index in request.messages.indices {
                     guard !Task.isCancelled, self.renderEpoch == request.epoch else { break }
-                    prepared.append(await self.prepareMarkdown(message))
+                    let message = request.messages[index]
+                    if self.needsMarkdown(message) { prepared[index] = await self.prepareMarkdown(message) }
                 }
                 guard !Task.isCancelled else { return }
                 if self.renderEpoch == request.epoch && request.id > self.publishedRenderID {
@@ -1028,12 +1029,21 @@ final class AppViewModel: ObservableObject {
             } ?? false)
     }
 
-    private func reuseMarkdown(_ message: ChatMessage, previous: ChatMessage?) -> ChatMessage {
-        var result = message
-        if previous?.text == message.text && previous?.role == message.role { result.markdown = previous?.markdown }
-        if let items = message.processItems {
-            let previousItems = Dictionary((previous?.processItems ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-            result.processItems = items.map { reuseMarkdown($0, previous: previousItems[$0.id]) }
+    // A tool-heavy turn can contain thousands of commands but only a few
+    // Markdown rows. Only index rows with reusable output or nested items.
+    private func reusingMarkdown(_ rows: [ChatMessage], from previous: [ChatMessage]) -> [ChatMessage] {
+        var cache: [String: ChatMessage] = [:]
+        for row in previous where row.markdown != nil || row.processItems != nil { cache[row.id] = row }
+        guard !cache.isEmpty else { return rows }
+        var result = rows
+        for (index, row) in rows.enumerated() {
+            guard let prior = cache[row.id] else { continue }
+            if let rendered = prior.markdown, prior.role == row.role, prior.text == row.text {
+                result[index].markdown = rendered
+            }
+            if let children = row.processItems, let old = prior.processItems {
+                result[index].processItems = reusingMarkdown(children, from: old)
+            }
         }
         return result
     }
@@ -1060,11 +1070,14 @@ final class AppViewModel: ObservableObject {
             return
         }
         guard renderedMessagesRebuildTask == nil else { return }
+        // Let an idle stream publish on the next main-actor turn. Further
+        // deltas share a fixed deadline, so a busy stream cannot postpone it.
+        let deadline = nextLiveRefresh
         renderedMessagesRebuildTask = Task { [weak self] in
-            // Throttle, not debounce: continuous tokens must not postpone publication.
-            try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled else { return }
-            self?.rebuildRenderedMessages(invalidateInFlight: false)
+            if deadline > .now { try? await Task.sleep(until: deadline, clock: .continuous) }
+            guard !Task.isCancelled, let self else { return }
+            self.nextLiveRefresh = .now.advanced(by: .milliseconds(60))
+            self.rebuildRenderedMessages(invalidateInFlight: false)
         }
     }
 
@@ -1735,6 +1748,7 @@ final class AppViewModel: ObservableObject {
         lastTerminalTurnID = nil
         if !keepingRemovals { removedTurnsByItem.removeAll() }
         liveUsage = nil
+        nextLiveRefresh = .now
         liveMessages = []
         summaryPartIndices.removeAll()
         suppressedCompactionMessageIDs = []
@@ -2974,6 +2988,17 @@ final class AppViewModel: ObservableObject {
         let preparedProcess = await prepareMarkdown(process)
         precondition(preparedProcess.processItems?.first(where: { $0.id == "file" })?.markdown != nil,
                      "Links must remain rendered when the process entry is hidden")
+        do {
+            let changed = ChatMessage(id: "file", role: .assistant, text: "changed")
+            let differentRole = ChatMessage(id: "process", role: .user, text: "process")
+            var parent = process
+            parent.processItems = [changed]
+            let reused = reusingMarkdown([rows[0], process], from: [preparedProcess])
+            precondition(reused[1] == preparedProcess, "Unchanged nested Markdown was discarded after an insertion")
+            let updated = reusingMarkdown([parent], from: [preparedProcess])
+            precondition(updated[0].processItems?.first?.markdown == nil && needsMarkdown(changed))
+            precondition(reusingMarkdown([differentRole], from: [preparedProcess]).first?.markdown == nil)
+        }
         defaults.set(try! JSONEncoder().encode(all), forKey: ChatDetailPreferences.storageKey)
         precondition(ChatDetailPreferences.load(from: defaults) == all)
         let commentary = TurnItem(type: "agentMessage", id: "commentary", text: "progress", content: nil,
@@ -3384,11 +3409,18 @@ final class AppViewModel: ObservableObject {
         model.liveRunning = true
         var runningPublications = 0
         let runningObservation = model.$liveRunning.sink { _ in runningPublications += 1 }
+        let beforeBurst = model.renderRequestID
         for index in 0..<100 {
             nativeEvent("item/agentMessage/delta", ["itemId": "burst", "turnId": "burst-turn", "delta": "\(index),"])
         }
         runningObservation.cancel()
         precondition(runningPublications == 1, "Repeated tokens bypassed the render throttle through liveRunning")
+        precondition(model.renderRequestID == beforeBurst)
+        await model.renderedMessagesRebuildTask?.value
+        await model.renderPreparationTask?.value
+        let burst = model.renderedMessages.first { $0.id == "burst" }
+        precondition(model.renderRequestID == beforeBurst + 1 && model.publishedRenderID == model.renderRequestID)
+        precondition(burst?.text == (0..<100).map { "\($0)," }.joined() && burst?.markdown != nil)
         model.beginLiveMessage(id: "resume", turnID: "resume-turn", text: "Before")
         model.lastThreadEventID = 6
         model.handleThreadEvent(SSEEvent(id: nil, name: "replay-start", data: Data(#"{"resumed":true}"#.utf8)),
