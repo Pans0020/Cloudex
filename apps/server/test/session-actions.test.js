@@ -208,6 +208,23 @@ test("read states stop paging when older peers ignore ID filters or omit readSta
   assert.equal(rpc.mock.callCount(), 3);
 });
 
+test("a late archive notification restarts one read, dropping every stale marker", async t => {
+  await connectedPeer(t, [231, 232]);
+  const calls = [];
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    assert.equal(method, "thread/list");
+    calls.push([...params.includedThreadIds].sort());
+    if (calls.length === 1) await archiveCliThread(id(231));
+    if (calls.length !== 2) notifyHistoryChanged(path.join(home, "state", "archived-cli-threads.json"));
+    return { data: [row(231), row(232)], readStates: { [id(231)]: unreadStart, [id(232)]: calls.length === 2 ? seen : unreadStart } };
+  });
+  assert.deepEqual((await request("read-states")).data, { [id(232)]: seen });
+  assert.deepEqual(calls, [[id(231), id(232)], [id(232)]]);
+  // If the directory remains unstable, fail closed instead of retrying indefinitely.
+  assert.equal((await request("read-states", null, 409)).data, undefined);
+  assert.equal(calls.length, 4);
+});
+
 test("read states discard earlier pages if the account changes or the control socket closes", async t => {
   const peer = await connectedPeer(t, [213, 214]);
   let disconnect = false;

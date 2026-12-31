@@ -2272,9 +2272,9 @@ function checkReadStatePeer(revision, visibility) {
 // A separate, demand-driven query keeps offline history and the initial
 // directory independent of the control socket. Include only indexed IDs in
 // the intersection of Cloudex roots and this account's unarchived threads.
-async function directoryReadStates(revision, target, visibility = archiveRevision) {
+async function directoryReadStates(revision, { target, visibility = archiveRevision, refresh = false } = {}) {
   checkReadStatePeer(revision, visibility);
-  const roots = config.historySource === "cli-local" || !latestThreadHierarchy.length
+  const roots = refresh || config.historySource === "cli-local" || !latestThreadHierarchy.length
     ? await listAllThreads(false) : latestThreadHierarchy;
   checkReadStatePeer(revision, visibility);
   const ids = roots.filter(thread => (!target || thread.id === target) && indexedThreadID.test(thread.id)
@@ -2310,7 +2310,13 @@ async function directoryReadStates(revision, target, visibility = archiveRevisio
 // invalidate it on a receipt, archive, account change or disconnect.
 function readStateSnapshot() {
   if (pendingReadStates) return pendingReadStates;
-  const read = directoryReadStates(accountRevision).finally(() => {
+  const revision = accountRevision, visibility = archiveRevision;
+  const read = directoryReadStates(revision).catch(error => {
+    // An archive can be observed both at commit time and later by the file
+    // watcher. Restart a GET once, never an edit or a read across accounts.
+    if (error.status !== 409 || revision !== accountRevision || visibility === archiveRevision) throw error;
+    return directoryReadStates(revision, { refresh: true });
+  }).finally(() => {
     if (pendingReadStates === read) pendingReadStates = null;
   });
   pendingReadStates = read;
@@ -2322,7 +2328,7 @@ async function markThreadReadState(threadId, revision, { expectedRevision, opera
     throw Object.assign(new Error("Expected a read or unread operation and the observed revision"), { status: 422 });
   }
   const visibility = archiveRevision;
-  const current = (await directoryReadStates(revision, threadId, visibility))[threadId];
+  const current = (await directoryReadStates(revision, { target: threadId, visibility }))[threadId];
   checkReadStatePeer(revision, visibility);
   const conflict = () => Object.assign(new Error("Read state changed. Review the latest state before trying again."), { status: 409 });
   if (current?.revision !== expectedRevision) throw conflict();
