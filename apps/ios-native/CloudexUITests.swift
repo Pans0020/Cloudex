@@ -196,6 +196,71 @@ final class CloudexUITests: XCTestCase {
         XCTAssertEqual(input.value as? String, "parent draft stays here")
     }
 
+    private func selectSubagentFilter(_ status: String, label: String, in app: XCUIApplication) {
+        let filter = app.buttons["subagent-filter"]
+        XCTAssertTrue(filter.waitForExistence(timeout: 5))
+        filter.tap()
+        let option = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label CONTAINS %@",
+            "subagent-filter-" + status, label)).firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 5))
+        option.tap()
+        XCTAssertTrue(app.buttons["subagent-reset"].waitForExistence(timeout: 5))
+    }
+
+    func testSubagentSearchAndCompletedFilterOpenNestedReadOnlyHistory() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-subagents-fixture", "--ui-all-details", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["展开CV"].waitForExistence(timeout: 10))
+        app.buttons["展开CV"].tap()
+        conversationRow("布局回归 CV", in: app).tap()
+        let input = app.textViews["message-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("keep this parent draft")
+        app.buttons["subagent-summary"].tap()
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "subagent-row-"))
+        let research = app.buttons["subagent-row-ui-agent-research"]
+        let nested = app.buttons["subagent-row-ui-agent-nested"]
+        XCTAssertTrue(research.waitForExistence(timeout: 5))
+        XCTAssertFalse(nested.exists)
+
+        let field = app.descendants(matching: .any).matching(identifier: "subagent-search").firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("worker\n")
+        XCTAssertTrue(nested.waitForExistence(timeout: 5), "A role search must include grandchildren")
+        replaceText(field, with: "missing")
+        field.typeText("\n")
+        XCTAssertTrue(app.staticTexts["没有匹配的子智能体"].waitForExistence(timeout: 5))
+        XCTAssertEqual(rows.count, 0)
+        app.buttons["subagent-reset"].tap()
+        XCTAssertTrue(app.buttons["subagent-reset"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(research.waitForExistence(timeout: 5))
+        XCTAssertFalse(nested.exists)
+
+        selectSubagentFilter("completed", label: "已完成 · 2", in: app)
+        XCTAssertTrue(nested.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["subagent-row-ui-agent-review"].exists)
+        XCTAssertEqual(rows.count, 2)
+        let path = app.descendants(matching: .any).matching(identifier: "subagent-path-ui-agent-nested").firstMatch
+        XCTAssertTrue(path.waitForExistence(timeout: 5))
+        XCTAssertTrue(path.label.contains("探索"))
+        snapshot("subagents-filter-completed-path")
+        nested.tap()
+        let result = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "子智能体活动过程：资料整理")).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 8))
+        XCTAssertFalse(input.isHittable)
+        XCTAssertFalse(app.buttons["发送消息"].isHittable)
+        XCTAssertFalse(app.buttons["edit-message-ui-agent-nested-user"].isHittable)
+        let close = app.buttons.matching(identifier: "subagents-close").allElementsBoundByIndex.first { $0.isHittable }
+        try XCTUnwrap(close).tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertTrue(input.isHittable)
+        XCTAssertEqual(input.value as? String, "keep this parent draft")
+    }
+
     func testChatDetailSettingsPersistAndRestoreProcessContent() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -662,6 +727,48 @@ final class CloudexUITests: XCTestCase {
         agent.tap()
         let latest = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "再测一次切换网络")).firstMatch
         XCTAssertTrue(latest.waitForExistence(timeout: 5))
+    }
+
+    func testLiveSubagentFilterKeepsDetailThroughCompletionAndRestart() throws {
+        continueAfterFailure = false
+        previewFixture(["history": "reset"])
+        let app = XCUIApplication()
+        defer { app.terminate(); previewFixture(["history": "reset"]) }
+        app.launchArguments = ["--ui-live-history", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let parent = conversationRow("优化离线地图", in: app)
+        XCTAssertTrue(parent.waitForExistence(timeout: 10))
+        parent.tap()
+        let summary = app.buttons["subagent-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        summary.tap()
+        selectSubagentFilter("active", label: "运行中 · 1", in: app)
+        let id = "10000000-0000-4000-8000-000000000001"
+        let agent = app.buttons["subagent-row-" + id]
+        let status = app.staticTexts["subagent-status-" + id]
+        XCTAssertTrue(agent.waitForExistence(timeout: 5))
+        XCTAssertEqual(status.label, "运行中")
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "subagent-row-")).count, 1)
+        agent.tap()
+        let progress = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "正在模拟网络中断")).firstMatch
+        XCTAssertTrue(progress.waitForExistence(timeout: 6))
+        let result = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "只下载缺失的地图切片")).firstMatch
+        verifyLiveUpdate("complete", timeout: .seconds(3)) { result.exists && result.isHittable }
+        XCTAssertFalse(app.textViews["message-input"].isHittable)
+
+        // Navigate back inside the sheet, keeping the selected status filter.
+        let bar = app.navigationBars.containing(.button, identifier: "subagents-close")
+        let back = try XCTUnwrap(bar.buttons.allElementsBoundByIndex.filter(\.isHittable).min { $0.frame.minX < $1.frame.minX })
+        XCTAssertNotEqual(back.identifier, "subagents-close")
+        back.tap()
+        let empty = app.staticTexts["没有匹配的子智能体"]
+        XCTAssertTrue(empty.waitForExistence(timeout: 5))
+        XCTAssertFalse(agent.exists)
+        XCTAssertTrue(app.buttons["subagent-reset"].isHittable)
+        snapshot("subagents-filter-active-empty")
+        verifyLiveUpdate("restart", timeout: .seconds(3)) { agent.exists && agent.isHittable && status.label == "运行中" }
+        XCTAssertFalse(empty.exists)
+        XCTAssertTrue(app.buttons["subagent-reset"].isHittable)
     }
 
     func testLostQueueResponseCanRetryOrCancelWithoutDuplicateDelivery() {

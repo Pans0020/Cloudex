@@ -645,8 +645,10 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         }
         return isActive ? "active" : "unknown"
     }
-    var agentActivityTitle: String {
-        switch agentActivity {
+    static let activityOrder = ["active", "waiting", "pending", "completed", "failed", "interrupted", "closed", "unknown"]
+    var agentActivityTitle: String { Self.activityTitle(for: agentActivity) }
+    static func activityTitle(for status: String) -> String {
+        switch status {
         case "active": return cloudexLocalized("运行中")
         case "completed": return cloudexLocalized("已完成")
         case "failed": return cloudexLocalized("失败")
@@ -690,6 +692,53 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         AgentProvider(rawValue: provider ?? "") ?? .codex
     }
 
+}
+
+// Search only the selected conversation's metadata. A match never loads
+// the child transcript or promotes it into the main conversation list.
+struct SubagentDirectory {
+    enum Filter: Equatable {
+        case direct
+        case all
+        case status(String)
+    }
+
+    struct Entry: Identifiable {
+        let agent: CloudexThread
+        let path: String?
+        var id: String { agent.id }
+    }
+
+    let entries: [Entry]
+    let counts: [String: Int]
+
+    init(_ agents: [CloudexThread]) {
+        var rows = [Entry](), totals = [String: Int]()
+        var visited = Set<String>()
+        func append(_ list: [CloudexThread], path: String?) {
+            for agent in list where visited.insert(agent.id).inserted {
+                rows.append(Entry(agent: agent, path: path))
+                totals[agent.agentActivity, default: 0] += 1
+                if let children = agent.subagents, !children.isEmpty {
+                    append(children, path: path.map { $0 + " › " + agent.agentTitle } ?? agent.agentTitle)
+                }
+            }
+        }
+        append(agents, path: nil)
+        entries = rows
+        counts = totals
+    }
+
+    func results(_ filter: Filter, query: String) -> [Entry] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        return entries.filter { row in
+            let agent = row.agent
+            if case let .status(value) = filter, value != agent.agentActivity { return false }
+            if terms.isEmpty { return filter != .direct || row.path == nil }
+            let fields = [agent.agentNickname, agent.name, agent.agentRole, agent.agentPath, agent.preview, row.path]
+            return terms.allSatisfy { term in fields.contains { $0?.localizedStandardContains(term) == true } }
+        }
+    }
 }
 
 struct CloudexUsage: Codable, Equatable {

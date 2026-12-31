@@ -1621,8 +1621,7 @@ private struct SubagentSummary: View, Equatable {
     var body: some View {
         let all = agents.flatMap { [$0] + $0.descendants }
         let groups = Dictionary(grouping: all, by: \.agentActivity)
-        let order = ["active", "waiting", "pending", "completed", "failed", "interrupted", "closed", "unknown"]
-        let summary = order.compactMap { key -> String? in
+        let summary = CloudexThread.activityOrder.compactMap { key -> String? in
             guard let group = groups[key], let first = group.first else { return nil }
             return cloudexLocalized("%lld %@", Int64(group.count), first.agentActivityTitle)
         }.joined(separator: " · ")
@@ -1666,6 +1665,7 @@ private struct SubagentSummary: View, Equatable {
 
 private struct SubagentRow: View, Equatable {
     let agent: CloudexThread
+    let path: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -1690,6 +1690,15 @@ private struct SubagentRow: View, Equatable {
                 if let preview = agent.preview?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !preview.isEmpty && preview != agent.agentTitle {
                     Text(preview).font(.subheadline).foregroundStyle(CloudexTheme.secondary).lineLimit(2)
+                }
+                if let path {
+                    Label {
+                        Text(path).lineLimit(2).truncationMode(.head)
+                            .accessibilityIdentifier("subagent-path-\(agent.id)")
+                    } icon: {
+                        Image(systemName: "arrow.turn.down.right")
+                    }
+                    .font(.footnote).foregroundStyle(CloudexTheme.accent)
                 }
                 if agent.agentRole?.isEmpty == false || agent.subagents?.isEmpty == false {
                     HStack(spacing: 8) {
@@ -1729,52 +1738,152 @@ private struct SubagentDirectoryView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if parent.selectedSubagents.isEmpty {
-                    Text("暂无子智能体").foregroundStyle(.secondary)
-                } else {
-                    Section {
-                        SubagentSummary(agents: parent.selectedSubagents, isButton: false).equatable()
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                    }
-                    Section {
-                        ForEach(parent.selectedSubagents) { agent in
-                            NavigationLink {
-                                SubagentConversationView(thread: agent, parent: parent, onClose: { dismiss() })
-                            } label: {
-                                SubagentRow(agent: agent).equatable()
-                                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 46 }
-                            }
-                            .accessibilityIdentifier("subagent-row-\(agent.id)")
-                            .listRowBackground(CloudexTheme.surface)
+            SubagentBrowser(agents: parent.selectedSubagents)
+                .equatable()
+                .navigationTitle(cloudexLocalized("子智能体"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar(.visible, for: .navigationBar)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
-                    } header: {
-                        Text(cloudexLocalized("直属子智能体 · %lld", Int64(parent.selectedSubagents.count)))
-                            .font(.subheadline.weight(.medium)).foregroundStyle(CloudexTheme.secondary)
-                            .textCase(nil)
+                        .accessibilityLabel(cloudexLocalized("关闭"))
+                        .accessibilityIdentifier("subagents-close")
                     }
                 }
-            }
-            .listSectionSpacing(12)
-            .contentMargins(.top, 10, for: .scrollContent)
-            .scrollContentBackground(.hidden)
-            .background(CloudexTheme.homeCanvas)
-            .navigationTitle(cloudexLocalized("子智能体"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "xmark")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                // Finishing a task removes it from the active filter. Keep
+                // its detail open as long as it still belongs to this tree.
+                .navigationDestination(for: String.self) { id in
+                    if let child = parent.selectedSubagents.lazy.compactMap({ $0.descendant(withID: id) }).first {
+                        SubagentConversationView(thread: child, parent: parent, onClose: { dismiss() })
+                    } else {
+                        ContentUnavailableView("此子智能体已不在当前对话中", systemImage: "person.slash")
                     }
-                    .accessibilityLabel(cloudexLocalized("关闭"))
-                    .accessibilityIdentifier("subagents-close")
+                }
+        }
+    }
+}
+
+private struct SubagentBrowser: View, Equatable {
+    let agents: [CloudexThread]
+    @State private var query = ""
+    @State private var filter = SubagentDirectory.Filter.direct
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.agents == rhs.agents }
+
+    var body: some View {
+        let directory = SubagentDirectory(agents)
+        let rows = directory.results(filter, query: query)
+        let narrowed = filter != .direct || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        List {
+            if agents.isEmpty {
+                Text("暂无子智能体").foregroundStyle(.secondary)
+            } else {
+                Section {
+                    VStack(spacing: 8) {
+                        SubagentSummary(agents: agents, isButton: false).equatable()
+                        if directory.entries.count > 1 || narrowed {
+                            HStack(spacing: 10) {
+                                DirectorySearchField(text: $query, visible: true, identifier: "subagent-search",
+                                                     placeholder: "搜索各层子智能体")
+                                    .frame(minHeight: 44)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                filterMenu(directory)
+                            }
+                        }
+                    }
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                }
+                Section {
+                    if rows.isEmpty {
+                        ContentUnavailableView("没有匹配的子智能体", systemImage: "line.3.horizontal.decrease")
+                            .listRowBackground(Color.clear)
+                    }
+                    ForEach(rows) { row in
+                        NavigationLink(value: row.id) {
+                            SubagentRow(agent: row.agent, path: row.path).equatable()
+                                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + 46 }
+                        }
+                        .accessibilityIdentifier("subagent-row-\(row.id)")
+                        .listRowBackground(CloudexTheme.surface)
+                    }
+                } header: {
+                    HStack {
+                        Text(cloudexLocalized(narrowed ? "全部层级 · %lld" : "直属子智能体 · %lld", Int64(rows.count)))
+                            .foregroundStyle(CloudexTheme.secondary)
+                        Spacer(minLength: 6)
+                        if narrowed {
+                            Button {
+                                filter = .direct
+                                query = ""
+                            } label: {
+                                Label(resetTitle, systemImage: "xmark.circle.fill")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(CloudexTheme.accent)
+                            .accessibilityLabel(cloudexLocalized("清除筛选"))
+                            .accessibilityValue(resetTitle)
+                            .accessibilityIdentifier("subagent-reset")
+                        }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .textCase(nil)
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
+        .listSectionSpacing(12)
+        .contentMargins(.top, 10, for: .scrollContent)
+        .scrollContentBackground(.hidden)
+        .background(CloudexTheme.homeCanvas)
+    }
+
+    private var resetTitle: String {
+        if case let .status(key) = filter { return CloudexThread.activityTitle(for: key) }
+        return cloudexLocalized("清除筛选")
+    }
+
+    private func filterMenu(_ directory: SubagentDirectory) -> some View {
+        Menu {
+            Button {
+                query = ""
+                filter = .direct
+            } label: {
+                Label("仅看直属", systemImage: "person.2")
+            }
+            if directory.entries.count > agents.count || filter == .all {
+                Button { filter = .all } label: {
+                    Label("全部层级", systemImage: "arrow.triangle.branch")
+                }
+            }
+            Divider()
+            ForEach(CloudexThread.activityOrder, id: \.self) { key in
+                if let count = directory.counts[key] {
+                    Button { filter = .status(key) } label: {
+                        let title = CloudexThread.activityTitle(for: key) + " · \(count)"
+                        if filter == .status(key) { Label(title, systemImage: "checkmark") }
+                        else { Text(title) }
+                    }
+                    .accessibilityIdentifier("subagent-filter-\(key)")
+                }
+            }
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(filter == .direct ? CloudexTheme.accent : CloudexTheme.onAction)
+                .frame(width: 44, height: 44)
+                .background(filter == .direct ? CloudexTheme.surface : CloudexTheme.accent, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("subagent-filter")
+        .accessibilityLabel(cloudexLocalized("筛选子智能体"))
     }
 }
 
@@ -3765,13 +3874,15 @@ private struct ConversationDirectory: View {
 private struct DirectorySearchField: UIViewRepresentable {
     @Binding var text: String
     let visible: Bool
+    var identifier = "directory-search"
+    var placeholder = "在此对话中查找"
 
     func makeCoordinator() -> Coordinator { Coordinator($text) }
 
     func makeUIView(context: Context) -> UISearchTextField {
         let field = UISearchTextField()
-        field.accessibilityIdentifier = "directory-search"
-        field.placeholder = cloudexLocalized("在此对话中查找")
+        field.accessibilityIdentifier = identifier
+        field.placeholder = cloudexLocalized(placeholder)
         field.accessibilityLabel = field.placeholder
         field.font = .preferredFont(forTextStyle: .body)
         field.adjustsFontForContentSizeCategory = true

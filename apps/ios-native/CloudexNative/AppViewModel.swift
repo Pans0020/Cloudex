@@ -3055,6 +3055,12 @@ final class AppViewModel: ObservableObject {
         let hierarchy = try! JSONDecoder().decode(CloudexThread.self, from: Data(#"{"id":"parent","subagents":[{"id":"child","parentThreadId":"parent","agentNickname":"Worker","agentStatus":"interrupted","canAcceptDirectInput":false,"subagents":[{"id":"nested","parentThreadId":"child","agentStatus":"closed"}]}]}"#.utf8))
         precondition(hierarchy.descendants.count == 2 && hierarchy.descendant(withID: "nested")?.agentActivity == "closed")
         precondition(hierarchy.subagents?.first?.agentActivity == "interrupted", "Interrupted or closed agents must not be marked completed")
+        let directory = SubagentDirectory(hierarchy.subagents!)
+        precondition(directory.results(.direct, query: " ").map(\.id) == ["child"])
+        precondition(directory.results(.all, query: "").map(\.id) == ["child", "nested"])
+        precondition(directory.results(.status("closed"), query: "WORKER").first?.path == "Worker")
+        precondition(directory.results(.status("active"), query: "").isEmpty)
+        precondition(directory.counts == ["interrupted": 1, "closed": 1])
         let cachedProjects = [CloudexProject(id: "hierarchy", name: "Hierarchy", cwd: "/hierarchy", threads: [hierarchy], updatedAt: nil)]
         try! JSONEncoder().encode(cachedProjects).write(to: root.appendingPathComponent("projects-hierarchy-test.json"))
         precondition(cache.loadProjects(profileID: "hierarchy-test") == nil, "Legacy flat project snapshots must be refreshed on upgrade")
@@ -3810,7 +3816,7 @@ final class AppViewModel: ObservableObject {
         } else {
             selectedModelID = "gpt-6-sol"
         }
-        codexMode = .fullAccess
+        codexMode = .requestApproval
         isServerReachable = true
         let fixtureThreads = ["CV", "Calcu"].map { name in
             var root = CloudexThread(id: "ui-\(name)", name: "布局回归 \(name)", preview: "长文本与键盘布局",
