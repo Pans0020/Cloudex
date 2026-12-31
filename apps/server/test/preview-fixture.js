@@ -17,7 +17,28 @@ process.env.CLOUDEX_AGENT_PROVIDER = "codex";
 process.env.CLOUDEX_HISTORY_SOURCE = "cli-local";
 // Use the production GET handler and SSE publisher with an isolated peer.
 // This test process never starts a controller connection or calls a model.
+const { config } = await import("../src/config.js");
 const { CodexClient } = await import("../src/codex-client.js");
+let remoteAccount;
+async function switchAccount(name) {
+  if (name === "off") {
+    remoteAccount = undefined;
+    config.historySource = "cli-local";
+    readPeer?.emit("notification", { method: "account/updated", params: {} });
+    await updateReadFixture("off");
+    return;
+  }
+  if (!["east", "west"].includes(name)) return;
+  if (!remoteAccount) await updateReadFixture("reset");
+  config.historySource = "api-only";
+  const east = name === "east";
+  remoteAccount = {
+    id: east ? "12000000-0000-4000-8000-000000000001" : "12000000-0000-4000-8000-000000000002",
+    cwd: "/ui/City Atlas", source: "cli", status: { type: "idle" },
+    name: east ? "查看东侧步道" : "查看西侧步道", updatedAt: 100,
+  };
+  readPeer.emit("notification", { method: "account/updated", params: {} });
+}
 let goalPeer, goal = null, goalReads = 0;
 let readPeer, readState, readConflict, readWrites = 0, stateQueries = 0;
 CodexClient.prototype.listModels = async function() {
@@ -47,6 +68,18 @@ function publishReceipt(firstUnread) {
   readPeer.emit("notification", { method: "thread/readState/changed", params: { threadId: thread(5), readState } });
 }
 CodexClient.prototype.request = async function(method, params) {
+  if (remoteAccount && method === "thread/list") {
+    if (!params.currentAccountOnly || params.archived ||
+        (params.includedThreadIds && !params.includedThreadIds.includes(remoteAccount.id))) return { data: [] };
+    return { data: [remoteAccount], readStates: { [remoteAccount.id]: { revision: "seen", firstUnread: null } } };
+  }
+  if (remoteAccount && method === "thread/read") {
+    if (params.threadId !== remoteAccount.id) throw Object.assign(new Error("Not visible"), { status: 403 });
+    return { thread: { ...remoteAccount, turns: params.includeTurns ? [{ id: "walk", status: "completed", items: [
+      { type: "userMessage", id: "ask", content: [{ type: "text", text: "步道可以通行吗？" }] },
+      { type: "agentMessage", id: "answer", text: remoteAccount.name.slice(2) + "已开放。", phase: "final_answer" },
+    ] }] : [] } };
+  }
   if (readPeer && method === "thread/list" && params?.includedThreadIds?.includes(thread(5)) && params.currentAccountOnly) {
     stateQueries++;
     return { data: [{ id: thread(5), source: "cli", cwd: "/ui/City Atlas" }], readStates: { [thread(5)]: readState } };
@@ -233,6 +266,7 @@ const server = http.createServer(async (req, res) => {
       if (input.history) await updateHistory(input.history);
       if (input.goal) updateGoal(input.goal);
       if (input.readStates) await updateReadFixture(input.readStates);
+      if (input.account) await switchAccount(input.account);
       fault = input;
     }
     const snapshot = await queue.list("ui-CV");

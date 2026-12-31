@@ -385,6 +385,7 @@ final class AppViewModel: ObservableObject {
     private var threadReplayIsIncremental = false
     private var threadEventRevision = 0
     private var projectEventRevision = 0
+    private var directoryScope: UUID?
     private var approvalEventRevision = 0
     private var inputEventRevision = 0
     private var pendingRequestsGeneration: Int?
@@ -446,6 +447,7 @@ final class AppViewModel: ObservableObject {
             selectedAgentProvider = parent.selectedAgentProvider
             models = parent.models
             modelsLoaded = parent.modelsLoaded
+            directoryScope = parent.directoryScope
             projects = parent.projects
             chatDetails = parent.chatDetails
             isServerReachable = parent.isServerReachable
@@ -550,10 +552,12 @@ final class AppViewModel: ObservableObject {
     private func restoreProjectsIfNeeded() async {
         guard let profile = selectedServerProfileID, projects.isEmpty, taskSyncTime == nil else { return }
         let generation = connectionGeneration
+        let scope = directoryScope, revision = projectEventRevision
         let cache = conversationCache
-        let cached = await Task.detached(priority: .userInitiated) { cache.loadProjects(profileID: profile) }.value
+        let cached = await Task.detached(priority: .userInitiated) { cache.loadProjects(profileID: profile, scope: scope) }.value
         // An empty, freshly synced directory must also supersede a nonempty cached one.
         guard selectedServerProfileID == profile, generation == connectionGeneration,
+              scope == directoryScope, revision == projectEventRevision,
               taskSyncTime == nil, projects.isEmpty, let cached else { return }
         projects = cached
     }
@@ -2104,6 +2108,41 @@ final class AppViewModel: ObservableObject {
         conversationCache.saveProjects(old, profileID: current.id)
         await app.restoreProjectsIfNeeded()
         precondition(app.projects.isEmpty, "Late cached conversations returned after an online empty directory")
+
+        let remote = AppViewModel(conversationCache: conversationCache)
+        remote.serverProfiles = [current]
+        remote.bindProfile(current)
+        let first = UUID(), next = UUID()
+        func ready(_ scope: UUID) {
+            let payload = try! JSONEncoder().encode(["directoryScope": scope])
+            remote.handleGlobalEvent(SSEEvent(id: nil, name: "ready", data: payload))
+        }
+        conversationCache.saveProjects(old, profileID: current.id, scope: first)
+        precondition(conversationCache.loadProjects(profileID: current.id) == nil)
+        precondition(conversationCache.loadProjects(profileID: current.id, scope: next) == nil)
+        ready(first)
+        await remote.restoreProjectsIfNeeded()
+        precondition(remote.projects == old, "A confirmed directory could not use its matching cache")
+        remote.applyProjects(old)
+        let generation = remote.connectionGeneration, revision = remote.projectEventRevision
+        remote.readStates.setAvailable(true)
+        let menu = remote.readStates.menuGeneration
+        remote.handleGlobalEvent(SSEEvent(id: nil, name: "readStates/changed", data: Data(#"{"reset":true}"#.utf8)))
+        precondition(remote.readStates.menuGeneration != menu && remote.projectEventRevision != revision,
+                     "An old receipt menu or GET survived a reset")
+        ready(first)
+        precondition(remote.connectionGeneration == generation && remote.projects == old)
+        let selected = old[0].threads[0].id
+        remote.selectedThreadID = selected
+        remote.openConversationDraft(selected)
+        remote.draft = "pending in the first account"
+        ready(next)
+        precondition(remote.connectionGeneration != generation && remote.projects.isEmpty && remote.selectedThreadID == nil)
+        precondition(remote.draft.isEmpty && remote.selectedServerProfileID == current.id)
+        precondition(conversationCache.loadProjects(profileID: current.id, scope: next) == [])
+        remote.openConversationDraft(selected)
+        precondition(remote.draft == "pending in the first account", "Retiring a directory lost an unsent draft")
+        remote.draft = ""
     }
 
     private func checkNotificationRouting(page: ThreadDetail, profile: String) async {
@@ -4041,6 +4080,7 @@ final class AppViewModel: ObservableObject {
 
     func suspendForBackground() {
         isForeground = false
+        readStates.invalidate(reset: true)
         checkpointConversation()
         detailLoadGeneration += 1
         cancelDetailRead()
@@ -4066,6 +4106,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func resetProfileSession() {
+        directoryScope = nil
         overviewGeneration += 1
         serverOverviews.removeAll()
         taskSyncTime = nil
@@ -4325,7 +4366,10 @@ final class AppViewModel: ObservableObject {
             guard connectionCandidates.contains(available.serverURL) else { return }
             let recovered = markServerReachable(available.serverURL)
             // A newer SSE snapshot can arrive while this request is in flight.
-            if projectRevision == projectEventRevision { applyProjects(response.data) }
+            if projectRevision == projectEventRevision {
+                guard acceptDirectoryScope(response.directoryScope) else { return }
+                applyProjects(response.data)
+            }
             readStates.invalidate()
             status = cloudexLocalized("已连接 · %@ · %@", activeConnectionTitle,
                                       Date().formatted(date: .omitted, time: .standard))
@@ -4334,7 +4378,7 @@ final class AppViewModel: ObservableObject {
                 await loadThread(selectedThreadID, force: true)
             }
         } catch {
-            guard !Task.isCancelled, generation == connectionGeneration else { return }
+            guard !Task.isCancelled, generation == connectionGeneration, projectRevision == projectEventRevision else { return }
             networkWasUnavailable = true
             isServerReachable = false
             status = cloudexLocalized("连接失败：%@", error.localizedDescription)
@@ -6697,6 +6741,26 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    // An upstream account can change while the phone is asleep. The random
+    // directory scope is identical on HTTP and SSE, including a reconnect.
+    private func acceptDirectoryScope(_ scope: UUID?) -> Bool {
+        if directoryScope == scope { return true }
+        if directoryScope == nil, projects.isEmpty, taskSyncTime == nil, selectedThreadID == nil {
+            directoryScope = scope
+            return true
+        }
+        // Retire callbacks, open pages and menus together. Preserve drafts,
+        // pins and unsent messages using the existing profile switch path.
+        let profile = activeServerProfile
+        selectProfile(profile)
+        directoryScope = scope
+        if !isReadOnlyViewer, let profile {
+            conversationCache.saveProjects([], profileID: profile.id, scope: scope)
+            if started && isForeground { startSelectedProfileInBackground() }
+        }
+        return false
+    }
+
     private func applyProjects(_ value: [CloudexProject]) {
         let firstSnapshot = taskSyncTime == nil
         taskSyncTime = Date()
@@ -6714,7 +6778,7 @@ final class AppViewModel: ObservableObject {
             projects = value
         } else if !firstSnapshot { return }
         if !isReadOnlyViewer {
-            conversationCache.saveProjects(value, profileID: selectedServerProfileID ?? "default")
+            conversationCache.saveProjects(value, profileID: selectedServerProfileID ?? "default", scope: directoryScope)
         }
         if !isCreatingNew, let selectedProjectCWD, !value.contains(where: { $0.cwd == selectedProjectCWD }) {
             self.selectedProjectCWD = nil
@@ -6777,7 +6841,7 @@ final class AppViewModel: ObservableObject {
                 Task { @MainActor in
                     guard self?.connectionGeneration == generation else { return }
                     self?.status = cloudexLocalized("已连接 · 实时同步")
-                    self?.readStates.invalidate()
+                    self?.readStates.invalidate(reset: true)
                     if self?.isReadOnlyViewer != true { await self?.loadMessageQueue() }
                 }
             }
@@ -6790,6 +6854,7 @@ final class AppViewModel: ObservableObject {
             globalSSE.onDisconnect = { [weak self] message in
                 Task { @MainActor in
                     guard self?.connectionGeneration == generation else { return }
+                    self?.readStates.invalidate(reset: true)
                     self?.status = message.contains("401") ? cloudexLocalized("实时总线认证失败：请确认 Token") : cloudexLocalized("实时总线断开：%@", message)
                 }
             }
@@ -6846,9 +6911,20 @@ final class AppViewModel: ObservableObject {
     }
 
     private func handleGlobalEvent(_ event: SSEEvent) {
+        if event.name == "ready" {
+            struct Session: Decodable { var directoryScope: UUID? }
+            guard let session = try? JSONDecoder().decode(Session.self, from: event.data) else { return }
+            let first = directoryScope == nil && session.directoryScope != nil
+            if acceptDirectoryScope(session.directoryScope), first, !isReadOnlyViewer {
+                Task { [weak self] in await self?.restoreProjectsIfNeeded() }
+            }
+            return
+        }
         if event.name == "readStates/changed" {
             let value = try? JSONSerialization.jsonObject(with: event.data) as? [String: Bool]
-            readStates.invalidate(reset: value?["reset"] == true)
+            let reset = value?["reset"] == true
+            if reset { projectEventRevision += 1 }
+            readStates.invalidate(reset: reset)
             return
         }
         if isReadOnlyViewer && (event.name.hasPrefix("approval/") || event.name.hasPrefix("input/") || event.name == "queue/changed") { return }
@@ -6912,6 +6988,7 @@ final class AppViewModel: ObservableObject {
         }
         if event.name == "threads/changed",
            let snapshot = try? JSONDecoder().decode(ProjectSnapshot.self, from: event.data) {
+            guard acceptDirectoryScope(snapshot.directoryScope) else { return }
             if snapshot.reason != "replay" { projectEventRevision += 1 }
             applyProjects(snapshot.projects)
             if let selectedThreadID, selectedThreadNeedsRefresh { reloadAfterEvent(selectedThreadID) }

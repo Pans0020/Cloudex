@@ -24,12 +24,23 @@ final class LocalConversationCache: Sendable {
         try? FileManager.default.createDirectory(at: self.rootURL, withIntermediateDirectories: true)
     }
 
-    func loadProjects(profileID: String) -> [CloudexProject]? {
-        queue.sync { read([CloudexProject].self, from: projectsFileURL(profileID: profileID)) }
+    // A remote directory needs a matching scope from the controller before
+    // loading. Local history keeps its existing, offline-readable array format.
+    func loadProjects(profileID: String, scope: UUID? = nil) -> [CloudexProject]? {
+        queue.sync {
+            let url = projectsFileURL(profileID: profileID)
+            guard let scope else { return read([CloudexProject].self, from: url) }
+            guard let snapshot = read(ProjectSnapshot.self, from: url), snapshot.directoryScope == scope else { return nil }
+            return snapshot.projects
+        }
     }
 
-    func saveProjects(_ projects: [CloudexProject], profileID: String) {
-        queue.async { self.write(projects, to: self.projectsFileURL(profileID: profileID)) }
+    func saveProjects(_ projects: [CloudexProject], profileID: String, scope: UUID? = nil) {
+        queue.async {
+            let url = self.projectsFileURL(profileID: profileID)
+            if let scope { self.write(ProjectSnapshot(projects: projects, directoryScope: scope), to: url) }
+            else { self.write(projects, to: url) }
+        }
     }
 
     private func projectsFileURL(profileID: String) -> URL {

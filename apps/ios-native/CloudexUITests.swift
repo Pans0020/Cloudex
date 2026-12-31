@@ -302,6 +302,48 @@ final class CloudexUITests: XCTestCase {
         return value
     }
 
+    func testRemoteAccountChangeRetiresOldPagesAndKeepsDraftsOnResume() {
+        continueAfterFailure = false
+        previewFixture(["account": "east"])
+        let app = XCUIApplication()
+        defer { app.terminate(); previewFixture(["account": "off"]) }
+        app.launchArguments = ["--ui-live-history", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["CLOUDEX_TEST_PROFILE_ID"] = UUID().uuidString
+        app.launch()
+        let east = conversationRow("查看东侧步道", in: app)
+        let west = conversationRow("查看西侧步道", in: app)
+        let first = app.staticTexts["东侧步道已开放。"]
+        let second = app.staticTexts["西侧步道已开放。"]
+        let composer = app.textViews["message-input"]
+        XCTAssertTrue(east.waitForExistence(timeout: 10))
+        east.tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 6))
+        composer.tap()
+        composer.typeText("east draft")
+
+        // The same controller and phone profile now have a different directory.
+        previewFixture(["account": "west"])
+        XCTAssertTrue(west.waitForExistence(timeout: 8))
+        XCTAssertFalse(first.exists || east.exists)
+        west.tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 6))
+        XCTAssertNotEqual(composer.value as? String, "east draft")
+        composer.tap()
+        composer.typeText("west draft")
+
+        // Miss the upstream change entirely while the phone is asleep.
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5)
+                      || app.state == .runningBackgroundSuspended)
+        previewFixture(["account": "east"])
+        app.activate()
+        XCTAssertTrue(east.waitForExistence(timeout: 8))
+        XCTAssertFalse(west.exists || second.exists)
+        east.tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 6))
+        XCTAssertEqual(composer.value as? String, "east draft")
+    }
+
     func testWidgetLinkOpensVerifiedParentAndRejectsModifiedURL() {
         continueAfterFailure = false
         previewFixture(["history": "reset"])

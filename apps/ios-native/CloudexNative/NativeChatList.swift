@@ -72,7 +72,11 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         var pendingUpdate: NativeChatList?
         var adjusting = false
         var requestedOlder = false
-        var pendingTarget: String?
+        private enum ScrollTarget {
+            case latest
+            case message(String)
+        }
+        private var pendingTarget: ScrollTarget?
         var anchor: (id: String, distance: CGFloat)?
 
         init(_ parent: NativeChatList) { self.parent = parent }
@@ -176,7 +180,7 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
 
         func scroll(to id: String?) {
             anchor = nil
-            pendingTarget = id
+            pendingTarget = id.map(ScrollTarget.message) ?? .latest
             following = id == nil
             view?.setContentOffset(view?.contentOffset ?? .zero, animated: false)
             if let pendingUpdate { update(pendingUpdate) }
@@ -188,10 +192,13 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             guard let view, view.bounds.height > 0, view.bounds.width > 0,
                   !applying, pendingUpdate == nil, !adjusting, parent.ready, !ordered.isEmpty,
                   !view.isDragging, !view.isDecelerating else { return }
-            if #available(iOS 17.4, *), view.isScrollAnimating { return }
             adjusting = true
             defer { adjusting = false }
-            if let target = pendingTarget, let path = dataSource.indexPath(for: target) {
+            if case .latest? = pendingTarget {
+                pendingTarget = nil
+                following = true
+                anchor = nil
+            } else if case .message(let target)? = pendingTarget, let path = dataSource.indexPath(for: target) {
                 following = false
                 view.scrollToItem(at: path, at: .top, animated: false)
                 pendingTarget = nil
@@ -226,12 +233,7 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard positioned, !adjusting else { return }
-            if !scrollView.isDragging && !scrollView.isDecelerating {
-                // System paging (e.g. a hardware keyboard) need not start a pan.
-                guard #available(iOS 17.4, *), scrollView.isScrollAnimating else { return }
-                following = false
-            }
+            guard positioned, !adjusting, scrollView.isDragging || scrollView.isDecelerating else { return }
             anchor = nil
             reportLatestVisibility()
             if scrollView.contentOffset.y + scrollView.adjustedContentInset.top < 180,
@@ -245,7 +247,6 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             if !decelerate { finishGesture() }
         }
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { finishGesture() }
-        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) { finishGesture() }
         func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
             following = false
             anchor = nil
@@ -256,8 +257,11 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
 
         func finishGesture() {
             guard let view else { return }
-            following = pendingTarget == nil && view.nearBottom
-            anchor = following || pendingTarget != nil ? nil : visibleAnchor()
+            // An explicit jump can arrive while UIKit is still tracking a drag.
+            if pendingTarget == nil {
+                following = view.nearBottom
+                anchor = following ? nil : visibleAnchor()
+            }
             if let pendingUpdate { update(pendingUpdate) }
             else if pendingTarget != nil { settlePosition() }
             reportLatestVisibility()

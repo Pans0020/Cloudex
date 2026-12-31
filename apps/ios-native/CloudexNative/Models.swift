@@ -385,11 +385,13 @@ struct ServerOverview: Identifiable, Equatable {
 struct ProjectsResponse: Codable {
     let data: [CloudexProject]
     let total: Int?
+    var directoryScope: UUID? = nil
 }
 
 struct ProjectSnapshot: Codable {
     let projects: [CloudexProject]
     var reason: String? = nil
+    var directoryScope: UUID? = nil
 }
 
 struct ApprovalsResponse: Codable {

@@ -186,9 +186,10 @@ struct CloudexRootView: View {
             // Do not leave the keyboard attached while transitioning to a chat.
             searchFieldFocused = false
         }
-        .onChange(of: viewModel.selectedServerProfileID) { oldValue, newValue in
-            // The first profile binding can arrive alongside a cold-start notification route.
-            guard oldValue != nil, oldValue != newValue else { return }
+        .onChange(of: viewModel.directoryGeneration) { _, _ in
+            // A remote account change can retire the directory on the same host.
+            // The first profile binding does not advance the generation.
+            directoryAction = nil
             if viewModel.threadNavigationRequest == nil {
                 navigationPath = []
                 iPadSelectedThreadRoute = nil
@@ -239,10 +240,6 @@ struct CloudexRootView: View {
             if usesIPadLayout, let old, new == nil, iPadSelectedThreadRoute == old {
                 iPadSelectedThreadRoute = nil
             }
-        }
-        .onChange(of: viewModel.directoryGeneration) { _, _ in
-            directoryAction = nil
-            conversationFilter = nil
         }
         .onChange(of: viewModel.selectedAgentProvider) { _, _ in
             directoryAction = nil

@@ -20,6 +20,8 @@ const code = [
   "import Foundation", "func cloudexLocalized(_ key: String) -> String { key }",
   extract(models, "enum AgentProvider:", "struct HealthResponse:"),
   extract(models, "struct CloudexProject:", "struct ThreadDetail:"),
+  "extension CloudexThread {", extract(models, "    var isCodexMain:", "    var resumeCommand:"), "}",
+  extract(source("ThreadReadStates"), "struct ThreadReadState:", "@MainActor"),
   extract(sidebar, "private enum ConversationFilter:", "struct CloudexRootView:"),
   extract(sidebar, "private struct DirectoryConversation:", "private struct DirectoryAction:"),
   extract(sidebar, "    private func recentConversations(", "    private func recentHeading("),
@@ -63,15 +65,20 @@ func corpus(projects: Int, count: Int, ties: Bool) -> [CloudexProject] {
 }
 for _ in 0..<1000 {
     let all = corpus(projects: random(9),count: 25,ties: true)
-    let status = DirectoryActivity(projects: all,requests:[],draftIDs:nil)
+    let unseen = Set(all.flatMap(\.threads).enumerated().compactMap { $0.offset % 4 == 0 ? $0.element.id : nil })
+    let marker = ThreadReadState(revision: "r1", firstUnread: .init(type: .threadStart, turnId: nil))
+    var states = Dictionary(uniqueKeysWithValues: unseen.map { ($0, marker) })
+    states["not-in-directory"] = marker
+    let status = DirectoryActivity(projects: all, requests: [], draftIDs: nil, states: states)
+    precondition(status.unread == unseen && status.hasReadStates == !unseen.isEmpty)
     let sorted = sortedRecent(in: all,activity:status)
     precondition(recentConversations(in:all,activity:status,expanded:true).map(\.id) == sorted.map(\.id))
     precondition(recentConversations(in:all,activity:status,expanded:false).map(\.id) == sorted.prefix(3).map(\.id))
 }
-print("1000 corpora, including empty inputs, nil and tied times, mixed states: collapsed + expanded stable ordering passed")
+print("1000 corpora, including empty inputs, nil and tied times, unread and mixed states: collapsed + expanded stable ordering passed")
 for size in [50,500,5000] {
     let all = corpus(projects:10, count:size/10, ties:false)
-    let status = DirectoryActivity(projects:all,requests:[],draftIDs:nil)
+    let status = DirectoryActivity(projects: all, requests: [], draftIDs: nil, states: [:])
     let iterations = max(10, 10000 / size)
     var checksum = 0
     func time(_ action: () -> ArraySlice<DirectoryConversation>) -> Double {
