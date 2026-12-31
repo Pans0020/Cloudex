@@ -29,7 +29,7 @@ private final class ProbeProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let attempt = Self.state.record(request)
-        let stream = request.url?.host == "stream.invalid"
+        let stream = request.value(forHTTPHeaderField: "Accept") == "text/event-stream"
         let paused = request.url?.path == "/archive"
         let upload = request.url?.path == "/api/uploads/image"
         let fail = request.url?.host == "fail.invalid" || paused
@@ -90,6 +90,15 @@ private struct NetworkRecoveryCheck {
         precondition(requests.suffix(2).allSatisfy { $0.value(forHTTPHeaderField: header) == nil },
                      "Discovery was constrained to a stale directory")
         precondition(requests.map(\.timeoutInterval) == [15, 15, 45, 30, 30, 15, 15])
+
+        let discovered = APIClient(serverURL: server, token: "probe", profileID: "one").scoped(to: scope)
+        precondition(discovered.cacheScope == scoped.cacheScope && discovered.scoped(to: nil).cacheScope == legacy.cacheScope)
+        let _: ValueResponse = try await discovered.get("/api/approvals", timeout: 3)
+        let _: ValueResponse = try await discovered.get("/api/inputs", timeout: 3)
+        let prompts = ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests.suffix(2) }
+        precondition(prompts.map { $0.url?.path } == ["/api/approvals", "/api/inputs"])
+        precondition(prompts.allSatisfy { $0.value(forHTTPHeaderField: header) == scope.uuidString.lowercased()
+            && $0.value(forHTTPHeaderField: "Authorization") == "Bearer probe" && $0.timeoutInterval == 3 })
     }
 
     @MainActor static func main() async throws {
@@ -138,6 +147,17 @@ private struct NetworkRecoveryCheck {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ProbeProtocol.self]
         let stream = SSEClient(configuration: configuration)
+        let scope = UUID()
+        let api = APIClient(serverURL: "https://stream.invalid", token: "probe", directoryScope: scope)
+        let thread = try ThreadStreamLease(threadID: "one").request(using: api)
+        await checkStream(stream, request: thread, scope: scope)
+        let discovery = APIClient(serverURL: "https://global.invalid", token: "probe", directoryScope: scope)
+        await checkStream(stream, request: try discovery.eventStreamRequest("/api/events"), scope: nil)
+        SSEClient.checkReconnectIsolation()
+        print("Transport recovery passed: stalled/failed routes, loser cancellation, fresh GETs, single-attempt POST, scoped requests and files, ordered thread and discovery SSE resume")
+    }
+
+    @MainActor private static func checkStream(_ stream: SSEClient, request: URLRequest, scope: UUID?) async {
         var values: [String] = []
         var resolved = false
         let resumed = await withCheckedContinuation { continuation in
@@ -157,14 +177,16 @@ private struct NetworkRecoveryCheck {
                     }
                 }
             }
-            stream.start(url: URL(string: "http://stream.invalid/events")!, token: "")
+            stream.start(request)
         }
         stream.stop()
         precondition(resumed && values == ["1", "2"], "SSE EOF did not reconnect promptly and preserve event order")
-        let subscriptions = ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests.filter { $0.url?.host == "stream.invalid" } }
+        let subscriptions = ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests.filter { $0.url?.host == request.url?.host } }
         precondition(subscriptions.count == 2 && subscriptions[0].value(forHTTPHeaderField: "Last-Event-ID") == nil
             && subscriptions[1].value(forHTTPHeaderField: "Last-Event-ID") == "epoch:7", "SSE reconnect lost its cursor")
-        SSEClient.checkReconnectIsolation()
-        print("Transport recovery passed: stalled/failed routes, loser cancellation, fresh GETs, single-attempt POST, scoped routes and files, ordered SSE resume")
+        precondition(subscriptions.allSatisfy { $0.url == request.url
+            && $0.value(forHTTPHeaderField: "Authorization") == "Bearer probe"
+            && $0.value(forHTTPHeaderField: "X-Cloudex-Directory-Scope") == scope?.uuidString.lowercased() },
+            "SSE reconnect changed its lease, authorization or directory")
     }
 }

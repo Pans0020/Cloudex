@@ -44,7 +44,8 @@ final class CloudexRedirectPolicy: NSObject, URLSessionTaskDelegate {
 struct APIClient {
     let serverURL: String
     let token: String
-    let profileScope: String
+    private let profileID: String
+    var profileScope: String { "profile:" + profileID }
     let cacheScope: String
     private let directoryScope: UUID?
     private let session: URLSession
@@ -55,10 +56,16 @@ struct APIClient {
         self.token = token
         self.directoryScope = directoryScope
         // Never key cached files by a shared URL or include a credential in the key.
-        let profile = "profile:" + (profileID ?? UUID().uuidString)
-        profileScope = profile
+        let id = profileID ?? UUID().uuidString
+        self.profileID = id
+        let profile = "profile:" + id
         cacheScope = directoryScope.map { "directory:\($0.uuidString.lowercased())|\(profile)" } ?? profile
         self.session = session
+    }
+
+    func scoped(to scope: UUID?) -> APIClient {
+        if directoryScope == scope { return self }
+        return APIClient(serverURL: serverURL, token: token, profileID: profileID, directoryScope: scope, session: session)
     }
 
     private var normalizedBaseURL: String {
@@ -111,10 +118,17 @@ struct APIClient {
         if method == "GET" { request.cachePolicy = .reloadIgnoringLocalCacheData }
         if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         // Discovery must still work after the server switches directories.
-        let discovery = method == "GET" && (path == "/api/projects" || path == "/api/health")
+        let discovery = method == "GET" && (path == "/api/projects" || path == "/api/health" || path == "/api/events")
         if let directoryScope, !discovery {
             request.setValue(directoryScope.uuidString.lowercased(), forHTTPHeaderField: "X-Cloudex-Directory-Scope")
         }
+        return request
+    }
+
+    func eventStreamRequest(_ path: String, queryItems: [URLQueryItem] = []) throws -> URLRequest {
+        var request = try makeRequest(path, method: "GET", queryItems: queryItems)
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         return request
     }
 
@@ -225,8 +239,8 @@ struct ThreadStreamLease {
     private let id = UUID().uuidString
     private var queryItem: URLQueryItem { URLQueryItem(name: "leaseId", value: id) }
 
-    func url(using client: APIClient) throws -> URL {
-        try client.makeURL(path: client.threadPath(threadID, action: "stream"),
+    func request(using client: APIClient) throws -> URLRequest {
+        try client.eventStreamRequest(client.threadPath(threadID, action: "stream"),
             queryItems: [URLQueryItem(name: "lease", value: "1"), queryItem, URLQueryItem(name: "view", value: "mobile")])
     }
 
@@ -249,15 +263,20 @@ final class RouteHandoffFixture: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
-        let reply = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let scoped = ["Bearer cold-route", "Bearer fast-test"].contains(request.value(forHTTPHeaderField: "Authorization") ?? "")
+        let scope = request.value(forHTTPHeaderField: "X-Cloudex-Directory-Scope")
+        let mismatch = scoped && ["/api/inputs", "/api/approvals"].contains(url.path)
+            && scope != Self.directoryScope.uuidString.lowercased()
+        let reply = HTTPURLResponse(url: url, statusCode: mismatch ? 409 : 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
         let body: String
         switch url.path {
         case "/api/threads/route-thread":
             body = #"{"thread":{"id":"route-thread"},"turns":[],"syncToken":"home"}"#
+        case "/api/health":
+            body = #"{"ok":true,"pendingApprovalCount":1,"pendingInputCount":1}"#
         case "/api/projects":
-            let scope = request.value(forHTTPHeaderField: "Authorization") == "Bearer cold-route"
-                ? #""directoryScope":"\#(Self.directoryScope)","# : ""
+            let scope = scoped ? #""directoryScope":"\#(Self.directoryScope)","# : ""
             body = #"{\#(scope)"data":[{"id":"one","name":"First","cwd":"/sample","threads":[{"id":"route-thread","subagents":[{"id":"worker","parentThreadId":"route-thread"}]},{"id":"question-thread","subagents":[{"id":"helper","parentThreadId":"question-thread"}]}]}]}"#
         case "/api/inputs":
             body = #"{"data":[{"id":"question","method":"item/tool/requestUserInput","threadId":"helper"}]}"#

@@ -2063,9 +2063,10 @@ final class AppViewModel: ObservableObject {
         precondition(fallback?.url?.host == "alternate.invalid" && fallback?.value(forHTTPHeaderField: "Authorization") == "Bearer first-test")
         precondition(rejected && app.serverURL == next.tailscaleURL && app.authToken == next.token && app.draft.isEmpty,
                      "A stale route changed the new host, credentials or draft")
-        let transport = APIClient(serverURL: first.tailscaleURL, token: first.token, session: session)
+        let transport = APIClient(serverURL: first.tailscaleURL, token: first.token,
+                                  directoryScope: RouteHandoffFixture.directoryScope, session: session)
         let lease = ThreadStreamLease(threadID: "same/thread")
-        let stream = try! lease.url(using: transport)
+        let stream = try! lease.request(using: transport)
         await lease.renew(using: transport)
         let renewal = await requests.next()
         func leaseID(_ url: URL?) -> String? {
@@ -2073,10 +2074,13 @@ final class AppViewModel: ObservableObject {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
             return items?.first { $0.name == "leaseId" }?.value
         }
-        let second = try! ThreadStreamLease(threadID: lease.threadID).url(using: transport)
-        precondition(leaseID(stream).flatMap(UUID.init(uuidString:)) != nil && leaseID(stream) != leaseID(second))
+        let second = try! ThreadStreamLease(threadID: lease.threadID).request(using: transport)
+        precondition(leaseID(stream.url).flatMap(UUID.init(uuidString:)) != nil && leaseID(stream.url) != leaseID(second.url))
         precondition(renewal?.httpMethod == "POST" && renewal?.url?.lastPathComponent == "lease"
-            && leaseID(renewal?.url) == leaseID(stream) && stream.absoluteString.contains("same%2Fthread"))
+            && leaseID(renewal?.url) == leaseID(stream.url) && stream.url?.absoluteString.contains("same%2Fthread") == true)
+        let header = "X-Cloudex-Directory-Scope"
+        precondition(stream.value(forHTTPHeaderField: header) == RouteHandoffFixture.directoryScope.uuidString.lowercased()
+                     && renewal?.value(forHTTPHeaderField: header) == stream.value(forHTTPHeaderField: header))
         app.appendApprovalSystemMessage(approvalID: "unknown", threadID: nil, decision: .accept, requestedAt: nil)
         precondition(app.systemMessages.isEmpty, "An unattributed receipt appeared in a conversation")
         app.appendApprovalSystemMessage(approvalID: "old", threadID: "same", decision: .accept, requestedAt: nil)
@@ -2214,8 +2218,14 @@ final class AppViewModel: ObservableObject {
         cold.handleGlobalEvent(SSEEvent(id: nil, name: "ready", data: payload))
         precondition(cold.connectionGeneration == generation && cold.selectedThreadID == id)
         precondition(cold.serverURL == host.tailscaleURL)
+        await cold.refreshServerReachability()
+        precondition(cold.pendingApprovals.count == 1 && cold.pendingInputs.count == 1,
+                     "A health probe lost the verified directory when refreshing prompts")
         precondition(!cold.acceptDirectoryScope(UUID()))
         precondition(cold.connectionCandidates.first == host.tailscaleURL && cold.selectedThreadID == nil)
+        await cold.refreshServerReachability()
+        precondition(cold.pendingApprovals.isEmpty && cold.pendingInputs.isEmpty,
+                     "A stale controller populated the new directory's prompts")
     }
 
     private func checkPinIsolation() {
@@ -4590,8 +4600,9 @@ final class AppViewModel: ObservableObject {
         do {
             let (remote, projects): (APIClient, ProjectsResponse) = try await APIClient.getFirstAvailable(
                 "/api/projects", servers: servers, token: profile.token, session: session)
-            async let approvals: ApprovalsResponse? = try? remote.get("/api/approvals", timeout: 3)
-            async let inputs: InputsResponse? = try? remote.get("/api/inputs", timeout: 3)
+            let api = remote.scoped(to: projects.directoryScope)
+            async let approvals: ApprovalsResponse? = try? api.get("/api/approvals", timeout: 3)
+            async let inputs: InputsResponse? = try? api.get("/api/inputs", timeout: 3)
             let projectData = projects.data
             let reviewIDs = await approvals?.data.compactMap(\.threadId) ?? []
             let inputIDs = await inputs?.data.compactMap(\.threadId) ?? []
@@ -4652,19 +4663,21 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private func refreshPendingRequests(using api: APIClient, generation: Int) async {
-        guard !isReadOnlyViewer, generation == connectionGeneration, api.serverURL == serverURL,
+    private func refreshPendingRequests(using route: APIClient, generation: Int) async {
+        guard !isReadOnlyViewer, generation == connectionGeneration, route.serverURL == serverURL,
               pendingRequestsGeneration != generation else { return }
         pendingRequestsGeneration = generation
         defer { if pendingRequestsGeneration == generation { pendingRequestsGeneration = nil } }
         let approvalRevision = approvalEventRevision
         let inputRevision = inputEventRevision
+        let scope = directoryScope
+        let api = route.scoped(to: scope)
         async let approvals: ApprovalsResponse? = try? api.get("/api/approvals", timeout: 3)
         async let inputs: InputsResponse? = try? api.get("/api/inputs", timeout: 3)
-        if let response = await approvals, generation == connectionGeneration,
+        if let response = await approvals, generation == connectionGeneration, scope == directoryScope,
            api.serverURL == serverURL, approvalRevision == approvalEventRevision,
            pendingApprovals != response.data { pendingApprovals = response.data }
-        if let response = await inputs, generation == connectionGeneration,
+        if let response = await inputs, generation == connectionGeneration, scope == directoryScope,
            api.serverURL == serverURL, inputRevision == inputEventRevision,
            pendingInputs != response.data {
             pendingInputs = response.data
@@ -6936,7 +6949,7 @@ final class AppViewModel: ObservableObject {
         guard isForeground else { return }
         do {
             let generation = connectionGeneration
-            let url = try client.makeURL(path: "/api/events", queryItems: [URLQueryItem(name: "view", value: "mobile")])
+            let request = try client.eventStreamRequest("/api/events", queryItems: [URLQueryItem(name: "view", value: "mobile")])
             globalSSE.onOpen = { [weak self] in
                 Task { @MainActor in
                     guard self?.connectionGeneration == generation else { return }
@@ -6958,7 +6971,7 @@ final class AppViewModel: ObservableObject {
                     self?.status = message.contains("401") ? cloudexLocalized("实时总线认证失败：请确认 Token") : cloudexLocalized("实时总线断开：%@", message)
                 }
             }
-            globalSSE.start(url: url, token: authToken)
+            globalSSE.start(request)
         } catch {
             status = cloudexLocalized("实时总线启动失败：%@", error.localizedDescription)
         }
@@ -6978,7 +6991,7 @@ final class AppViewModel: ObservableObject {
             let generation = connectionGeneration
             let openGeneration = threadOpenGeneration
             let lease = ThreadStreamLease(threadID: threadID)
-            let url = try lease.url(using: client)
+            let request = try lease.request(using: client)
             threadLease = lease
             threadSSE.onEvent = { [weak self] event in
                 MainActor.assumeIsolated {
@@ -7004,7 +7017,7 @@ final class AppViewModel: ObservableObject {
                     self?.status = message.contains("401") ? cloudexLocalized("实时订阅认证失败：请确认 Token") : cloudexLocalized("实时连接断开：%@", message)
                 }
             }
-            threadSSE.start(url: url, token: authToken)
+            threadSSE.start(request)
         } catch {
             status = cloudexLocalized("实时订阅启动失败：%@", error.localizedDescription)
         }
