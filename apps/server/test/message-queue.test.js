@@ -291,7 +291,8 @@ test("a late receipt keeps its turn ID without reviving a quarantined item or br
   const snapshot = await restarted.list("a");
   assert.equal(snapshot.paused, true);
   assert.equal(snapshot.items[0].status, "unconfirmed");
-  assert.equal(snapshot.items[0].turnId, "received-late");
+  assert.equal(snapshot.items[0].turnId, null);
+  assert.equal(JSON.parse(await fs.readFile(f.options.file, "utf8")).threads.a.items[0].turnId, "received-late");
   assert.equal(notifications.length, 0);
   assert.equal(f.calls.length, 1);
 });
@@ -347,4 +348,68 @@ test("an explicitly uncertain send outranks a 409 writer conflict", async t => {
   await f.queue.tick();
   assert.equal((await f.queue.list("a")).items[0].status, "unconfirmed");
   await assert.rejects(f.queue.update("a", { action: "resume" }), /核对/);
+});
+
+test("private turn receipts survive restart but never reach snapshots, errors or a rebound queue", async t => {
+  let scope = "A";
+  const notifications = [];
+  const error = Object.assign(new Error("directory changed"), { status: 409, sendUnconfirmed: true });
+  const keys = Reflect.ownKeys(error);
+  const f = await fixture(t, () => {
+    scope = "B";
+    notifications.length = 0;
+    MessageQueue.retainReceipt(error, "private-turn");
+    throw error;
+  }, { scope: () => scope, changed: (_, value) => notifications.push(value) });
+  f.idle();
+  await f.queue.add("a", queued);
+  await f.queue.kick("a");
+  assert.deepEqual(Reflect.ownKeys(error), keys);
+  assert.equal(notifications.length, 0);
+  const original = JSON.parse(await fs.readFile(f.options.file, "utf8")).threads.a;
+  assert.equal(original.scope, "A");
+  assert.equal(original.items[0].status, "unconfirmed");
+  assert.equal(original.items[0].turnId, "private-turn");
+  const restarted = new MessageQueue(f.options);
+  const snapshot = await restarted.list("a");
+  assert.equal(snapshot.items[0].turnId, null);
+  assert.equal(snapshot.items[0].privateTurnId, undefined);
+  await assert.rejects(restarted.update("a", { action: "resume" }), /核对/);
+  await restarted.update("a", { action: "cancel", id: queued.id });
+  await restarted.update("a", { action: "resume" });
+  assert.equal(notifications.length, 1);
+  assert.doesNotMatch(JSON.stringify(notifications), /private-turn|privateTurnId/);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a rejected stale receipt cannot revive an item cancelled while the send was in flight", async t => {
+  let scope = "A";
+  const f = await fixture(t, async () => {
+    scope = "B";
+    await f.queue.update("a", { action: "cancel", id: queued.id });
+    const error = Object.assign(new Error("directory changed"), { status: 409, sendUnconfirmed: true });
+    MessageQueue.retainReceipt(error, "cancelled-turn");
+    throw error;
+  }, { scope: () => scope });
+  f.idle();
+  await f.queue.add("a", queued);
+  await f.queue.kick("a");
+  const item = JSON.parse(await fs.readFile(f.options.file, "utf8")).threads.a.items[0];
+  assert.equal(item.status, "cancelled");
+  assert.equal(item.turnId, null);
+});
+
+test("malformed or user-supplied IDs cannot become late turn receipts", async t => {
+  let scope = "A";
+  const f = await fixture(t, () => {
+    scope = "B";
+    const error = Object.assign(new Error("directory changed"), { status: 409, sendUnconfirmed: true, turnId: "forged" });
+    for (const id of [null, 123, "  ", "x".repeat(201)]) MessageQueue.retainReceipt(error, id);
+    throw error;
+  }, { scope: () => scope });
+  f.idle();
+  await f.queue.add("a", queued);
+  await f.queue.kick("a");
+  assert.equal((await f.queue.list("a")).items[0].status, "unconfirmed");
+  assert.equal(JSON.parse(await fs.readFile(f.options.file, "utf8")).threads.a.items[0].turnId, null);
 });

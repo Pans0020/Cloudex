@@ -623,9 +623,37 @@ test("a turn acknowledged after the directory changes is not replayed or returne
   const result = await request(route, payload, 409);
   assert.equal(result.sendUnconfirmed, true);
   assert.equal(result.turn, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /retired/);
   await request(route, payload, 409);
   assert.equal(paramsFor("turn/start", thread.id).length, 1);
   notify(thread.id, "turn/completed", { id: "retired", status: "completed" });
+});
+
+test("a queued turn acknowledged after an account switch retains its ID only in the old journal", async t => {
+  const thread = seed("private-ack", { cwd: "/example" });
+  const route = "/api/threads/" + thread.id + "/queue";
+  const scope = (await request("/api/projects")).directoryScope;
+  t.mock.method(rpc, "thread/list", () => ({ data: [thread] }));
+  t.mock.method(rpc, "turn/start", () => {
+    switchAccount();
+    return { turn: { id: "retired-private-turn", status: "completed" } };
+  }, { times: 1 });
+  await request(route, { id: "private-ack-1", message: "send once" }, 202, scope);
+  let saved;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    saved = JSON.parse(await fs.readFile(path.join(root, "message-queue.json"), "utf8")).threads[thread.id];
+    if (saved.items[0].status === "unconfirmed") break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(saved.scope, scope);
+  assert.equal(saved.items[0].status, "unconfirmed");
+  assert.equal(saved.items[0].turnId, "retired-private-turn");
+  const snapshot = await request(route);
+  assert.equal(snapshot.paused, true);
+  assert.equal(snapshot.items[0].turnId, null);
+  assert.doesNotMatch(JSON.stringify(snapshot), /retired-private-turn|privateTurnId/);
+  await request(route, { action: "resume" }, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 1);
 });
 
 test("after an account change, a detached queue requires a visible root and an explicit resume", async t => {

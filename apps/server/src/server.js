@@ -105,7 +105,11 @@ async function scopedWrite(method, params, scope) {
   const check = () => checkDirectoryScope(scope);
   check();
   const reply = await client.request(method, params, check);
-  checkDirectoryScope(scope, true);
+  try { checkDirectoryScope(scope, true); }
+  catch (error) {
+    if (method === "turn/start") MessageQueue.retainReceipt(error, (reply?.turn ?? reply)?.id);
+    throw error;
+  }
   return reply;
 }
 

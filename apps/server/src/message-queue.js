@@ -4,6 +4,8 @@ import path from "node:path";
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
 const terminal = new Set(["completed", "failed", "interrupted", "cancelled", "canceled"]);
 const directoryChanged = "目录已变化，请先核对原队列后继续或移除旧消息";
+// A receipt from the previous directory must never be part of a logged or serialized error.
+const lateReceipts = new WeakMap();
 const stripScope = body => {
   delete body?.scope;
   delete body?.directoryScope;
@@ -11,6 +13,9 @@ const stripScope = body => {
 
 // One journal per controller. Per-thread workers never dispatch two turns concurrently.
 export class MessageQueue {
+  static retainReceipt(error, turnId) {
+    if (typeof turnId === "string" && turnId.trim() && turnId.length <= 200) lateReceipts.set(error, turnId);
+  }
   constructor({ file, send, inspect, changed = () => {}, scope = () => undefined }) {
     this.file = file; this.send = send; this.inspect = inspect; this.changed = changed;
     this.scope = scope;
@@ -72,6 +77,10 @@ export class MessageQueue {
     const thread = this.copyThread(threadId, scope);
     // Project the safety pause without overwriting a deliberate user pause.
     if (thread.scope !== scope) thread.paused = true;
+    for (const item of thread.items) if (item.privateTurnId) {
+      item.turnId = null;
+      delete item.privateTurnId;
+    }
     delete thread.scope;
     return thread;
   }
@@ -176,12 +185,19 @@ export class MessageQueue {
         if (current.scope !== scope || !["dispatching", "unconfirmed"].includes(item?.status)) return false;
         item.turnId = turn.id;
         if (item.status === "dispatching") item.status = "running";
+        else item.privateTurnId = true;
       });
       if (scope === this.scope() && terminal.has(turn.status)) await this.finish(threadId, turn.id, turn.status);
     } catch (error) {
       await this.mutate(threadId, current => {
         const item = current.items.find(item => item.id === claimed.id);
-        if (current.scope !== scope || item?.status !== "dispatching") return false;
+        if (current.scope !== scope) return false;
+        if (item?.status === "unconfirmed" && lateReceipts.has(error)) {
+          item.turnId = lateReceipts.get(error);
+          item.privateTurnId = true;
+          return;
+        }
+        if (item?.status !== "dispatching") return false;
         // Transport errors can happen after Codex accepted the turn. Never retry them automatically.
         const rejected = error.sendUnconfirmed === false || error.error?.code != null
           || (error.status >= 400 && error.status < 500) || /active writer/i.test(error.message);
