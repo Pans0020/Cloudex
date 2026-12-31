@@ -148,8 +148,8 @@ private struct NetworkRecoveryCheck {
         configuration.protocolClasses = [ProbeProtocol.self]
         let stream = SSEClient(configuration: configuration)
         let scope = UUID()
-        let api = APIClient(serverURL: "https://stream.invalid", token: "probe", directoryScope: scope)
-        let thread = try ThreadStreamLease(threadID: "one").request(using: api)
+        let threadAPI = APIClient(serverURL: "https://stream.invalid", token: "probe", directoryScope: scope)
+        let thread = try ThreadStreamLease(threadID: "one").request(using: threadAPI)
         await checkStream(stream, request: thread, scope: scope)
         let discovery = APIClient(serverURL: "https://global.invalid", token: "probe", directoryScope: scope)
         await checkStream(stream, request: try discovery.eventStreamRequest("/api/events"), scope: nil)
