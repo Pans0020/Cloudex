@@ -1843,31 +1843,55 @@ final class CloudexUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "attachment-thumbnail").firstMatch.exists)
         snapshot("chat-attachment")
 
+        let screen = app.frame
+        let restingBottom = input.frame.maxY
+        let keyboard = app.keyboards.firstMatch
         input.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
         let longText = String(repeating: "Long input stays within five lines.\n", count: 12)
         input.typeText(longText)
         XCTAssertEqual(input.value as? String, longText)
         snapshot("chat-long-input-before-geometry-check")
         XCTAssertLessThan(input.frame.height, 170)
-        XCTAssertLessThanOrEqual(input.frame.maxY, app.keyboards.firstMatch.frame.minY + 2)
+        let keyboardBounds = keyboard.frame.intersection(screen)
+        if keyboardBounds.isEmpty {
+            XCTAssertEqual(input.frame.maxY, restingBottom, accuracy: 2)
+        } else {
+            XCTAssertLessThanOrEqual(input.frame.maxY, keyboardBounds.minY + 2)
+        }
         XCTAssertLessThan(attachment.frame.maxY, input.frame.minY + 2)
         XCTAssertLessThanOrEqual(app.collectionViews["chat-history"].frame.maxY, attachment.frame.minY)
         snapshot("chat-long-input-keyboard")
 
         let chat = app.collectionViews["chat-history"]
-        print("UI_GEOMETRY chat=\(chat.frame) input=\(input.frame) toolbar=\(attachment.frame) app=\(app.frame)")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2))
-            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95)))
+        print("UI_GEOMETRY chat=\(chat.frame) input=\(input.frame) toolbar=\(attachment.frame) app=\(screen) keyboard=\(keyboard.frame)")
+        let x = (chat.frame.midX - screen.minX) / screen.width
+        chat.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.95)))
         snapshot("chat-after-keyboard-drag")
-        let disappeared = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.keyboards.firstMatch)
-        XCTAssertEqual(XCTWaiter.wait(for: [disappeared], timeout: 5), .completed)
+        // iPad can keep a keyboard accessibility element entirely offscreen.
+        // Check its visible bounds and that the composer has reclaimed the space.
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (!keyboard.exists || keyboard.frame.intersection(screen).isEmpty)
+                && abs(input.frame.maxY - restingBottom) <= 2
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+        XCTAssertEqual(input.value as? String, longText)
         XCTAssertLessThan(input.frame.height, 170)
         snapshot("chat-long-input-dismissed")
         input.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertLessThanOrEqual(input.frame.maxY, app.keyboards.firstMatch.frame.minY + 2)
+        let refocused = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard keyboard.exists else { return false }
+            let reopened = keyboard.frame.intersection(screen)
+            if reopened.isEmpty { return keyboardBounds.isEmpty && abs(input.frame.maxY - restingBottom) <= 2 }
+            return input.frame.maxY <= reopened.minY + 2
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [refocused], timeout: 5), .completed)
         snapshot("chat-long-input-refocused")
+        input.typeText("7")
+        let edited = input.value as? String
+        XCTAssertEqual(edited?.count, longText.count + 1)
+        XCTAssertEqual(edited?.replacingOccurrences(of: "7", with: ""), longText)
     }
 
     private func snapshot(_ name: String) {
