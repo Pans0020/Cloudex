@@ -725,6 +725,54 @@ test("a queued prompt already claimed before a resume switches account never sta
   await request(route, { action: "resume" }, 409);
   assert.equal(paramsFor("turn/start", thread.id).length, 0);
 });
+test("a mixed-provider request cannot submit to a retired directory or reveal a late result", async t => {
+  const { config } = await import("../src/config.js");
+  const { QwenProvider } = await import("../src/qwen-provider.js");
+  const providers = config.providers;
+  t.after(() => { config.providers = providers; });
+  await request("/api/projects");
+  config.providers = ["codex", "qwen"];
+  const invoke = t.mock.method(QwenProvider.prototype, "startThread", async () => {
+    switchAccount();
+    return { thread: { id: "retired-provider" }, turn: { id: "retired-turn" } };
+  });
+  const payload = { prompt: "held", provider: "qwen", noProject: true, clientUserMessageId: "mixed-host-1" };
+  const body = Readable.from((async function* () {
+    yield "{";
+    switchAccount();
+    yield JSON.stringify(payload).slice(1);
+  })());
+  assert.equal((await request("/api/threads", body, 409)).thread, undefined);
+  assert.equal(invoke.mock.callCount(), 0);
+  const result = await request("/api/threads", payload, 409);
+  assert.equal(result.sendUnconfirmed, true);
+  assert.doesNotMatch(JSON.stringify(result), /retired-provider|retired-turn/);
+  await request("/api/threads", payload, 409);
+  assert.equal(invoke.mock.callCount(), 1);
+});
+
+test("archival during a queued writer resume cannot race a turn start", async t => {
+  const thread = seed("queued-archive", { cwd: "/example" });
+  const route = "/api/threads/" + thread.id + "/queue";
+  t.mock.method(rpc, "thread/list", () => ({ data: [thread] }));
+  t.mock.method(rpc, "thread/resume", () => {
+    peer.onMessage(JSON.stringify({ method: "thread/archived", params: { threadId: thread.id } }));
+    return { thread };
+  });
+  await request(route, { id: "archive-race", message: "held" }, 202);
+  let queue;
+  for (let i = 0; i < 100; i++) {
+    queue = await request(route);
+    if (queue.items[0].status === "blocked") break;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(paramsFor("thread/resume", thread.id).length, 1);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+  assert.equal(queue.items[0].body.message, "held");
+  assert.equal(queue.items[0].status, "blocked");
+  assert.equal(queue.paused, true);
+});
+
 test("a mismatched read or resume cannot authorize a write or a retry", async t => {
   for (const method of ["thread/read", "thread/resume"]) {
     const source = seed(method === "thread/read" ? "bad-read" : "bad-resume");

@@ -40,6 +40,7 @@ const execFile = promisify(execFileCallback);
 const subscribers = new Map();
 const unsubscribeTimers = new Map();
 const ownedRunningThreads = new Map();
+const archivingThreads = new Set();
 const pendingWrites = new Set();
 const recentWrites = new Set();
 const globalSubscribers = new Set();
@@ -65,7 +66,7 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const messageQueue = new MessageQueue({
   file: path.join(config.stateDir, "message-queue.json"),
   scope: directoryScope,
-  send: sendThreadMessage,
+  send: (threadId, data, scope) => sendThreadMessage(threadId, data, scope, true),
   inspect: async (threadId, turnId) => ({
     ...await readThreadDetail(threadId, { messagesOnly: true, limit: 1, around: turnId }),
     busy: ownedRunningThreads.has(threadId),
@@ -911,6 +912,7 @@ function publish(message) {
   if (message.method === "account/updated") {
     accountRevision++;
     broadcastGlobal("readStates/changed", { reset: true });
+    if (directoryScope()) markSubmittedWritesUnconfirmed();
     resetSubagentCache();
     clearIndexedHistory();
     clearForkHistory();
@@ -945,6 +947,10 @@ function publish(message) {
     }
   }
   const owned = ownedRunningThreads.get(threadId);
+  if (threadId && message.method === "thread/archived") {
+    if (owned && !owned.submitted) owned.archived = true;
+    void messageQueue.pauseForArchive(threadId).catch(error => console.warn("Queue:", error.message));
+  }
   if (threadId && message.method === "thread/status/changed" && ["idle", "systemError"].includes(message.params?.status?.type)) {
     resolveUnconfirmedWrite(threadId);
   }
@@ -1028,6 +1034,7 @@ client.on("notification", (message) => {
 // the command or persisting a fictitious decision. In-flight uploads recheck
 // the map entry before handing a response to the control socket.
 function retireRemotePrompts() {
+  if (directoryScope()) retireThreadStreams();
   for (const [kind, pending] of [["input", pendingInputs], ["approval", pendingApprovals]]) {
     for (const [id, request] of pending) {
       client.pendingServerRequests.delete(id);
@@ -1074,6 +1081,9 @@ client.on("disconnected", () => {
   accountRevision++;
   broadcastGlobal("readStates/changed", { reset: true });
   if (config.historySource !== "cli-local") {
+    // Discard open remote pages immediately, but do not send a reset loop
+    // while the proxy is retrying its initial handshake.
+    const published = latestThreadHierarchy.length || latestProjectSnapshot || subscribers.size;
     retireRemotePrompts();
     remoteDirectoryScope = crypto.randomUUID();
     remoteForkParents.clear();
@@ -1082,18 +1092,25 @@ client.on("disconnected", () => {
     setDirectory([]);
     threadProviders.clear();
     invalidateThreadList();
+    if (published && directoryScope()) {
+      broadcastGlobal("threads/changed", { reason: "control-disconnected", ...snapshotFromThreads([]) });
+    }
   }
   resetSubagentCache();
   unsupportedThreadMethods.clear();
-  for (const owned of ownedRunningThreads.values()) {
-    if (owned.submitted) owned.unconfirmed = true;
-  }
+  markSubmittedWritesUnconfirmed();
   for (const id of pendingInputs.keys()) resolveServerRequest(id);
   for (const id of pendingApprovals.keys()) resolveServerRequest(id);
 });
 
+function markSubmittedWritesUnconfirmed() {
+  for (const owned of ownedRunningThreads.values()) if (owned.submitted) owned.unconfirmed = true;
+}
+
 function resolveUnconfirmedWrite(threadId) {
-  if (!ownedRunningThreads.get(threadId)?.unconfirmed) return;
+  const owned = ownedRunningThreads.get(threadId);
+  if (!owned?.unconfirmed) return;
+  if (owned.turnId && client.getActiveTurn(threadId) === owned.turnId) client.clearActiveTurn(threadId);
   ownedRunningThreads.delete(threadId);
   scheduleThreadUnsubscribe(threadId);
 }
@@ -1101,10 +1118,12 @@ function resolveUnconfirmedWrite(threadId) {
 export function scheduleThreadUnsubscribe(threadId, delay = 250) {
   if (!hasCodexProvider() || usesWindowsCliFallback() || ownedRunningThreads.has(threadId)) return;
   if (unsubscribeTimers.has(threadId)) clearTimeout(unsubscribeTimers.get(threadId));
+  const scope = directoryScope();
+  const shouldRelease = () => scope === directoryScope() && !ownedRunningThreads.has(threadId);
   const timer = setTimeout(() => {
     unsubscribeTimers.delete(threadId);
-    if (!ownedRunningThreads.has(threadId)) {
-      client.unsubscribeThread(threadId, () => !ownedRunningThreads.has(threadId)).catch((error) =>
+    if (shouldRelease()) {
+      client.unsubscribeThread(threadId, shouldRelease).catch((error) =>
         console.warn(`Cloudex unsubscribe failed: ${error.message}`));
     }
   }, delay);
@@ -1126,6 +1145,17 @@ export function renewThreadLease(threadId, delay, leaseId = null) {
   }
 }
 
+function retireThreadStreams() {
+  // Detach before closing sockets. A delayed close must never unsubscribe the
+  // same thread ID on the next connection. Global discovery stays connected.
+  for (const timer of unsubscribeTimers.values()) clearTimeout(timer);
+  unsubscribeTimers.clear();
+  for (const [threadId, streams] of subscribers) {
+    subscribers.delete(threadId);
+    for (const res of streams) res.cloudexExpire();
+  }
+}
+
 export function subscribe(threadId, res, leased = false, leaseId = null) {
   if (!subscribers.has(threadId)) subscribers.set(threadId, new Set());
   const streams = subscribers.get(threadId);
@@ -1136,18 +1166,24 @@ export function subscribe(threadId, res, leased = false, leaseId = null) {
     if (!streams.delete(res)) return;
     clearInterval(keepAlive);
     clearTimeout(timer);
-    if (!streams.size) {
+    delete res.cloudexLease;
+    if (!streams.size && subscribers.get(threadId) === streams) {
       subscribers.delete(threadId);
       scheduleThreadUnsubscribe(threadId);
     }
   };
   res.once("close", cleanup);
+  const expire = () => {
+    cleanup();
+    if (res.destroy) res.destroy();
+    else res.end?.();
+  };
+  res.cloudexExpire = expire;
   if (leased) {
     // A reconnect can finish opening before the old socket reports close.
     if (leaseId) for (const previous of streams) {
       if (previous.cloudexLease?.id === leaseId) previous.cloudexLease.expire();
     }
-    const expire = () => { cleanup(); res.destroy(); };
     const renew = (delay = 20000) => {
       clearTimeout(timer);
       timer = setTimeout(expire, delay);
@@ -1654,7 +1690,8 @@ async function readThreadDetail(threadId, options = {}) {
     const live = config.historySource === "cli-local"
       ? await client.request("thread/read", { threadId, includeTurns: false }).catch(() => null)
       : fullDetail;
-    if (ownedRunningThreads.get(threadId) === owned && ["idle", "systemError"].includes(live?.thread?.status?.type)) {
+    checkCurrent();
+    if (ownedRunningThreads.get(threadId) === owned && live?.thread?.id === threadId && ["idle", "systemError"].includes(live.thread.status?.type)) {
       resolveUnconfirmedWrite(threadId);
     }
   }
@@ -2243,6 +2280,26 @@ async function indexedMainThread(threadId, revision, archived = false) {
   return source;
 }
 
+// A readable rollout may have been archived by another device. Verify the
+// destination again when a paused queue resumes and before claiming a writer.
+async function verifyQueueDestination(threadId, scope, retry = true) {
+  checkDirectoryScope(scope);
+  const revision = accountRevision, visibility = archiveRevision;
+  const provider = await providerForThread(threadId, true);
+  const thread = provider !== "codex" ? (await cliProviders[provider].readThread(threadId)).thread
+    : scope ? await indexedMainThread(threadId, revision)
+    : (await readCliThreadById(threadId, { includeTurns: false, requireUnarchived: true })).thread;
+  checkDirectoryScope(scope);
+  assertWritableThread(thread, threadId);
+  // An unrelated rename also invalidates the directory. Only redo this read.
+  if (retry && visibility !== archiveRevision && revision === accountRevision) {
+    return verifyQueueDestination(threadId, scope, false);
+  }
+  if (thread.archiveScope || archivingThreads.has(threadId) || visibility !== archiveRevision) {
+    throw Object.assign(new Error("会话归档状态已变化，请刷新后再继续队列"), { status: 409 });
+  }
+}
+
 async function writeThreadMetadata(method, threadId, revision, fields) {
   if (!supportsThreadMethod(method)) throw Object.assign(new Error("Codex does not support " + method), { status: 501 });
   assertMainThread(await writableThread(threadId, { live: true }), threadId, revision);
@@ -2431,6 +2488,7 @@ async function startCodexTurn(threadId, input, settings, scope, resume = false) 
   try {
     const checkResume = thread => {
       checkDirectoryScope(scope);
+      if (owned.archived || archivingThreads.has(threadId)) throw Object.assign(new Error("会话已归档或正在归档"), { status: 409 });
       if (thread !== undefined) assertWritableThread(thread, threadId);
     };
     const resumed = resume ? await client.subscribeThread(threadId, checkResume) : null;
@@ -2530,16 +2588,19 @@ async function localTurnOptions(data, message) {
   };
 }
 
-async function submitCliTurn(provider, threadId, data, cwd) {
+async function submitCliTurn(provider, threadId, data, scope, cwd) {
   const { clientUserMessageId } = turnOptions(data);
   const options = {
     ...await localTurnOptions(data, threadId ? data.message : data.prompt),
     permissionMode: data.claudePermissionMode || "manual",
     onEvent: publish,
   };
-  return submitWrite(threadId, clientUserMessageId, () => threadId
+  checkDirectoryScope(scope);
+  const result = await submitWrite(threadId, clientUserMessageId, () => threadId
     ? cliProviders[provider].sendMessage(threadId, options)
     : cliProviders[provider].startThread({ ...options, cwd: cwd || config.defaultCwd }));
+  checkDirectoryScope(scope, true);
+  return result;
 }
 
 async function windowsTurnOptions(data, message) {
@@ -2552,7 +2613,7 @@ async function windowsTurnOptions(data, message) {
   };
 }
 
-async function sendThreadMessage(threadId, data, scope = directoryScope()) {
+async function sendThreadMessage(threadId, data, scope, queued = false) {
   checkDirectoryScope(scope);
   // Reject a repeated submission before resuming the writer, even if the
   // preceding turn is still active and its HTTP response has been lost.
@@ -2561,7 +2622,8 @@ async function sendThreadMessage(threadId, data, scope = directoryScope()) {
   if (data.collaborationMode && (provider !== "codex" || usesWindowsCliFallback())) {
     throw Object.assign(new Error("This provider does not support Codex collaboration modes"), { status: 422 });
   }
-  if (provider !== "codex") return submitCliTurn(provider, threadId, data);
+  if (queued) await verifyQueueDestination(threadId, scope);
+  if (provider !== "codex") return submitCliTurn(provider, threadId, data, scope);
   if (usesWindowsCliFallback()) {
     if (ownedRunningThreads.has(threadId)) throw Object.assign(new Error("此会话正在运行，请排队发送"), { status: 409 });
     // A second resume must not race the first process before its rollout exists.
@@ -2580,6 +2642,7 @@ async function sendThreadMessage(threadId, data, scope = directoryScope()) {
   const settings = { ...turnOptions(data), ...await collaborationFor(data) };
   const source = await writableThread(threadId, { live: true });
   if (source?.status?.type === "active") throw Object.assign(new Error("此会话正在运行，请使用引导或排队发送"), { status: 409 });
+  if (queued && (await messageQueue.list(threadId)).paused) throw Object.assign(new Error("队列已暂停"), { status: 409 });
   return startCodexTurn(threadId, input, settings, scope, true);
 }
 
@@ -2633,20 +2696,10 @@ export async function handle(req, res, url) {
   const queueMatch = url.pathname.match(/^\/api\/threads\/([^/]+)\/queue$/);
   if (queueMatch) {
     const threadId = decodeURIComponent(queueMatch[1]);
-    const revision = accountRevision;
     const queue = await messageQueue.list(threadId);
     // A detached rollout can still answer thread/read. Before disclosing
     // an old journal or letting it resume, verify current list membership.
-    if (messageQueue.requiresReview(threadId)) {
-      const provider = await providerForThread(threadId, true);
-      if (provider === "codex" && requestScope) {
-        assertWritableThread(await indexedMainThread(threadId, revision));
-      } else if (provider === "codex") {
-        assertWritableThread((await readCliThreadById(threadId, { includeTurns: false })).thread);
-      } else {
-        assertWritableThread((await cliProviders[provider].readThread(threadId)).thread);
-      }
-    }
+    if (messageQueue.requiresReview(threadId)) await verifyQueueDestination(threadId, requestScope);
     checkDirectoryScope(requestScope);
     if (req.method === "GET") return json(res, 200, queue);
     if (req.method === "POST") {
@@ -2654,6 +2707,7 @@ export async function handle(req, res, url) {
       checkDirectoryScope(requestScope);
       if (data.expectedTurnId != null) await resolveActiveTurn(threadId, data.expectedTurnId);
       else await writableThread(threadId);
+      if (data.action === "resume") await verifyQueueDestination(threadId, requestScope);
       if (data.action) return json(res, 200, await messageQueue.update(threadId, data, requestScope));
       if (usesWindowsCliFallback() || await providerForThread(threadId) !== "codex") await localTurnOptions(data, data.message);
       else await inputFrom(data);
@@ -2856,6 +2910,7 @@ export async function handle(req, res, url) {
     res.cloudexMobile = url.searchParams.get("view") === "mobile";
     const threadId = decodeURIComponent(streamMatch[1]);
     const provider = await providerForThread(threadId);
+    checkDirectoryScope(requestScope);
     let uncertainSource = false;
     if (provider === "codex" && config.historySource !== "cli-local") {
       const account = historyAccount;
@@ -2874,6 +2929,7 @@ export async function handle(req, res, url) {
       else uncertainSource = removedItems.size > 0 && eventHistory.has(threadId);
     }
     if (res.destroyed || res.writableEnded) return;
+    checkDirectoryScope(requestScope);
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
@@ -2914,7 +2970,7 @@ export async function handle(req, res, url) {
     let thread = null;
     let turn = null;
     if (provider !== "codex") {
-      ({ thread, turn } = await submitCliTurn(provider, null, data, cwd));
+      ({ thread, turn } = await submitCliTurn(provider, null, data, requestScope, cwd));
     } else if (usesWindowsCliFallback()) {
       const options = await windowsTurnOptions(data, data.prompt);
       const threadId = await submitWrite(null, turnOptions(data).clientUserMessageId,
@@ -3193,9 +3249,11 @@ export async function handle(req, res, url) {
         tree = [thread];
       }
       assertCanArchive(tree, await messageQueue.list(threadId), revision);
-      const paused = await messageQueue.update(threadId, { action: "pause" }, requestScope);
-      let result;
+      if (archivingThreads.has(threadId)) throw Object.assign(new Error("会话正在归档"), { status: 409 });
+      archivingThreads.add(threadId);
+      let result, paused;
       try {
+        paused = await messageQueue.update(threadId, { action: "pause" }, requestScope);
         assertCanArchive(tree, paused, revision);
         result = provider !== "codex" ? await cliProviders[provider].archiveThread(threadId)
           : config.historySource === "cli-local" ? await archiveCliThread(threadId)
@@ -3203,8 +3261,10 @@ export async function handle(req, res, url) {
       } catch (error) {
         // Never auto-resume on a failed or ambiguous archive. That could
         // dispatch pending prompts before the user reconciles the outcome.
-        error.queuePaused = true;
+        if (paused) error.queuePaused = true;
         throw error;
+      } finally {
+        archivingThreads.delete(threadId);
       }
       invalidateThreadList();
       scheduleThreadSync("thread-archived");

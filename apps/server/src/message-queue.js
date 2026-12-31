@@ -109,6 +109,13 @@ export class MessageQueue {
       thread.items.push({ id: data.id, body, status: "pending", createdAt: Date.now(), turnId: null, error: null });
     });
   }
+  pauseForArchive(threadId) {
+    const scope = this.scope();
+    return this.mutate(threadId, thread => {
+      if (thread.scope !== scope || scope !== this.scope() || thread.paused || !thread.items.length) return false;
+      thread.paused = true;
+    });
+  }
   async update(threadId, data, scope = this.scope()) {
     return this.write(threadId, scope, thread => {
       if (data.action === "pause") { thread.paused = true; return; }

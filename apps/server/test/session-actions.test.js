@@ -1036,6 +1036,136 @@ test("an older GET cannot authorize stale restoration or seed replay after an ar
   assert.ok(!second.body.includes(target.id));
 });
 
+test("a stale phone cannot resume a local queue while its rollout is archived", async t => {
+  const rpc = t.mock.method(CodexClient.prototype, "request", async () => { throw new Error("No resume or write"); });
+  await create(240);
+  await create(241, {}, archived);
+  const queue = route(240, "queue");
+  await request(queue, { action: "pause" });
+  await request(queue, { id: "archived-note", message: "still here" }, 202);
+  await request(route(240, "archive"), { archiveScope: "cloudex" });
+  const before = await request(queue);
+  await request(queue, { action: "resume" }, 409);
+  await request(route(241, "queue"), { action: "resume" }, 409);
+  assert.deepEqual(await request(queue), before);
+  assert.equal(before.items[0].body.message, "still here");
+  assert.equal(before.paused, true);
+  assert.equal(rpc.mock.callCount(), 0);
+});
+
+test("a remote archive blocks resume during the write and after it succeeds", { timeout: 4000 }, async t => {
+  config.historySource = "api-only";
+  const item = row(242, { status: { type: "idle" } });
+  const writes = [], archiving = Promise.withResolvers(), finish = Promise.withResolvers();
+  let hidden = false;
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    if (method === "thread/read") return { thread: item };
+    if (method === "thread/list") return { data: params.archived === hidden ? [item] : [] };
+    writes.push(method);
+    if (method === "thread/archive") {
+      archiving.resolve();
+      await finish.promise;
+      hidden = true;
+    }
+    return {};
+  });
+  const queue = route(242, "queue");
+  const archive = request(route(242, "archive"), { archiveScope: "codex" });
+  await archiving.promise;
+  try {
+    await request(queue, { action: "resume" }, 409);
+  } finally { finish.resolve(); await archive; }
+  await request(queue, { action: "resume" }, 409);
+  assert.deepEqual(writes, ["thread/archive"]);
+  assert.equal((await request(queue)).paused, true);
+});
+
+test("an external archive pauses the queue, even if an earlier task finishes afterwards", async t => {
+  config.historySource = "api-only";
+  const peer = await connectedPeer(t);
+  const item = row(243, { status: { type: "active" }, turns: [] });
+  const writes = [];
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    if (method === "thread/read") return { thread: item };
+    if (method === "thread/list") return { data: [] };
+    writes.push(method);
+    return {};
+  });
+  const queue = route(243, "queue");
+  await request(queue, { id: "archived-body", message: "retain" }, 202);
+  peer.emit("notification", { method: "thread/archived", params: { threadId: item.id } });
+  item.status = { type: "idle" };
+  peer.emit("notification", { method: "turn/completed", params: { threadId: item.id, turn: { id: "other", status: "completed" } } });
+  const paused = await request(queue);
+  assert.equal(paused.paused, true);
+  assert.equal(paused.items[0].status, "pending");
+  await request(queue, { action: "resume" }, 409);
+  assert.deepEqual(writes, []);
+});
+
+test("a claimed queue checks membership even if the remote archive notification was missed", async t => {
+  config.historySource = "api-only";
+  const item = row(244, { status: { type: "idle" }, turns: [] });
+  t.mock.method(CodexClient.prototype, "ensureConnected", async () => {});
+  const writes = [];
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    if (method === "thread/read") return { thread: item };
+    if (method === "thread/list") return { data: [] };
+    writes.push(method);
+    return {};
+  });
+  const queue = route(244, "queue");
+  await request(queue, { id: "unlisted-body", message: "retain" }, 202);
+  let result;
+  for (let i = 0; i < 100; i++) {
+    result = await request(queue);
+    if (result.paused || writes.length) break;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.deepEqual(writes, []);
+  assert.equal(result.paused, true);
+  assert.equal(result.items[0].body.message, "retain");
+  assert.equal(result.items[0].status, "blocked");
+});
+
+test("a lost completion across account updates releases only the matching turn after a live idle read", async t => {
+  config.historySource = "api-only";
+  const peer = await connectedPeer(t);
+  const item = row(245, { status: { type: "idle" }, turns: [] });
+  const turns = [];
+  t.mock.method(CodexClient.prototype, "ensureConnected", async () => {});
+  t.mock.method(CodexClient.prototype, "request", async (method, params) => {
+    if (method === "thread/read" || method === "thread/resume") return { thread: structuredClone(item) };
+    if (method === "turn/start") {
+      const turn = { id: "owned-" + turns.length, status: "inProgress" };
+      turns.push(turn);
+      peer.onMessage(JSON.stringify({ method: "turn/started", params: { threadId: item.id, turn } }));
+      return { turn };
+    }
+    if (method === "thread/list") return { data: [item] };
+    assert.equal(method, "thread/unsubscribe");
+    return {};
+  });
+  const send = route(245, "message");
+  await request(send, { message: "first" }, 202);
+  const reset = () => peer.emit("notification", { method: "account/updated", params: {} });
+  reset(); reset();
+  item.status = { type: "active" };
+  await request("threads/" + item.id);
+  await request(send, { message: "still running" }, 409);
+  item.status = { type: "idle" };
+  await request("threads/" + item.id);
+  assert.equal(peer.getActiveTurn(item.id), undefined);
+  await request(send, { message: "second" }, 202);
+  reset();
+  peer.setActiveTurn(item.id, "external");
+  await request("threads/" + item.id);
+  assert.equal(peer.getActiveTurn(item.id), "external");
+  await request(send, { message: "replacement must survive" }, 409);
+  assert.equal(turns.length, 2);
+  peer.onMessage(JSON.stringify({ method: "thread/closed", params: { threadId: item.id } }));
+});
+
 test("Windows without a control socket can restore only a local archive and never launches Codex", async t => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   let peer;

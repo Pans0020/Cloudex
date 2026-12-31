@@ -21,10 +21,12 @@ CodexClient.prototype.request = async function(method, params = {}) {
   transport = this; calls.push({ method, params });
   if (method === "collaborationMode/list") return { data: [{ name: "Plan", mode: "plan", model: null }, { name: "Default", mode: "default", model: null }] };
   if (["thread/start", "thread/fork"].includes(method)) {
-    const thread = { id: `contract-${threads.size}`, cwd: root, status: { type: "idle" }, turns: [] };
+    // A real project is visible to the queue. The private fixture files live under the excluded temp root.
+    const thread = { id: `contract-${threads.size}`, cwd: "/example", status: { type: "idle" }, turns: [] };
     threads.set(thread.id, thread); return { thread: structuredClone(thread) };
   }
-  if (method === "thread/list") return { data: [...threads.values()], nextCursor: null };
+  if (method === "thread/list") return { data: [...threads.values()].filter(row => !params.archived
+    && (!params.includedThreadIds || params.includedThreadIds.includes(row.id))), nextCursor: null };
   if (method === "thread/unsubscribe" || method === "thread/archive") return {};
   const thread = threads.get(params.threadId);
   if (!thread) throw Object.assign(new Error("thread not found"), { status: 404 });
@@ -85,7 +87,7 @@ test("mobile HTTP routes preserve Plan/default, queue files and permissions thro
   assert.equal((await request(`${route}/queue`, payload)).status, 202);
   assert.equal((await request(`${route}/queue`)).data.items.length, 1);
   assert.equal((await request(`${route}/message`, { message: "must not jump queue" })).status, 409);
-  await request(`${route}/queue`, { action: "resume" });
+  assert.equal((await request(`${route}/queue`, { action: "resume" })).status, 200);
   let snapshot;
   for (let i = 0; i < 100; i++) {
     snapshot = (await request(`${route}/queue`)).data;

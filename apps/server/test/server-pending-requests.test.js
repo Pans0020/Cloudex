@@ -42,6 +42,24 @@ async function events(during) {
   } finally { stream.emit("close"); }
 }
 
+async function openThread(t, path) {
+  const stream = Object.assign(new EventEmitter(), {
+    chunks: [], destroyed: false, closes: 0,
+    writeHead(status) { this.status = status; },
+    write(chunk) { this.chunks.push(chunk); },
+    end(chunk) { if (chunk) this.chunks.push(chunk); },
+    // Deliberately defer close until a replacement with the same lease has opened.
+    destroy() { this.destroyed = true; this.closes++; },
+  });
+  t.after(() => stream.emit("close"));
+  await handle({ method: "GET", headers }, stream, api("threads/" + path)).catch(error => errorResponse(stream, error));
+  return stream;
+}
+
+const delta = (peer, threadId, value) => peer.emit("notification", {
+  method: "item/agentMessage/delta", params: { threadId, turnId: "t", itemId: "m", delta: value },
+});
+
 async function fixture(t, source = "api-only") {
   let peer;
   const sent = [];
@@ -159,4 +177,79 @@ test("local prompts remain answerable across an account notification on the same
   reset();
   assert.deepEqual(await uploading, [200, 200]);
   assert.deepEqual(sent.map(row => row.id), [7, 8]);
+});
+
+for (const reason of ["account change", "disconnect"]) {
+  test(reason + " retires old thread streams and leases without detaching replacements or global events", async t => {
+    const { peer, reset } = await fixture(t);
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const unsubscribe = t.mock.method(peer, "unsubscribeThread", async () => {});
+    const lease = "leaseId=378423e6-a731-48ba-aeba-6e759a029011";
+    const path = "shared/stream?view=mobile&lease=1&" + lease;
+    (await openThread(t, "shared/stream")).emit("close");
+    t.mock.timers.tick(250);
+    // CodexClient may still be awaiting an earlier subscription before release.
+    const shouldRelease = unsubscribe.mock.calls[0].arguments[1];
+    assert.equal(shouldRelease(), true);
+    unsubscribe.mock.resetCalls();
+    (await openThread(t, "shared/stream")).emit("close"); // Pending release from the retiring directory.
+    const old = await openThread(t, path);
+    const passive = await openThread(t, "shared/stream");
+    const legacy = await openThread(t, "other/stream?lease=1");
+    delta(peer, "shared", "previous-event");
+    assert.match(old.chunks.join(""), /previous-event/);
+    const global = await events(() => {
+      if (reason === "disconnect") peer.emit("disconnected");
+      else reset();
+      peer.emit("ready");
+    });
+    assert.equal(global.match(/event: readStates\/changed/g)?.length, 2);
+    delta(peer, "shared", "next-account-event");
+    delta(peer, "other", "next-account-event");
+    for (const stream of [old, passive, legacy]) {
+      assert.doesNotMatch(stream.chunks.join(""), /next-account-event/);
+      assert.equal(stream.closes, 1);
+      assert.equal(stream.cloudexLease, undefined);
+    }
+    const next = await openThread(t, path);
+    assert.doesNotMatch(next.chunks.join(""), /previous-event/);
+    assert.equal(shouldRelease(), false);
+    old.emit("close");
+    passive.emit("close");
+    t.mock.timers.tick(15_000);
+    assert.equal((await request("threads/shared/lease?" + lease, {})).status, 200);
+    t.mock.timers.tick(6_000);
+    for (const stream of [old, passive, legacy]) {
+      assert.doesNotMatch(stream.chunks.join(""), /keep-alive/);
+      assert.equal(stream.closes, 1);
+    }
+    delta(peer, "shared", "live-after-old-close");
+    assert.match(next.chunks.join(""), /live-after-old-close/);
+    assert.equal(unsubscribe.mock.callCount(), 0);
+    t.mock.timers.tick(15_000);
+    assert.equal(next.closes, 1);
+    t.mock.timers.tick(250);
+    assert.equal(unsubscribe.mock.callCount(), 1);
+  });
+
+  test(reason + " while opening a stream rejects it before ready and replay", async t => {
+    const { peer, reset } = await fixture(t);
+    const opening = openThread(t, "opening/stream?view=mobile");
+    if (reason === "disconnect") peer.emit("disconnected");
+    else reset();
+    delta(peer, "opening", "new-account-event");
+    const stream = await opening;
+    assert.equal(stream.status, 409);
+    assert.doesNotMatch(stream.chunks.join(""), /event: ready|replay|new-account-event/);
+  });
+}
+
+test("local CLI history keeps its thread streams across account and control changes", async t => {
+  const { peer, reset } = await fixture(t, "cli-local");
+  const stream = await openThread(t, "local/stream?view=mobile&lease=1");
+  reset();
+  peer.emit("disconnected");
+  delta(peer, "local", "local-event");
+  assert.equal(stream.closes, 0);
+  assert.match(stream.chunks.join(""), /local-event/);
 });

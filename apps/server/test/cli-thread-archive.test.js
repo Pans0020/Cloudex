@@ -71,6 +71,8 @@ test("CLI archive round trips preserve the provider transcript and paused queue"
     const archived = (await request("threads?archived=true")).data.find(t => t.id === provider);
     assert.equal(archived.archiveScope, "cloudex");
     assert.equal(archived.provider, provider);
+    await request(route + "/queue", { action: "resume" }, 409);
+    assert.equal((await request(route + "/queue")).paused, true);
     const before = await stored(provider);
     const other = providers.find(name => name !== provider);
     const unrelated = await stored(other);

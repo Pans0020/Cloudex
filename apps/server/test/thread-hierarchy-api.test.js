@@ -67,7 +67,12 @@ test("remote directories change scope across an account reset, including a misse
       assert.notEqual(next, reset.payload.directoryScope);
       assert.equal((await get("/api/projects")).directoryScope, next);
       peer.emit("disconnected");
-      assert.notEqual((await get("/api/projects")).directoryScope, next);
+      const retired = frames.at(-1);
+      assert.equal(retired.name, "threads/changed");
+      assert.equal(retired.payload.reason, "control-disconnected");
+      assert.deepEqual(retired.payload.projects, []);
+      assert.notEqual(retired.payload.directoryScope, next);
+      assert.equal((await get("/api/projects")).directoryScope, retired.payload.directoryScope);
     } finally { reopened.emit("close"); }
   } finally { stream.emit("close"); }
 });

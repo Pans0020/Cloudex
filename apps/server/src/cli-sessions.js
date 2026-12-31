@@ -1382,6 +1382,15 @@ async function readSessionGroup(files, index, names, options, inventory) {
   return detail;
 }
 
+function isNativeArchive(group, index, id) {
+  const inArchive = file => {
+    const relative = path.relative(ARCHIVED_SESSION_DIR, file);
+    return relative && !relative.startsWith("..") && !path.isAbsolute(relative);
+  };
+  // An archived segment alone cannot hide an active continuation.
+  return group.every(inArchive) || group.some(inArchive) && index?.threads.get(id)?.archived;
+}
+
 export async function listCliThreads({ archived = false, fresh = false, includeSubagents = config.includeSubagents, includeArchivedSubagents = false } = {}) {
   if (archived || fresh) {
     // A new child or native restore can precede the matching file watch event.
@@ -1393,13 +1402,8 @@ export async function listCliThreads({ archived = false, fresh = false, includeS
   const files = await findSessionFiles();
   const groups = Map.groupBy(files, threadIdFromPath);
   const index = indexedSessions();
-  const inArchive = file => {
-    const relative = path.relative(ARCHIVED_SESSION_DIR, file);
-    return relative && !relative.startsWith("..") && !path.isAbsolute(relative);
-  };
   for (const [id, group] of groups) {
-    // An archived segment alone cannot hide an active continuation.
-    if (group.every(inArchive) || group.some(inArchive) && index?.threads.get(id)?.archived) {
+    if (isNativeArchive(group, index, id)) {
       archiveSet.add(id);
       nativeArchives.add(id);
     }
@@ -1602,6 +1606,9 @@ export async function readCliThreadById(threadId, options = {}) {
     throw error;
   }
   const index = indexedSessions(threadId, matches.map(segmentId));
+  if (options.requireUnarchived && (isNativeArchive(matches, index, threadId) || (await readArchiveSet()).has(threadId))) {
+    throw Object.assign(new Error("请先恢复已归档的会话，再继续队列"), { status: 409 });
+  }
   const inventory = sessionFileSnapshot;
   const result = await readSessionGroup(matches, index, await readSessionIndexNames(), { includeTurns: true, ...options }, inventory);
   if (!result) throw Object.assign(new Error("Internal Codex thread"), { status: 403 });
