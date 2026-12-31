@@ -11,10 +11,30 @@ final class ComposerDraft: ObservableObject {
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
+    // The restored content already lives in this draft. Keep only the original
+    // queue ID and the additions we can safely remove after an acknowledgement.
+    struct QueueReview: Codable {
+        let id: String
+        let prefixBytes: Int?
+        let addedPaths: [String]
+        var received = false
+    }
+
+    @Published private(set) var queueReview: QueueReview?
+
+    func setQueueReview(_ review: QueueReview?) {
+        guard let key else { return }
+        defaults.set(review.flatMap { try? JSONEncoder().encode($0) }, forKey: key + ".queueReview")
+        queueReview = review
+    }
+
     @Published var text = "" {
         didSet {
             guard let key, text != oldValue else { return }
             defaults.set(text.isEmpty ? nil : text, forKey: key)
+            if queueReview != nil && text.isEmpty && defaults.object(forKey: key + ".files") == nil {
+                setQueueReview(nil)
+            }
             if text.isEmpty != oldValue.isEmpty { presenceChanged.send() }
         }
     }
@@ -22,6 +42,7 @@ final class ComposerDraft: ObservableObject {
     func saveFiles(_ files: [RemoteFileEntry]) {
         guard let key else { return }
         defaults.set(files.isEmpty ? nil : try? JSONEncoder().encode(files), forKey: key + ".files")
+        if queueReview != nil && text.isEmpty && files.isEmpty { setQueueReview(nil) }
         presenceChanged.send()
     }
 
@@ -135,6 +156,8 @@ final class ComposerDraft: ObservableObject {
         unassigned = target == nil && next != nil
         key = next
         unresolved = next.map { savedSends(at: $0) } ?? []
+        queueReview = next.flatMap { defaults.data(forKey: $0 + ".queueReview") }
+            .flatMap { try? JSONDecoder().decode(QueueReview.self, from: $0) }
         if let next, let previous, move || claim {
             defaults.set(text.isEmpty ? nil : text, forKey: next)
             saveFiles(files)
@@ -145,6 +168,7 @@ final class ComposerDraft: ObservableObject {
         text = next.flatMap { defaults.string(forKey: $0) } ?? ""
         let metadata = next.flatMap { defaults.data(forKey: $0 + ".files") }
         let restored = metadata.flatMap { try? JSONDecoder().decode([RemoteFileEntry].self, from: $0) } ?? []
+        if queueReview != nil && text.isEmpty && restored.isEmpty { setQueueReview(nil) }
         return (restored, next.flatMap { defaults.string(forKey: $0 + ".steer") } ?? "")
     }
 }

@@ -443,6 +443,10 @@
 "尚未确认入队，可用同一消息重试：%@" = "Couldn’t confirm the message was queued. Retry with the same message. %@";
 "尚未确认取消，请联网后重试：%@" = "Couldn’t confirm cancellation. Reconnect and try again. %@";
 "已恢复草稿。请先同步队列核对是否已接收，避免重复发送。" = "Draft restored. Sync the queue and check whether the message arrived before resending.";
+"核对期间暂停发送。请在原消息菜单中重试入队或取消入队。" = "Sending is paused. Use the original message’s menu to retry or cancel its queue upload.";
+"请核对待处理消息，再移除原消息或继续队列。" = "Check the original message in the queue, then remove it or resume the queue.";
+"原消息已入队。请核对草稿，避免重复发送。" = "The queue received the original message. Check your draft to avoid sending it twice.";
+"已核对，继续编辑" = "Reviewed, keep editing";
 "当前没有可引导的任务" = "There’s no active task to update.";
 "发送失败：%@" = "Couldn’t send the message. %@";
 "无法确定这条回复所属的对话轮次" = "Couldn’t identify the turn for this reply.";

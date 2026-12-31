@@ -1451,7 +1451,11 @@ struct MessageAttachment: Identifiable, Equatable, Codable {
     let path: String?
     let kind: Kind
 
-    var id: String { "\(kind.rawValue):\(path?.hasPrefix("data:") == true ? name : (path ?? name))" }
+    var id: String {
+        // Inline images can have identical names. Keep their data out of UI identifiers.
+        if let path, path.hasPrefix("data:") { return "inline:\(path.hashValue)" }
+        return "\(kind.rawValue):\(path ?? name)"
+    }
     var systemImage: String { kind == .image ? "photo" : "doc" }
 }
 

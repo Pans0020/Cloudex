@@ -37,6 +37,22 @@ final class CloudexUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "attachment-thumbnail").firstMatch.exists)
     }
 
+    func testSentMessageEditorKeepsLiteralPathsOutOfAttachments() {
+        let app = sentMessageEditingApp(extraArguments: ["--ui-edit-markdown"])
+        app.buttons["edit-message-ui-user-5"].tap()
+        let editor = app.textViews["sent-message-edit-input"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        let source = "## 示例: /tmp/demo.png\n\n    keep the indentation"
+        XCTAssertEqual(editor.value as? String, source)
+        XCTAssertFalse(app.buttons["sent-message-edit-remove-attachment"].exists)
+        editor.typeText("!")
+        XCTAssertEqual(editor.value as? String, source + "!")
+        app.buttons["sent-message-edit-send"].tap()
+        let reply = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "保留附件：0")).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts[source + "!"].exists)
+    }
+
     func testSentMessageEditRejectionKeepsTextAndAttachments() {
         let app = sentMessageEditingApp(extraArguments: ["--ui-edit-message-reject-before-fork"])
         app.buttons["edit-message-ui-user-5"].tap()
@@ -817,24 +833,39 @@ final class CloudexUITests: XCTestCase {
             XCTAssertTrue(input.waitForExistence(timeout: 10)); input.tap(); input.typeText("lost-response")
             app.buttons["等待发送"].tap()
             XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "尚未确认入队")).firstMatch.waitForExistence(timeout: 10))
-            XCTAssertEqual((previewFixture()["items"] as? [[String: Any]])?.count, 1)
+            let original = previewFixture()["items"] as? [[String: Any]]
+            XCTAssertEqual(original?.count, 1)
+            let originalID = original?.first?["id"] as? String
+            XCTAssertNotNil(originalID)
             let menu = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "queue-actions-")).firstMatch
+            menu.tap(); app.buttons["恢复到输入框核对"].tap()
+            XCTAssertTrue(app.buttons["等待发送"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["等待发送"].isEnabled)
+            XCTAssertEqual(input.value as? String, "lost-response")
             if cancel {
                 menu.tap(); app.buttons["取消入队"].tap()
                 XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "尚未确认取消")).firstMatch.waitForExistence(timeout: 10))
+                XCTAssertFalse(app.buttons["等待发送"].isEnabled)
+                XCTAssertEqual(input.value as? String, "lost-response")
             }
             previewFixture(["dropQueueReplies": false])
             menu.tap(); app.buttons[cancel ? "取消入队" : "重试入队"].tap()
             let state = NSPredicate { _, _ in
                 let items = self.previewFixture()["items"] as? [[String: Any]] ?? []
-                return items.count == 1 && items[0]["status"] as? String == (cancel ? "cancelled" : "pending")
+                return items.count == 1 && items[0]["id"] as? String == originalID
+                    && items[0]["status"] as? String == (cancel ? "cancelled" : "pending")
             }
             // Server state is already durable; allow UI response to settle independently.
             XCTAssertTrue(state.evaluate(with: nil))
             if cancel {
                 let removed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.staticTexts["lost-response"])
                 wait(for: [removed], timeout: 5)
-            } else { XCTAssertTrue(app.staticTexts["排队中"].waitForExistence(timeout: 5)) }
+                XCTAssertEqual(input.value as? String, "lost-response")
+                XCTAssertTrue(app.buttons["等待发送"].isEnabled)
+            } else {
+                XCTAssertTrue(app.staticTexts["排队中"].waitForExistence(timeout: 5))
+                XCTAssertNotEqual(input.value as? String, "lost-response")
+            }
             snapshot(cancel ? "lost-cancel-response-recovered" : "lost-enqueue-response-recovered")
             app.terminate()
         }

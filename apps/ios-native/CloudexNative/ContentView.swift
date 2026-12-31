@@ -642,6 +642,34 @@ struct ContentView: View {
 
     private var composer: some View {
         VStack(spacing: 1) {
+            if let review = viewModel.composerDraft.queueReview {
+                HStack(spacing: 8) {
+                    if review.received {
+                        Text("原消息已入队。请核对草稿，避免重复发送。")
+                        Button("已核对，继续编辑") {
+                            if viewModel.composerDraft.queueReview?.id == review.id {
+                                viewModel.composerDraft.setQueueReview(nil)
+                            }
+                        }
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("queue-review-finish")
+                    } else if let item = viewModel.queueItems.first(where: { $0.id == review.id }) {
+                        Text(cloudexLocalized(item.status == "uploading"
+                            ? "核对期间暂停发送。请在原消息菜单中重试入队或取消入队。"
+                            : "请核对待处理消息，再移除原消息或继续队列。"))
+                    } else {
+                        Text("已恢复草稿。请先同步队列核对是否已接收，避免重复发送。")
+                        Button("核对发送结果") { Task { await viewModel.loadMessageQueue() } }
+                            .frame(minHeight: 44)
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(CloudexTheme.attention)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 5)
+                .accessibilityIdentifier("queue-review")
+            }
             if !viewModel.attachedFiles.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
@@ -1074,6 +1102,8 @@ struct ContentView: View {
                                 Button("立即补充当前任务") { submit { await $0.sendDraftAsSteer() } }
                             }
                         }
+                        .opacity(viewModel.composerDraft.queueReview == nil ? 1 : 0.45)
+                        .disabled(viewModel.composerDraft.queueReview != nil)
                     }
                 } else {
                     Button { submit { await $0.send() } } label: {
@@ -1139,7 +1169,7 @@ struct ContentView: View {
     }
 
     private var isSendButtonDisabled: Bool {
-        viewModel.isBusy
+        viewModel.isBusy || viewModel.composerDraft.queueReview != nil
             || (viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && viewModel.attachedFiles.isEmpty)
     }
