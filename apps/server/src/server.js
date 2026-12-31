@@ -364,7 +364,7 @@ async function listModels() {
   return { data: await providerRows(async name => (await load(name)).data || []) };
 }
 
-function json(res, status, body) {
+function json(res, status, body, { accountBound = false } = {}) {
   const payload = JSON.stringify(body);
   const headers = {
     "content-type": "application/json; charset=utf-8",
@@ -375,8 +375,12 @@ function json(res, status, body) {
   const encodings = res.req?.headers?.["accept-encoding"] || "";
   if (payload.length >= 2048 && res.req?.method === "GET"
       && encodings.split(",").some(value => /^\s*gzip\s*(?:;\s*q=(?:1(?:\.0+)?|0?\.\d*[1-9]\d*))?\s*$/i.test(value))) {
+    // Compression yields to the event loop after the route's last check.
+    // Remote pages and read markers must not outlive the upstream account.
+    const revision = accountBound || directoryScope() ? accountRevision : null;
     return gzip(payload, { level: 1 }, (error, compressed) => {
       if (res.destroyed) return;
+      if (revision !== null && revision !== accountRevision) return json(res, 409, { error: "Directory changed" });
       if (!error) headers["content-encoding"] = "gzip";
       res.writeHead(status, headers);
       res.end(error ? payload : compressed);
@@ -897,6 +901,7 @@ function publish(message) {
     threadProviders.clear();
     invalidateThreadList();
     if (directoryScope()) {
+      retireRemotePrompts();
       remoteDirectoryScope = crypto.randomUUID();
       broadcastGlobal("threads/changed", { reason: "account-reset", ...snapshotFromThreads([]) });
     }
@@ -996,6 +1001,19 @@ client.on("notification", (message) => {
   if (requestId !== undefined) resolveServerRequest(String(requestId), message.params);
 });
 
+// No resolution was issued. Remove the old prompts without re-broadcasting
+// the command or persisting a fictitious decision. In-flight uploads recheck
+// the map entry before handing a response to the control socket.
+function retireRemotePrompts() {
+  for (const [kind, pending] of [["input", pendingInputs], ["approval", pendingApprovals]]) {
+    for (const [id, request] of pending) {
+      client.pendingServerRequests.delete(id);
+      broadcastGlobal(kind + "/resolved", { id, requestKey: request[kind].requestKey });
+    }
+    pending.clear();
+  }
+}
+
 function resolveServerRequest(id, params = {}) {
   const input = pendingInputs.get(id)?.input;
   const approval = pendingApprovals.get(id)?.approval;
@@ -1033,6 +1051,7 @@ client.on("disconnected", () => {
   accountRevision++;
   broadcastGlobal("readStates/changed", { reset: true });
   if (config.historySource !== "cli-local") {
+    retireRemotePrompts();
     remoteDirectoryScope = crypto.randomUUID();
     remoteForkParents.clear();
     eventHistory.clear();
@@ -2570,7 +2589,7 @@ export async function handle(req, res, url) {
     return json(res, 200, { data: projects, total: visibleThreadCount(projects), directoryScope: scope });
   }
   if (req.method === "GET" && url.pathname === "/api/read-states") {
-    return json(res, 200, { data: await readStateSnapshot() });
+    return json(res, 200, { data: await readStateSnapshot() }, { accountBound: true });
   }
   if (req.method === "GET" && url.pathname === "/api/search/messages") {
     const query = url.searchParams.get("q") || "";

@@ -42,7 +42,7 @@ npm run cli -- stop
 
 `CLOUDEX_HISTORY_SOURCE=api-only` 改为通过 app-server 获取历史，控制通道建立后才对外服务。控制套接字默认 `~/.codex/app-server-control/app-server-control.sock`，可用 `CODEX_CONTROL_SOCKET` 覆盖。
 
-当 Codex 使用 `api-only` 时，`/projects`、全局 SSE 的 `ready` 和 `threads/changed` 会带上同一个随机值 `directoryScope`。这个值在控制器重新启动、上游控制连接中断或账号更新时改变，不包含账号或会话信息。客户端应丢弃旧范围的在途响应，只恢复范围匹配的目录缓存。账号更新会先发布 `account-reset` 空目录，再重新获取可见会话。默认的 `cli-local` 目录以电脑上的历史文件为准，不按 Codex 登录账号隔离。请将服务访问令牌交给有权读取这些文件的人。
+当 Codex 使用 `api-only` 时，`/projects`、全局 SSE 的 `ready` 和 `threads/changed` 会带上同一个随机值 `directoryScope`。这个值在控制器重新启动、上游控制连接中断或账号更新时改变，不包含账号或会话信息。客户端应丢弃旧范围的在途响应，只恢复范围匹配的目录和正文缓存。从小组件或通知打开时，同样要核对返回的标识。账号更新会先清除原账号的待审批和待输入请求，发布 `account-reset` 空目录，再重新获取可见会话。过期的提交和账号切换时仍在压缩的旧响应会返回 409。默认的 `cli-local` 目录以电脑上的历史文件为准，不按 Codex 登录账号隔离。请将服务访问令牌交给有权读取这些文件的人。
 
 订阅只读历史不会接管已有会话。服务直接控制的回合可接收流式事件。其他进程独立持有的会话，在它们发布事件或写入文件后通过增量读取更新。桌面客户端未写出的内容、其他进程持有的审批以及对话写入权无法通过文件同步转移。
 
