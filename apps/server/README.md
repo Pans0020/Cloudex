@@ -58,19 +58,42 @@ unset token
 
 | 请求 | 约定 |
 | --- | --- |
-| `GET /health` | `ok` 是控制器状态，`codexConnected` 是 Codex 通道状态。另含 `agentProvider`、`historySource`、`compressedHistory`、`messageQueue`、`streamLeaseIds` 以及运行任务、审批和输入计数 |
+| `GET /health` | `ok` 是控制器状态，`codexConnected` 是 Codex 通道状态。另含 `agentProvider`、`historySource`、`compressedHistory`、`messageQueue`、`streamLeaseIds`、`threadRename`、`threadUnarchive`、`threadGoal` 以及运行任务、审批和输入计数 |
 | `GET /models`、`GET /collaboration-modes` | 按返回能力显示模型、推理强度、速度及工作模式。切换到可能额外收费的速度前应让用户明确选择 |
 | `GET /projects`、`GET /threads?archived=false` | 首页按主会话组织。递归读取 `subagents`，点开时用子会话的 ID 读取详情。仅主会话可直接输入 |
+| `GET /threads?archived=true` | 仅可恢复的 Codex 主会话带有 `archiveScope`。恢复时原样回传此值 |
 | `GET /threads/:id` | 最新 12 轮，`limit` 为 1 到 20。用 `before=nextBefore` 向前翻页，按 `hasMoreBefore` 停止。可用 `around=turnId` 定位 |
+| `GET /threads/:id/goal` | `threadGoal` 为真时可读取当前账户的 Codex 主会话目标。返回 `{"goal":null}` 表示未设置 |
 | `GET /threads/:id/turns/:turnId` | 需要时读取单轮执行详情，包括命令、工具结果和文件变更 |
-| `GET /threads/:id/message-index`、`GET /search/messages?q=...` | 会话目录与消息搜索 |
+| `GET /threads/:id/message-index?q=...` | 会话目录。省略 `q` 时按轮返回问题和回复摘要，传入时搜索完整正文 |
+| `GET /search/messages?q=...` | 跨项目逐条查找主会话中的问题与回复，最多返回 500 条 |
 | `GET /events`、`GET /threads/:id/stream` | 全局和单会话 SSE。单会话使用 `view=mobile` 减少重复事件和内联媒体 |
 | `POST /threads` | 新建会话。传入 `prompt`、`cwd` 或 `noProject`，可选 `provider`、`model`、`effort`、`files`、`clientUserMessageId` |
 | `POST /threads/:id/message`、`steer`、`stop` | 继续对话、引导或停止。引导和停止应传 `expectedTurnId` 防止操作落到下一轮 |
-| `POST /threads/:id/fork`、`archive` | 按回合创建分支或归档。编辑重发使用 `position=before` 保留源会话 |
+| `POST /threads/:id/fork` | 按回合创建分支。编辑重发使用 `position=before` 保留源会话 |
+| `POST /threads/:id/rename` | 提交 `{"name":"新标题"}`，去掉两端空白后限单行、1 至 200 个 Unicode 标量。成功返回 `threadId` 和 `name` |
+| `POST /threads/:id/archive`、`unarchive` | Codex 归档时可传 `archiveScope` 核对范围，恢复时必传。恢复成功返回 `threadId` 和 `archived: false` |
 | `GET` 或 `POST /threads/:id/queue` | 读取、追加、编辑和控制排队消息。按客户端生成的稳定 ID 核对是否入队 |
 | `GET /approvals`、`GET /inputs` | 读取挂起请求。在对应的 `/:id/respond` 请求中回传匹配的 `requestKey`。审批仅使用服务允许的选项 |
 | `GET /files`、`GET /file`、`GET /review`、`POST /uploads/image` | 目录、预览、Git 变更与图片上传。浏览范围包含项目目录、已配置的额外文件根和托管附件 |
+
+### 会话目录、分支和翻页
+
+目录保留同一轮内的多条用户输入。任一问题或最终回复匹配时，返回整组摘要、命中片段和各自的消息 ID。响应中的 `query` 表示服务端已搜索全文。较旧的主机只返回摘要。中断或失败回合中的进展说明保留在执行过程内。读取旧记录可用 `around=turnId` 定位，跳转前应核对消息 ID。若 `before` 指定的回合已不存在，服务返回 409，请重新读取最新页。
+
+`cli-local` 根据 Codex 的 `forked_from_id` 和 `history_base` 还原编辑点之前的历史。重新编辑继承的早期回合时，分界点可以落在更早的祖先。读取时沿直接来源校验分段、累计记录序号和段内字节边界。索引不齐或包含分支建立后的修订时，从普通或压缩记录里读取截至分界点的内容。原对话后续新增的回合不会并入分支。
+
+`thread.inheritedRevision` 用来核对分支继承的历史。来源会话发生隐藏或撤回时，打开的分支也会收到 `history/changed`。若继承版本发生变化或不再可用，请清除旧页和缓存，再从最新页按需读取。版本不含原消息正文。
+
+### 会话管理
+
+目标查询只读取 Codex 索引和目标，既不接管会话也不启动回合。`goal` 包含 `threadId`、`objective`、`status`、`tokensUsed`、`timeUsedSeconds`、`tokenBudget`、`createdAt` 和 `updatedAt`。预算可为 `null`。状态有 `active`、`paused`、`blocked`、`usageLimited`、`budgetLimited` 和 `complete`。单会话事件流会转发 Codex 发出的 `thread/goal/updated` 与 `thread/goal/cleared`。清除事件只含会话 ID。重连或重新打开状态页时可重新查询。
+
+重命名和恢复只适用于 Codex 主会话。仅当 `threadRename` 或 `threadUnarchive` 为真时显示相应操作。重命名和恢复原生归档前会核对 Codex 当前账户的会话索引和实时身份。Windows 使用 CLI 回退时只能恢复 Cloudex 本地归档。
+
+`cli-local` 模式下，手机归档使用 `archiveScope=cloudex`，只在本机隐藏会话。`api-only` 模式下，手机归档使用 `archiveScope=codex`。两种模式都可能列出 Codex 原生归档，恢复这类会话会同步更改 Codex 的归档状态。归档前服务会检查可见的主会话和子任务。若任务仍在运行或等待启动、存在待审批或待输入请求、队列正在发送消息或送达尚未确认，服务会返回 409。归档会暂停队列，恢复后需手动继续。
+
+参数无效时返回 422。范围或会话状态已变化时返回 409，请刷新列表后再次确认。对端明确不支持操作时返回 501。若写入后未收到回执，请先刷新并核对结果，避免重复提交。归档错误中若有 `queuePaused: true`，说明服务已暂停队列，即使归档失败也需手动继续。
 
 ### 审批
 

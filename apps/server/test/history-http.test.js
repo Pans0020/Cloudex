@@ -9,7 +9,7 @@ Object.assign(process.env, { AUTH_TOKEN: 'fixture-only', CLOUDEX_AGENT_PROVIDER:
   CLOUDEX_HISTORY_SOURCE: 'api-only', CLOUDEX_STATE_DIR: root, CODEX_HOME: root,
   CODEX_SESSIONS_DIR: path.join(root, 'sessions'), CODEX_BIN: '/not-a-real-codex' });
 const { CodexClient } = await import('../src/codex-client.js');
-const { handle, notifyHistoryChanged } = await import('../src/server.js');
+const { handle } = await import('../src/server.js');
 after(() => fs.rm(root, { recursive: true, force: true }));
 const turns = Array.from({ length: 30 }, (_, index) => ({ id: `turn-${index}`, status: 'completed', items: [
   { type: 'userMessage', id: `user-${index}`, content: [{ type: 'text', text: `Question ${index}` }] },
@@ -47,7 +47,65 @@ test('real compact HTTP pages keep cursors and plans without embedding the compl
   const index = response();
   await handle(req, index, new URL('http://localhost/api/threads/example/message-index'));
   assert.ok(JSON.parse(index.chunks.join('')).data.some(item => item.text === 'Plan 29'));
+  await assert.rejects(handle(req, response(), new URL('http://localhost/api/threads/example?limit=3&before=rolled-back')),
+    { status: 409 }, 'a missing anchor must not return the latest page as older history');
   assert.equal(thread.turns.length, 30, 'pagination must not mutate the stored history');
+});
+test('directory search returns both sides of matching turns beyond page and snippet limits', async t => {
+  const old = { id: 'earlier', status: 'completed', items: [
+    { type: 'userMessage', id: 'u', content: [{ type: 'text', text: 'Original prompt' }] },
+    { type: 'agentMessage', id: 'c', phase: 'commentary', text: 'INTERNAL Search' },
+    { type: 'agentMessage', id: 'a', phase: 'final_answer',
+      text: 'x' + '🙂'.repeat(600) + '全量 Search [1] 结束' + '回'.repeat(800) },
+  ] };
+  t.mock.method(CodexClient.prototype, 'request', async () => ({ thread: { ...thread, turns: [old, ...turns] } }));
+  const query = async q => {
+    const res = response();
+    await handle(req, res, new URL('http://localhost/api/threads/example/message-index' +
+      (q == null ? '' : '?q=' + encodeURIComponent(q))));
+    return JSON.parse(res.chunks.join(''));
+  };
+  const full = await query();
+  assert.equal(full.data.length, 62);
+  assert.ok(!full.data[1].text.includes('Search'));
+  assert.ok(full.data[1].text.isWellFormed());
+  assert.ok(!full.data[1].text.includes('\uFFFD'));
+  assert.deepEqual((await query(' 全量\n SEARCH   [1] ')).data.map(item => item.id), ['u','a']);
+  const found = await query('search [1]');
+  assert.equal(found.query, 'search [1]');
+  assert.deepEqual(found.data.map(item => item.id), ['u','a']);
+  assert.ok(found.data[1].text.includes('全量 Search [1] 结束'));
+  assert.ok(found.data[1].text.length < 250);
+  assert.ok(found.data[1].text.isWellFormed());
+  assert.deepEqual((await query('INTERNAL')).data, []);
+  assert.deepEqual((await query('QUESTION 29')).data.map(item => item.id), ['user-29', 'plan-29']);
+  assert.deepEqual((await query('.*')).data, []);
+});
+test('directory and compact jumps never mistake stopped progress notes for answers', async t => {
+  const stopped = ['failed', 'interrupted', 'aborted', 'cancelled', 'canceled'].map((status, i) => ({
+    id: 'stop-' + i, status, items: [
+      { id: 'q-' + i, type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+      ...(i ? [{ id: 'reply-' + i, type: 'agentMessage', text: 'reply', ...(i === 2 && { phase: 'final_answer' }) }] : []),
+      { id: 'progress-' + i, type: 'agentMessage', phase: 'commentary', text: 'progress' },
+    ],
+  }));
+  t.mock.method(CodexClient.prototype, 'request', async (method) => {
+    if (method === 'thread/list') return { data: [{ ...thread, turns: stopped }] };
+    return { thread: { ...thread, turns: stopped } };
+  });
+  const read = async path => {
+    const res = response();
+    await handle(req, res, new URL('http://localhost/api/' + path));
+    assert.equal(res.status, 200);
+    return JSON.parse(res.chunks.join(''));
+  };
+  const compact = (await read('threads/example?view=compact')).turns;
+  const index = (await read('threads/example/message-index')).data;
+  assert.deepEqual(index.map(row => row.id), ['q-0', 'q-1', 'reply-1', 'q-2', 'reply-2', 'q-3', 'reply-3', 'q-4', 'reply-4']);
+  assert.deepEqual(compact.flatMap(turn => turn.items.map(item => item.id)), index.map(row => row.id));
+  assert.ok(compact.every(turn => turn.processItemCount === 1));
+  assert.deepEqual((await read('search/messages?q=progress')).data, []);
+  assert.equal((await read('search/messages?q=reply')).data.length, 4);
 });
 test('SSE tells reverse proxies to deliver events immediately', async () => {
   const res = response();
@@ -193,8 +251,12 @@ test('reconnect replays only missing events and reconciles gaps or server restar
 });
 
 test('selected external history updates arrive without waiting for the project scan', async t => {
+  // Previous replay tests can leave a real metadata timer outstanding. Run
+  // this scheduler on its own clock so that timer cannot consume this tick.
+  const { handle, notifyHistoryChanged } = await import('../src/server.js?history-timers');
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let now = performance.now();
+  // Keep the mock in integer milliseconds so ceil((t + 80) - t) cannot round to 81.
+  let now = Math.floor(performance.now());
   t.mock.method(performance, 'now', () => now);
   const advance = ms => { now += ms; t.mock.timers.tick(ms); };
   const listing = t.mock.method(CodexClient.prototype, 'request', async method => {
@@ -345,7 +407,7 @@ test('human checkpoints require the exact request and reject any session-wide gr
 });
 
 test('approval previews include the exact extra scope and unknown permissions never grant access', async t => {
-  const { ask, answer, replies } = await approvalPeer(t);
+  const { get, ask, answer, replies } = await approvalPeer(t);
   const permissions = { network: { enabled: true }, fileSystem: {
     read: ['/older scope'], write: ['/build'], globScanMaxDepth: 2,
     entries: [
@@ -362,6 +424,8 @@ test('approval previews include the exact extra scope and unknown permissions ne
   assert.deepEqual(request.permissionDetails, action.permissionDetails);
   assert.equal((await answer('acceptForSession', request.requestKey)).status, 200);
   assert.deepEqual(replies[0], { id: 71, result: { permissions, scope: 'session' } });
+  const receipt = (await get('threads/review')).turns[0].items.find(item => item.id === request.receiptId);
+  assert.equal(receipt.command.split(request.permissionSummary).length, 2);
   const denial = await ask({ permissions, availableDecisions: ['decline', 'cancel'] }, 'permissions');
   await assert.rejects(answer('cancel', denial.requestKey), { status: 422 });
   assert.equal((await answer('decline', denial.requestKey)).status, 200);

@@ -15,6 +15,37 @@ process.env.CODEX_SESSIONS_DIR = path.join(process.env.CODEX_HOME, "sessions");
 process.env.CODEX_ARCHIVED_SESSIONS_DIR = path.join(process.env.CODEX_HOME, "archived_sessions");
 process.env.CLOUDEX_AGENT_PROVIDER = "codex";
 process.env.CLOUDEX_HISTORY_SOURCE = "cli-local";
+// Use the production GET handler and SSE publisher with an isolated peer.
+// This test process never starts a controller connection or calls a model.
+const { CodexClient } = await import("../src/codex-client.js");
+let goalPeer, goal = null, goalReads = 0;
+CodexClient.prototype.request = async function(method, params) {
+  if (method === "thread/list" && params?.includedThreadIds?.[0] === thread(0) && params.currentAccountOnly) {
+    return { data: [{ id: thread(0), source: "cli", cwd: "/ui/City Atlas" }] };
+  }
+  if (method === "thread/goal/get" && params?.threadId === thread(0)) {
+    goalPeer = this;
+    goalReads++;
+    return { goal };
+  }
+  if (method === "thread/unsubscribe") return {};
+  throw new Error("Not available on the preview peer");
+};
+function updateGoal(action) {
+  if (action === "reset") {
+    goalReads = 0;
+    goalPeer = null;
+    goal = { threadId: thread(0), objective: "网络中断时保留下载进度，重新联网后只补齐缺失的地图切片。",
+      status: "active", timeUsedSeconds: 128, tokensUsed: 3016, tokenBudget: null, createdAt: 1, updatedAt: 2 };
+  } else if (action === "pause" && goal) {
+    goal = { ...goal, status: "paused", tokenBudget: 15000, tokensUsed: 7000, updatedAt: 3 };
+    goalPeer?.emit("notification", { method: "thread/goal/updated", params: { threadId: thread(0), goal } });
+  } else if (action === "clear") {
+    goal = null;
+    goalPeer?.emit("notification", { method: "thread/goal/cleared", params: { threadId: thread(0) } });
+  }
+}
+
 const { handle, errorResponse, notifyHistoryChanged } = await import("../src/server.js");
 const { watchCliSessions } = await import("../src/cli-sessions.js");
 process.removeAllListeners("SIGTERM");
@@ -28,7 +59,59 @@ const rollout = index => path.join(process.env.CODEX_SESSIONS_DIR, "rollout-2026
 const row = (type, payload) => JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + "\n";
 const event = (type, properties = {}, turn_id = "map") => row("event_msg", { type, turn_id, ...properties });
 const answer = message => event("agent_message", { message, phase: "final_answer" });
+const originalReply = moderation => event("item_completed", {
+  item: { id: "map-answer", type: "AgentMessage", phase: "final_answer", text: "旧版路线需要检查。", moderation },
+}, "inherited");
 async function updateHistory(action) {
+  if (action === "branch") {
+    const meta = { cwd: "/ui/City Atlas", source: "cli", history_mode: "paginated" };
+    const base = row("session_meta", { ...meta, id: thread(6), name: "原版地图" }) +
+      event("task_started", {}, "inherited") + event("user_message", { message: "查看路线版本" }, "inherited") +
+      originalReply() + event("task_complete", {}, "inherited");
+    await fs.writeFile(rollout(6), base);
+    const edits = Array.from({ length: 14 }, (_, i) => {
+      const id = "edit" + i;
+      return event("task_started", {}, id) + event("user_message", { message: "检查路线 " + (i + 1) }, id) +
+        event("agent_message", { message: "路线 " + (i + 1) + " 可用。", phase: "final_answer" }, id) +
+        event("task_complete", {}, id);
+    });
+    return fs.writeFile(rollout(7), row("session_meta", { ...meta, id: thread(7), name: "地图修改版",
+      forked_from_id: thread(6), history_base: { thread_id: thread(6), end_ordinal_exclusive: 5,
+        end_byte_offset: Buffer.byteLength(base) } }) + edits.join(""));
+  }
+  if (action === "branch-hide") return fs.appendFile(rollout(6), originalReply({ display: { mode: "hide" } }));
+  if (action === "directory") {
+    const entries = Array.from({ length: 16 }, (_, index) => {
+      const n = index + 1;
+      const id = "release" + n;
+      const result = n === 2 ? [
+        "\n\n**进站前**\n\n下载了市中心和河西两片区域的地图。清单里有 128 个切片，其中 96 个已经写入缓存，剩下的 32 个等网络恢复后再下载。",
+        "\n\n**经过隧道**\n\n切到飞行模式后，已收藏的路线和站点名称仍然可见。地图停在最后一次定位的位置，缩放和拖动都正常。退出应用再打开，收藏和下载进度都还在。",
+        "\n\n**重新联网**\n\n先切到蜂窝网络。设置中只允许通过无线局域网下载，所以任务继续等待。连上车站的无线网后，手机只请求了缺少的 32 个切片。校验过程中检测到一个不完整文件，重试后内容与清单一致。",
+        "\n\n**复查**\n\n再次断开网络，从车站步行到河边，沿途各级缩放都没有出现空白。旧地图在新版本通过校验后才被清理。",
+        "\n\n隧道恢复成功 tunnel-resumed",
+      ].join("") : "";
+      return event("task_started", {}, id) +
+        event("user_message", { message: "第 " + n + " 轮检查项目" }, id) +
+        event("agent_message", { message: "第 " + n + " 轮检查通过。" + result, phase: "final_answer" }, id) +
+        event("task_complete", {}, id);
+    });
+    return fs.writeFile(rollout(5), row("session_meta", { id: thread(5), name: "地图发布记录",
+      cwd: "/ui/City Atlas", source: "cli" }) + entries.join(""));
+  }
+  if (action === "steer") {
+    return fs.appendFile(rollout(0), event("user_message", { message: "还要检查省电模式下的下载。" }));
+  }
+  if (action === "steer-complete") {
+    return fs.appendFile(rollout(0), answer("省电模式下可以手动继续下载。") + event("task_complete"));
+  }
+  if (action === "next-release") {
+    return fs.appendFile(rollout(5), event("task_started", {}, "release17") +
+      event("user_message", { message: "第 17 轮检查项目" }, "release17"));
+  }
+  if (action === "release-steer") {
+    return fs.appendFile(rollout(5), event("user_message", { message: "检查省电模式 map-power" }, "release17"));
+  }
   if (action === "complete") {
     return fs.appendFile(rollout(1), answer("断网重试通过。恢复网络后，只下载缺失的地图切片。") + event("task_complete"));
   }
@@ -43,6 +126,7 @@ async function updateHistory(action) {
       event("user_message", { message: "再测一次切换网络的情况。" }, "second"));
   }
   if (action !== "reset") return;
+  await Promise.all([5, 6, 7].map(n => fs.rm(rollout(n), { force: true })));
   const records = [
     ["优化离线地图", "帮我检查离线地图，地铁里断网后还能继续下载吗？",
       answer("已确认收藏的路线保存在本机。正在检查断点续传和缓存清理。")],
@@ -73,6 +157,7 @@ const makeQueue = () => new MessageQueue({ file: path.join(root, `queue-${sequen
 let queue = makeQueue();
 let fault = {};
 let forbiddenRequests = 0;
+let indexReads = 0;
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   if (url.pathname === "/fixture-control") {
@@ -81,15 +166,17 @@ const server = http.createServer(async (req, res) => {
       const input = JSON.parse(text);
       if (input.reset) { queue = makeQueue(); forbiddenRequests = 0; }
       if (input.history) await updateHistory(input.history);
+      if (input.goal) updateGoal(input.goal);
       fault = input;
     }
     const snapshot = await queue.list("ui-CV");
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ forbiddenRequests, items: snapshot.items })); return;
+    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, items: snapshot.items })); return;
   }
   if (url.pathname === "/forbidden-network") { forbiddenRequests++; res.end("forbidden"); return; }
+  if (req.method === "GET" && url.pathname.endsWith("/message-index")) indexReads++;
   if ((req.method === "GET" && (/^\/api\/(projects|events|approvals|inputs|health)$/.test(url.pathname)
-      || /^\/api\/threads\/[\da-f-]+(?:\/stream|\/turns\/\w+)?$/.test(url.pathname)))
+      || /^\/api\/threads\/[\da-f-]+(?:\/stream|\/goal|\/message-index|\/turns\/\w+)?$/.test(url.pathname)))
       || (req.method === "POST" && /^\/api\/threads\/[\da-f-]+\/lease$/.test(url.pathname))) {
     return handle(req, res, url).catch(error => errorResponse(res, error));
   }
