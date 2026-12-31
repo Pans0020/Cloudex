@@ -25,25 +25,36 @@ if [[ "$mode" != --build ]]; then
   device="$(node - "$tmp/devices.json" "$mode" "${2:-}" <<'JS'
 const [, , path, mode, requested] = process.argv;
 const devices = JSON.parse(require("node:fs").readFileSync(path)).result.devices;
-const candidates = devices.filter(d => {
+let paired = 0;
+const candidates = [];
+for (const d of devices) {
   const hardware = d.properties?.hardware ?? d.hardwareProperties;
   const connection = d.properties?.connection ?? d.connectionProperties;
-  return hardware?.platform === "iOS" && hardware.reality !== "simulated"
-    && connection?.pairingState === "paired"
-    && ["available", "connected", "disconnected"].includes(connection.state ?? connection.tunnelState)
-    && (!requested || [hardware.udid, d.identifier].includes(requested));
-}).map(d => d.properties?.hardware?.udid ?? d.hardwareProperties?.udid ?? d.identifier);
-if (mode === "--check") console.log(candidates.length);
-else if (candidates.length === 1) console.log(candidates[0]);
+  if (hardware?.platform !== "iOS" || hardware.reality === "simulated" || connection?.pairingState !== "paired"
+      || (requested && ![hardware.udid, d.identifier].includes(requested))) continue;
+  paired++;
+  // Older Xcode reports a disconnected tunnel even when it can open one on demand.
+  if (["available", "connected", "disconnected"].includes(connection.state ?? connection.tunnelState)) {
+    candidates.push(hardware.udid ?? d.hardwareProperties?.udid ?? d.identifier);
+  }
+}
+const hint = "Connect and unlock the device, then check Devices and Simulators in Xcode.";
+if (mode === "--check") {
+  console.log(`Paired physical iOS devices visible to Xcode: ${paired}`);
+  console.log(`Selectable for installation: ${candidates.length}`);
+  console.log(`Paired but unavailable: ${paired - candidates.length}`);
+  if (paired > candidates.length) console.log(hint);
+} else if (candidates.length === 1) console.log(candidates[0]);
 else {
   console.error(candidates.length ? "Multiple devices. Specify one identifier from xcrun devicectl list devices." :
+    paired ? "Paired device unavailable for installation. " + hint :
     "No matching paired device. Connect, unlock and trust the iPhone or iPad in Xcode.");
   process.exit(1);
 }
 JS
 )"
   if [[ "$mode" == --check ]]; then
-    echo "Paired physical iOS devices visible to Xcode: $device"
+    printf '%s\n' "$device"
     security find-identity -v -p codesigning | tail -n 1
     echo "Identity count alone does not confirm signing. Xcode needs an account and matching profiles for the app, Share and Widget targets."
     echo "Use --build to verify signing or --install to build and install on a paired device."

@@ -51,7 +51,7 @@ scripts/ios-device.sh --build
 scripts/ios-device.sh --install
 ```
 
-- `--check` 显示 Xcode 可见设备与签名身份数量。实际签名由构建验证。
+- `--check` 分别显示 Xcode 可见的已配对真机数、可选择安装的数量、暂不可用的数量和签名身份数。若设备已配对却不可用，请连接并解锁设备，在 Xcode 中检查连接状态。实际签名由构建验证。
 - `--build` 执行 Release 开发签名构建，允许 Xcode 更新描述文件。主 App 和两个扩展都通过校验后，开发包保存在 `.cloudex-state/releases`。安装范围由开发描述文件决定。
 - `--install` 会先构建。有多台设备时执行 `xcrun devicectl list devices`，再用 `scripts/ios-device.sh --install <设备标识>` 指定目标。
 
