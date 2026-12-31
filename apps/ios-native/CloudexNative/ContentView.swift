@@ -1193,7 +1193,7 @@ struct ContentView: View {
         guard !viewModel.isOpeningThread,
               let request = viewModel.pendingMessageJump,
               request.threadID == viewModel.selectedThreadID else { return }
-        if !viewModel.isDisplayingMessage(request.messageID, turnID: request.turnID) {
+        guard let rowID = viewModel.displayedRowID(request.messageID, turnID: request.turnID) else {
             guard loadingJump != request else { return }
             loadingJump = request
             Task {
@@ -1202,13 +1202,14 @@ struct ContentView: View {
                 loadingJump = nil
                 guard viewModel.pendingMessageJump == request else { return }
                 viewModel.clearMessageJumpRequest()
-                if loaded { showMessage(request.messageID, highlightQuery: request.query) }
-                else { viewModel.status = cloudexLocalized("没有找到目标消息，请重试") }
+                if loaded, let target = viewModel.displayedRowID(request.messageID, turnID: request.turnID) {
+                    showMessage(target, highlightQuery: request.query)
+                } else { viewModel.status = cloudexLocalized("没有找到目标消息，请重试") }
             }
             return
         }
         viewModel.clearMessageJumpRequest()
-        showMessage(request.messageID, highlightQuery: request.query)
+        showMessage(rowID, highlightQuery: request.query)
     }
 
     private var contextRemainingLabel: String {

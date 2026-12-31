@@ -341,7 +341,11 @@ final class AppViewModel: ObservableObject {
     private var networkWasUnavailable = false
     private let conversationCache: LocalConversationCache
     private var cacheCheckpointTask: Task<Void, Never>?
-    private var replayedMessageText: [String: String] = [:]
+    private struct TurnItemKey: Hashable {
+        let turnID: String?
+        let id: String
+    }
+    private var replayedMessageText: [TurnItemKey: String] = [:]
     private var replayNeedsRefresh = false
     private var cachedOlderTurns: [CloudexTurn] = []
     private var lastCachedConversation: CachedThreadDetail?
@@ -380,9 +384,8 @@ final class AppViewModel: ObservableObject {
     private var threadOpenGeneration = 0
     private var olderTurnsLoadGeneration = 0
     private var olderTurnsPageTask: Task<ThreadDetail, Error>?
-    private var liveMessageTurnIDs: [String: String] = [:]
-    private var summaryPartIndices: [String: Int] = [:]
-    private var suppressedCompactionMessageIDs = Set<String>()
+    private var summaryPartIndices: [TurnItemKey: Int] = [:]
+    private var suppressedCompactionMessageIDs = Set<TurnItemKey>()
     private var liveOrderingClock: Double = 0
     private var activeTurnNotificationKeys: [String: String] = [:]
     private var sentTaskResultNotificationKeys = Set<String>()
@@ -391,7 +394,8 @@ final class AppViewModel: ObservableObject {
     private var nextEventRead: ContinuousClock.Instant?
     private var terminalReloadPending = false
     private var lastTerminalTurnID: String?
-    private var removedItemIDs: Set<String> = []
+    // Older controllers omit the turn ID. A nil entry covers the entire thread.
+    private var removedTurnsByItem: [String: Set<String?>] = [:]
     private var historyGeneration = 0
     private var renderEpoch = 0
     private var renderRequestID = 0
@@ -723,7 +727,7 @@ final class AppViewModel: ObservableObject {
            !page.thread.isActive {
             // The controller can acknowledge a turn before Desktop persists it.
             // Ignore that older snapshot until the first item or a terminal event.
-            if pendingOutgoing?.sourceTurnID == current || liveMessageTurnIDs.values.contains(current) { return }
+            if pendingOutgoing?.sourceTurnID == current || liveMessages.contains(where: { $0.sourceTurnID == current }) { return }
         }
         if page.thread.isActive, let last, isTurnInProgress(last), last.id != lastTerminalTurnID {
             recordRunningTurn(last.id, for: threadID)
@@ -740,7 +744,7 @@ final class AppViewModel: ObservableObject {
     var isReceivingReply: Bool {
         guard active, !awaitingAction, let last = renderedMessages.last, last.role == .assistant,
               last.phase != "commentary", !last.text.isEmpty else { return false }
-        if let liveTurn = liveMessageTurnIDs[last.id] {
+        if let liveTurn = liveMessages.last(where: { $0.id == last.itemID && $0.sourceTurnID == last.sourceTurnID })?.sourceTurnID {
             return currentTurnID.map { $0 == liveTurn } ?? true
         }
         guard let currentTurnID else { return false }
@@ -761,17 +765,17 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private func resolvedLiveTurns(for turns: [CloudexTurn]) -> [String: String] {
-        var ids = liveMessageTurnIDs
+    private func liveIndex(_ id: String, turnID: String?) -> Int? {
+        liveMessages.lastIndex { $0.id == id && (turnID == nil || $0.sourceTurnID == nil || $0.sourceTurnID == turnID) }
+    }
+
+    private func resolvedTurn(for message: ChatMessage, in turns: [CloudexTurn]) -> String? {
         // Some older event streams supply an item ID before the turn ID.
-        for message in liveMessages where ids[message.id] == nil {
-            ids[message.id] = message.sourceTurnID ?? turns.last { turn in
-                turn.items?.contains { item in
-                    item.id == message.id || (!message.attachments.isEmpty && item.matchesArtifact(message.id))
-                } == true
-            }?.id
-        }
-        return ids
+        message.sourceTurnID ?? turns.last { turn in
+            turn.items?.contains { item in
+                item.id == message.id || (message.isLiveArtifact && item.matchesArtifact(message.id))
+            } == true
+        }?.id
     }
 
     private func buildMessages() -> [ChatMessage] {
@@ -780,12 +784,20 @@ final class AppViewModel: ObservableObject {
         // The page around a search result is not contiguous with the latest
         // turn. Retain its updates offscreen until the user returns.
         let overlays = isViewingSearchWindow ? [] : liveMessages
-        let liveByID = Dictionary(overlays.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-        let liveTurns = overlays.isEmpty ? [:] : resolvedLiveTurns(for: detail?.turns ?? [])
-        let liveMessagesByTurn = Dictionary(grouping: overlays) { message in
-            liveTurns[message.id] ?? ""
+        let turns = detail?.turns ?? []
+        let turnIDs = Set(turns.map(\.id))
+        var liveByID: [TurnItemKey: ChatMessage] = [:]
+        var liveMessagesByTurn: [String: [ChatMessage]] = [:]
+        var newTurns: [ChatMessage] = []
+        for message in overlays {
+            guard let turnID = resolvedTurn(for: message, in: turns), turnIDs.contains(turnID) else {
+                newTurns.append(message)
+                continue
+            }
+            liveByID[TurnItemKey(turnID: turnID, id: message.id)] = message
+            liveMessagesByTurn[turnID, default: []].append(message)
         }
-        for turn in detail?.turns ?? [] {
+        for turn in turns {
             let items = turn.items ?? []
             let persisted = persistedRows(items, turnID: turn.id)
             currentRows[turn.id] = (items, persisted)
@@ -799,7 +811,7 @@ final class AppViewModel: ObservableObject {
                 let ids = Set(items.compactMap(\.id))
                 unmatched = liveForTurn.filter { message in
                     guard !ids.contains(message.id) else { return false }
-                    if !message.attachments.isEmpty, items.contains(where: { $0.matchesArtifact(message.id) }) { return false }
+                    if message.isLiveArtifact, items.contains(where: { $0.matchesArtifact(message.id) }) { return false }
                     // Older HTTP snapshots may assign a different ID to an already
                     // finished reply. Its explicit phase wins over an unlabelled echo.
                     guard shouldFoldProcess, message.role == .assistant, !message.text.isEmpty else { return true }
@@ -813,8 +825,7 @@ final class AppViewModel: ObservableObject {
             // the same progress item when a compact turn expands during replay.
             func row(_ item: TurnItem, at index: Int) -> ChatMessage? {
                 if item.type != "userMessage", item.attachments?.isEmpty != false,
-                   let id = item.id, liveTurns[id] == turn.id,
-                   let live = liveByID[id] { return live }
+                   let id = item.id, let live = liveByID[TurnItemKey(turnID: turn.id, id: id)] { return live }
                 if !shouldFoldProcess, item.type == "agentMessage",
                    shouldHidePersistedLiveMessage(item, matching: unmatched) { return nil }
                 return persisted[index]
@@ -927,8 +938,7 @@ final class AppViewModel: ObservableObject {
             }
         }
         // New turns can be absent even when older turns are already loaded.
-        let turnIDs = Set((detail?.turns ?? []).map(\.id))
-        result.append(contentsOf: liveMessages.filter { !turnIDs.contains(liveTurns[$0.id] ?? "") })
+        result.append(contentsOf: newTurns)
         return ChatMessage.uniquelyIdentified(result)
     }
 
@@ -1466,41 +1476,41 @@ final class AppViewModel: ObservableObject {
     private func recordLiveCompaction(turnID: String?) {
         liveMessages.removeAll { message in
             guard message.role == .assistant, isCompactionSummary(message.text) else { return false }
-            suppressedCompactionMessageIDs.insert(message.id)
-            liveMessageTurnIDs.removeValue(forKey: message.id)
+            suppressedCompactionMessageIDs.insert(TurnItemKey(turnID: message.sourceTurnID, id: message.id))
             return true
         }
         guard let turnID else { return }
         let id = "\(turnID)-live-compacted"
         guard !liveMessages.contains(where: { $0.id == id }) else { return }
-        liveMessageTurnIDs[id] = turnID
         liveMessages.append(ChatMessage(
             id: id,
             role: .compressed,
             text: cloudexLocalized("上下文已压缩"),
             createdAt: nextLiveCreatedAt(),
-            isCompressed: true
+            isCompressed: true,
+            sourceTurnID: turnID
         ))
     }
 
     private func beginLiveMessage(id: String, turnID: String?, text: String = "", phase: String? = nil, authoritative: Bool = false) {
+        let index = liveIndex(id, turnID: turnID)
+        let turnID = turnID ?? index.flatMap { liveMessages[$0].sourceTurnID }
+        let key = TurnItemKey(turnID: turnID, id: id)
         // Preserve the text corresponding to the event cursor. HTTP may
         // advance beyond this point before a dropped stream reconnects.
-        if replayedMessageText.count >= 8, replayedMessageText[id] == nil { replayedMessageText.removeAll(keepingCapacity: true) }
-        replayedMessageText[id] = text
+        if replayedMessageText.count >= 8, replayedMessageText[key] == nil { replayedMessageText.removeAll(keepingCapacity: true) }
+        replayedMessageText[key] = text
         if isCompactionSummary(text) {
-            suppressedCompactionMessageIDs.insert(id)
-            liveMessages.removeAll { $0.id == id }
-            liveMessageTurnIDs.removeValue(forKey: id)
+            suppressedCompactionMessageIDs.insert(key)
+            if let index { liveMessages.remove(at: index) }
             return
         }
-        guard !suppressedCompactionMessageIDs.contains(id) else { return }
-        let turnID = turnID ?? liveMessageTurnIDs[id]
-        liveMessageTurnIDs[id] = turnID
-        if let index = liveMessages.firstIndex(where: { $0.id == id }) {
+        guard !suppressedCompactionMessageIDs.contains(key) else { return }
+        if let index {
             let previous = liveMessages[index]
             // Replaying from item/started must not blank a restored partial reply.
             if threadStreamReplaying && !authoritative && previous.text.hasPrefix(text) {
+                if previous.sourceTurnID != turnID { liveMessages[index].sourceTurnID = turnID }
                 if let phase { liveMessages[index].phase = phase }
                 return
             }
@@ -1523,15 +1533,18 @@ final class AppViewModel: ObservableObject {
     }
 
     private func appendLiveDelta(id: String, turnID: String?, delta: String) {
-        guard !delta.isEmpty, !suppressedCompactionMessageIDs.contains(id) else { return }
+        guard !delta.isEmpty else { return }
+        let live = liveIndex(id, turnID: turnID).map { liveMessages[$0] }
+        let turnID = turnID ?? live?.sourceTurnID
+        let key = TurnItemKey(turnID: turnID, id: id)
+        guard !suppressedCompactionMessageIDs.contains(key) else { return }
         if threadStreamReplaying {
             // A missing cursor baseline cannot be reconstructed from an HTTP
             // snapshot: it may already include the suffix being replayed.
-            guard let previous = replayedMessageText[id] else { replayNeedsRefresh = true; return }
+            guard let previous = replayedMessageText[key] else { replayNeedsRefresh = true; return }
             beginLiveMessage(id: id, turnID: turnID, text: previous + delta)
             return
         }
-        let live = liveMessages.last(where: { $0.id == id })
         let previous = live?.text ?? persistedItem(id: id, turnID: turnID)?.renderedText ?? ""
         beginLiveMessage(id: id, turnID: turnID, text: previous + delta, phase: live?.phase)
     }
@@ -1642,8 +1655,9 @@ final class AppViewModel: ObservableObject {
         let changedPaths = (item["changes"] as? [[String: Any]] ?? []).compactMap { change in
             editPath(from: change)
         }
-        let existingIndex = liveMessages.firstIndex(where: { $0.id == id })
+        let existingIndex = liveIndex(id, turnID: turnID)
         let previous = existingIndex.map { liveMessages[$0] }
+        let turnID = turnID ?? previous?.sourceTurnID
         let editDiff = activity == "edited" ? liveEditDiff(from: item) : nil
         let editText = activity == "edited" ? editSummary(from: editDiff) : nil
         // Codex uses different payload shapes for shell exploration and file
@@ -1657,7 +1671,7 @@ final class AppViewModel: ObservableObject {
         if type == "reasoning" {
             rawText = (item["summary"] as? [String])?.joined(separator: "\n\n") ?? item["text"] as? String ?? ""
             guard !rawText.isEmpty || previous != nil else { return }
-            if status != "inProgress" { summaryPartIndices.removeValue(forKey: id) }
+            if status != "inProgress" { summaryPartIndices.removeValue(forKey: TurnItemKey(turnID: turnID, id: id)) }
         } else {
             rawText = liveText(from: item).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1681,9 +1695,9 @@ final class AppViewModel: ObservableObject {
             executionKind: execution?.kind ?? previous?.executionKind ?? (activity == "edited" ? "edit" : activity == "thinking" ? "thinking" : "run"),
             executionCommand: item["command"] == nil ? previous?.executionCommand : execution?.command,
             editDiff: editDiff ?? previous?.editDiff,
-            createdAt: createdAt
+            createdAt: createdAt,
+            sourceTurnID: turnID
         )
-        if let turnID { liveMessageTurnIDs[id] = turnID }
         if let index = existingIndex {
             liveMessages[index] = message
         } else {
@@ -1705,13 +1719,12 @@ final class AppViewModel: ObservableObject {
             || item["diff"] != nil
     }
 
-    private func clearLiveMessages() {
+    private func clearLiveMessages(keepingRemovals: Bool = false) {
         activeTurnNotificationKeys.removeAll()
         lastTerminalTurnID = nil
-        removedItemIDs.removeAll()
+        if !keepingRemovals { removedTurnsByItem.removeAll() }
         liveUsage = nil
         liveMessages = []
-        liveMessageTurnIDs = [:]
         summaryPartIndices.removeAll()
         suppressedCompactionMessageIDs = []
         liveOrderingClock = 0
@@ -1724,15 +1737,15 @@ final class AppViewModel: ObservableObject {
                                              superseding previous: ThreadDetail? = nil) {
         guard !liveMessages.isEmpty else { return }
         let turnsByID = Dictionary(result.turns.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        let liveTurns = resolvedLiveTurns(for: result.turns)
+        let liveIDs = Set(liveMessages.map(\.id))
         // Index once per page instead of rescanning a long turn for each live tool.
-        var persisted: [String: TurnItem] = [:]
+        var persisted: [TurnItemKey: TurnItem] = [:]
         for turn in result.turns {
             for item in turn.items ?? [] {
                 guard let id = item.id else { continue }
-                if liveTurns[id] == turn.id { persisted[id] = item }
-                if item.type == "imageArtifact", liveTurns[id + "-images"] == turn.id {
-                    persisted[id + "-images"] = item
+                if liveIDs.contains(id) { persisted[TurnItemKey(turnID: turn.id, id: id)] = item }
+                if item.type == "imageArtifact", liveIDs.contains(id + "-images") {
+                    persisted[TurnItemKey(turnID: turn.id, id: id + "-images")] = item
                 }
             }
         }
@@ -1741,14 +1754,15 @@ final class AppViewModel: ObservableObject {
         let previousIDs = authoritative && previous?.thread.id == result.thread.id
             ? Set(previous?.turns.map(\.id) ?? []) : []
         liveMessages.removeAll { message in
-            if let turnID = liveTurns[message.id], turnsByID[turnID] == nil, previousIDs.contains(turnID) {
-                liveMessageTurnIDs.removeValue(forKey: message.id)
-                replayedMessageText.removeValue(forKey: message.id)
-                summaryPartIndices.removeValue(forKey: message.id)
+            guard let turnID = resolvedTurn(for: message, in: result.turns) else { return false }
+            let key = TurnItemKey(turnID: turnID, id: message.id)
+            if turnsByID[turnID] == nil, previousIDs.contains(turnID) {
+                replayedMessageText.removeValue(forKey: key)
+                summaryPartIndices.removeValue(forKey: key)
                 return true
             }
-            guard let turnID = liveTurns[message.id], let turn = turnsByID[turnID] else { return false }
-            let item = persisted[message.id]
+            guard let turn = turnsByID[turnID] else { return false }
+            let item = persisted[key].flatMap { $0.id == message.id || message.isLiveArtifact ? $0 : nil }
             if message.role == .execution {
                 // A compact terminal page can omit a completed tool entirely.
                 // Retain the record until the server supplies its own copy.
@@ -1757,8 +1771,7 @@ final class AppViewModel: ObservableObject {
                 } else if isTurnInProgress(turn) || message.executionState != .running {
                     return false
                 }
-                liveMessageTurnIDs.removeValue(forKey: message.id)
-                summaryPartIndices.removeValue(forKey: message.id)
+                summaryPartIndices.removeValue(forKey: key)
                 return true
             }
             guard message.role == .assistant else { return false }
@@ -1774,12 +1787,10 @@ final class AppViewModel: ObservableObject {
                       items.allSatisfy({ $0.id?.isEmpty == false }),
                       let old = previous.turns.first(where: { $0.id == turnID }), old.status == "completed",
                       old.items?.contains(where: { $0.id == message.id && $0.type == "agentMessage" }) == true else { return false }
-                liveMessageTurnIDs.removeValue(forKey: message.id)
-                replayedMessageText.removeValue(forKey: message.id)
+                replayedMessageText.removeValue(forKey: key)
                 return true
             }
             if !message.attachments.isEmpty && item.attachments?.isEmpty == false {
-                liveMessageTurnIDs.removeValue(forKey: message.id)
                 return true
             }
             guard item.type == "agentMessage" || item.type == "plan" else { return false }
@@ -1788,7 +1799,6 @@ final class AppViewModel: ObservableObject {
             // Same ID or terminal status alone does not acknowledge the displayed text.
             // Accept extensions and genuine edits; reject a stale, shorter prefix.
             if incoming == displayed || !displayed.hasPrefix(incoming) || (authoritative && !isTurnInProgress(turn)) {
-                liveMessageTurnIDs.removeValue(forKey: message.id)
                 return true
             }
             return false
@@ -1817,7 +1827,7 @@ final class AppViewModel: ObservableObject {
         let snapshot = CachedThreadDetail(
             threadID: threadID, detail: searchReturnDetail ?? ThreadDetail(thread: detail.thread, turns: cachedOlderTurns + detail.turns,
                 hasMoreBefore: detail.hasMoreBefore, nextBefore: detail.nextBefore), savedAt: 0,
-            liveMessages: liveMessages, liveMessageTurnIDs: liveMessageTurnIDs,
+            liveMessages: liveMessages,
             pendingOutgoing: pending,
             liveRunning: liveRunning
         )
@@ -1826,9 +1836,18 @@ final class AppViewModel: ObservableObject {
         conversationCache.saveThread(snapshot, profileID: selectedServerProfileID ?? "default")
     }
 
+    private func cachedLiveMessages(_ snapshot: CachedThreadDetail) -> [ChatMessage] {
+        var rows = snapshot.liveMessages ?? []
+        if let legacy = snapshot.liveMessageTurnIDs {
+            for i in rows.indices where rows[i].sourceTurnID == nil {
+                rows[i].sourceTurnID = legacy[rows[i].id]
+            }
+        }
+        return rows
+    }
+
     private func restoreConversation(_ snapshot: CachedThreadDetail) {
-        liveMessageTurnIDs = snapshot.liveMessageTurnIDs ?? [:]
-        liveMessages = snapshot.liveMessages ?? []
+        liveMessages = cachedLiveMessages(snapshot)
         if pendingOutgoing == nil, sendingRequestID == nil {
             pendingOutgoing = snapshot.pendingOutgoing
             liveRunning = snapshot.liveRunning ?? snapshot.detail.thread.isActive
@@ -1840,7 +1859,7 @@ final class AppViewModel: ObservableObject {
 
     private func mergeLateConversation(_ snapshot: CachedThreadDetail, unchangedSinceOpen: Bool) {
         guard let current = searchReturnDetail ?? detail, current.thread.id == snapshot.threadID,
-              removedItemIDs.isEmpty, current.thread.inheritedRevision == snapshot.detail.thread.inheritedRevision else { return }
+              removedTurnsByItem.isEmpty, current.thread.inheritedRevision == snapshot.detail.thread.inheritedRevision else { return }
         let cached = snapshot.detail
         // Legacy hosts have no revision token. If the same rows arrived from a
         // lagging replica, opening order must not decide which text survives.
@@ -1857,9 +1876,10 @@ final class AppViewModel: ObservableObject {
             applyConversationModel(cached.thread)
             return
         }
-        liveMessageTurnIDs = (snapshot.liveMessageTurnIDs ?? [:]).merging(liveMessageTurnIDs) { _, current in current }
-        let currentIDs = Set(liveMessages.map(\.id))
-        liveMessages = (snapshot.liveMessages ?? []).filter { !currentIDs.contains($0.id) } + liveMessages
+        let currentIDs = Set(liveMessages.map { TurnItemKey(turnID: $0.sourceTurnID, id: $0.id) })
+        liveMessages = cachedLiveMessages(snapshot).filter {
+            !currentIDs.contains(TurnItemKey(turnID: $0.sourceTurnID, id: $0.id))
+        } + liveMessages
         if pendingOutgoing == nil, sendingRequestID == nil, let outgoing = snapshot.pendingOutgoing, !hasPersistedOutgoing(outgoing) {
             pendingOutgoing = outgoing
         }
@@ -2393,6 +2413,59 @@ final class AppViewModel: ObservableObject {
         model.cacheCheckpointTask?.cancel()
     }
 
+    private func checkScopedRemovals(_ thread: CloudexThread) {
+        let model = AppViewModel(conversationCache: conversationCache)
+        model.selectedServerProfileID = "scoped-removals"
+        model.selectedThreadID = thread.id
+        model.threadStreamReplaying = true
+        let rows = try! JSONDecoder().decode([CloudexTurn].self, from: Data(#"""
+        [
+          {"id":"first","status":"completed","items":[
+            {"type":"userMessage","id":"ordinary-images","attachments":[{"name":"keep","kind":"file"}]},
+            {"type":"imageArtifact","id":"tool-images"},{"type":"agentMessage","id":"reply","text":"first"}]},
+          {"id":"second","status":"inProgress","items":[
+            {"type":"imageArtifact","id":"tool-images"},{"type":"agentMessage","id":"reply","text":"second"}]}
+        ]
+        """#.utf8))
+        let page = ThreadDetail(thread: thread, turns: rows)
+        model.detail = page
+        func emit(_ method: String, _ params: [String: Any]) {
+            let data = try! JSONSerialization.data(withJSONObject: ["method": method, "params": params])
+            model.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: data), expectedThreadID: thread.id)
+        }
+        let image: [String: Any] = ["id": "tool-images", "type": "imageArtifact",
+            "attachments": [["name": "result", "kind": "image", "path": "/result.png"]]]
+        for turn in rows {
+            model.beginLiveMessage(id: "reply", turnID: turn.id, text: turn.id + " live")
+            emit("item/completed", ["turnId": turn.id, "item": image])
+        }
+        precondition(model.liveMessages.count == 4)
+        emit("item/removed", ["turnId": "first", "itemId": "ordinary-images", "itemType": "imageArtifact"])
+        for id in ["ordinary", "tool", "reply"] {
+            emit("item/removed", ["turnId": "first", "itemId": id])
+        }
+        let filtered = model.filteringRemovedItems(page)
+        precondition(filtered.turns[0].items?.compactMap(\.id) == ["ordinary-images"] && filtered.turns[1] == rows[1])
+        precondition(model.directoryHistory.flatMap(\.directoryMessages).map(\.turnId) == ["second"])
+        emit("item/completed", ["item": image])
+        emit("item/agentMessage/delta", ["itemId": "reply", "delta": "ambiguous"])
+        emit("item/agentMessage/delta", ["turnId": "second", "itemId": "reply", "delta": "!"])
+        precondition(model.liveMessages.count == 2 && model.liveMessages.allSatisfy { $0.sourceTurnID == "second" })
+        precondition(model.liveMessages.first?.text == "second live!")
+        emit("item/removed", ["itemId": "reply"])
+        precondition(model.liveMessages.map(\.id) == ["tool-images"] && model.directoryHistory.flatMap(\.directoryMessages).isEmpty)
+
+        model.beginLiveMessage(id: "old-overlay", turnID: "first", text: "closed")
+        model.beginLiveMessage(id: "not-on-disk", turnID: "third", text: "growing")
+        var changed = filtered
+        changed.thread.inheritedRevision = "new-prefix"
+        changed.turns = [rows[1]]
+        model.acceptThreadPage(changed, threadID: thread.id)
+        precondition(model.liveMessages.map(\.id) == ["tool-images", "not-on-disk"])
+        precondition(!model.replayedMessageText.keys.contains { $0.turnID == "first" })
+        model.cacheCheckpointTask?.cancel()
+    }
+
     private func checkRetainedUpdates(page: ThreadDetail, latest: ThreadDetail) async {
         let id = latest.thread.id
         let model = AppViewModel(conversationCache: conversationCache)
@@ -2792,6 +2865,7 @@ final class AppViewModel: ObservableObject {
             precondition(turn.items?.compactMap(\.id) == ["failed", "exit", "receipt", "link", "answer"])
         }
         let model = AppViewModel(conversationCache: cache)
+        model.checkScopedRemovals(native.thread)
         model.selectedServerProfileID = "cache-test-host"
         model.selectedThreadID = "native"
         let hierarchy = try! JSONDecoder().decode(CloudexThread.self, from: Data(#"{"id":"parent","subagents":[{"id":"child","parentThreadId":"parent","agentNickname":"Worker","agentStatus":"interrupted","canAcceptDirectInput":false,"subagents":[{"id":"nested","parentThreadId":"child","agentStatus":"closed"}]}]}"#.utf8))
@@ -2901,6 +2975,13 @@ final class AppViewModel: ObservableObject {
         editCheck.detail = editable
         let editableMessage = editCheck.timelineMessage(from: editable.turns[0].items![0], turnID: "edit-turn", fallbackIndex: 0)!
         precondition(editCheck.canEditUserMessage(editableMessage) && editableMessage.attachments.count == 1)
+        var earlier = editableMessage
+        earlier.sourceTurnID = "earlier"
+        let repeatedRows = ChatMessage.uniquelyIdentified([earlier, editableMessage])
+        editCheck.renderedMessages = repeatedRows
+        precondition(repeatedRows[1].id != repeatedRows[0].id && repeatedRows[1].itemID == "edit-user")
+        precondition(editCheck.canEditUserMessage(repeatedRows[1]))
+        precondition(editCheck.displayedRowID("edit-user", turnID: "edit-turn") == repeatedRows[1].id)
         var optimistic = editableMessage; optimistic.id = "outgoing-pending"
         precondition(!editCheck.canEditUserMessage(optimistic), "An unconfirmed outgoing row must not fork a persisted message")
         for unsafe in [#"{"type":"image","fileId":"file-hidden"}"#, #"{"type":"skill","name":"skill","path":"/skill"}"#,
@@ -3140,6 +3221,7 @@ final class AppViewModel: ObservableObject {
         precondition(rollback.detail?.turns.first?.items?.isEmpty == true, "A stale HTTP page restored a hidden item")
         rollback.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: Data(#"{"method":"thread/reverted"}"#.utf8)),
                                    expectedThreadID: old.thread.id)
+        precondition(rollback.filteringRemovedItems(old).turns.first?.items?.isEmpty == true)
         rollback.cancelDetailRead()
         await cache.flush()
         precondition(rollback.detail?.turns.isEmpty == true && cache.loadThread(threadID: old.thread.id, profileID: "rollback") == nil)
@@ -4666,22 +4748,46 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private func wasRemoved(_ item: TurnItem) -> Bool {
-        guard let id = item.id else { return false }
-        return removedItemIDs.contains(id) || (item.type == "imageArtifact" && removedImageSource(id))
+    private func wasRemoved(_ id: String, in turnID: String?, imageArtifact: Bool = false) -> Bool {
+        guard !removedTurnsByItem.isEmpty else { return false }
+        func matches(_ key: String) -> Bool {
+            guard let turns = removedTurnsByItem[key] else { return false }
+            return turnID == nil || turns.contains(nil) || turns.contains(turnID)
+        }
+        return matches(id) || (imageArtifact && id.hasSuffix("-images") && matches(String(id.dropLast("-images".count))))
     }
 
-    private func removedImageSource(_ id: String) -> Bool {
-        id.hasSuffix("-images") && removedItemIDs.contains(String(id.dropLast("-images".count)))
+    private func stripRemovedItems(_ turn: inout CloudexTurn) {
+        let turnID = turn.id
+        func blocked(_ item: TurnItem) -> Bool {
+            guard let id = item.id else { return false }
+            return wasRemoved(id, in: turnID, imageArtifact: item.type == "imageArtifact")
+        }
+        if turn.items?.contains(where: blocked) == true { turn.items?.removeAll(where: blocked) }
     }
 
     private func filteringRemovedItems(_ input: ThreadDetail) -> ThreadDetail {
-        guard !removedItemIDs.isEmpty else { return input }
+        guard !removedTurnsByItem.isEmpty else { return input }
         var page = input
-        for index in page.turns.indices {
-            page.turns[index].items?.removeAll(where: wasRemoved)
-        }
+        for index in page.turns.indices { stripRemovedItems(&page.turns[index]) }
         return page
+    }
+
+    // A changed history prefix revokes old overlays even when the newest page
+    // omits their turns. A newly streamed turn may still have no disk record.
+    private func discardClosedOverlays(replacingWith page: ThreadDetail) {
+        guard !liveMessages.isEmpty || !replayedMessageText.isEmpty || !summaryPartIndices.isEmpty else { return }
+        let previous = directoryHistory
+        var closed = Set(previous.filter { $0.status != nil && !isTurnInProgress($0) }.map(\.id))
+        if let running = activeTurnNotificationKeys[page.thread.id] { closed.remove(running) }
+        for turn in page.turns where isTurnInProgress(turn) { closed.remove(turn.id) }
+        guard !closed.isEmpty else { return }
+        liveMessages.removeAll { message in
+            guard let turnID = resolvedTurn(for: message, in: previous) else { return false }
+            return closed.contains(turnID)
+        }
+        replayedMessageText = replayedMessageText.filter { key, _ in key.turnID.map { !closed.contains($0) } ?? false }
+        summaryPartIndices = summaryPartIndices.filter { key, _ in key.turnID.map { !closed.contains($0) } ?? false }
     }
 
     private func acceptThreadPage(_ input: ThreadDetail, threadID: String, updateExecutionState: Bool = true) {
@@ -4690,9 +4796,10 @@ final class AppViewModel: ObservableObject {
         var replacedPrefix = false
         if let current = searchReturnDetail ?? detail, current.thread.id == threadID,
            current.thread.inheritedRevision != result.thread.inheritedRevision, !current.turns.isEmpty {
-            // A removal in the original conversation can affect an inherited
-            // message well outside the last 12 turns, including a search window.
+            // Removals can affect rows outside the last 12 turns, including a search window.
+            discardClosedOverlays(replacingWith: result)
             historyGeneration += 1
+            searchHistoryChanged.send(threadID)
             cancelOlderTurnsRead()
             cachedOlderTurns = []
             searchReturnDetail = nil
@@ -4869,12 +4976,18 @@ final class AppViewModel: ObservableObject {
         return try await routedGet(client.threadPath(threadID), query: pageQuery + [URLQueryItem(name: "before", value: before)])
     }
 
-    func isDisplayingMessage(_ messageID: String, turnID: String) -> Bool {
-        guard renderedMessages.contains(where: { $0.id == messageID && $0.sourceTurnID == turnID }) else { return false }
-        // Markdown for a new window may still be preparing while the previous
-        // rows are on screen. They cannot satisfy a jump into the new history.
-        if publishedRenderID == renderRequestID { return true }
-        return detail?.turns.first { $0.id == turnID }?.directoryMessages.contains { $0.id == messageID } == true
+    func displayedRowID(_ messageID: String, turnID: String) -> String? {
+        guard !wasRemoved(messageID, in: turnID),
+              let row = renderedMessages.first(where: { $0.itemID == messageID && $0.sourceTurnID == turnID }) else { return nil }
+        // An older window can still be onscreen while Markdown is preparing.
+        guard publishedRenderID == renderRequestID ||
+                detail?.turns.first(where: { $0.id == turnID })?.directoryMessages.contains(where: { $0.id == messageID }) == true
+        else { return nil }
+        return row.id
+    }
+
+    private func isDisplayingMessage(_ messageID: String, turnID: String) -> Bool {
+        displayedRowID(messageID, turnID: turnID) != nil
     }
 
     func loadMessageFromIndex(messageID: String, turnID: String) async -> Bool {
@@ -4915,7 +5028,7 @@ final class AppViewModel: ObservableObject {
         do {
             let page = try await aroundPage(threadID: threadID, turnID: turnID)
             guard selectedThreadID == threadID, threadOpenGeneration == generation, pendingMessageJump == request,
-                  history == historyGeneration, page.thread.id == threadID, !removedItemIDs.contains(messageID) else { return false }
+                  history == historyGeneration, page.thread.id == threadID, !wasRemoved(messageID, in: turnID) else { return false }
             guard page.thread.inheritedRevision == (searchReturnDetail ?? detail)?.thread.inheritedRevision else {
                 await loadThread(threadID, force: true)
                 return false
@@ -4993,7 +5106,7 @@ final class AppViewModel: ObservableObject {
             }
             var turns = latest.turns
             var loaded = result.turn
-            if !removedItemIDs.isEmpty { loaded.items?.removeAll(where: wasRemoved) }
+            if !removedTurnsByItem.isEmpty { stripRemovedItems(&loaded) }
             removePersistedLiveMessages(from: ThreadDetail(thread: latest.thread, turns: [loaded]))
             turns[latestIndex] = CloudexTurn(id: loaded.id, items: loaded.items, status: loaded.status,
                 error: loaded.error, startedAt: loaded.startedAt, completedAt: loaded.completedAt,
@@ -5589,7 +5702,7 @@ final class AppViewModel: ObservableObject {
               let turn = detail?.turns.first(where: { $0.id == turnID }) else { return false }
         // Forking before a turn also excludes every steer inside that turn.
         let inputs = (turn.items ?? []).filter { $0.type == "userMessage" }
-        return inputs.count == 1 && inputs.first?.id == message.id
+        return inputs.count == 1 && inputs.first?.id == message.itemID
             && (inputs.first?.content ?? []).allSatisfy(\.canResend)
             && message.attachments.allSatisfy { !($0.path ?? "").isEmpty }
     }
@@ -5656,7 +5769,7 @@ final class AppViewModel: ObservableObject {
         payload.merge(agentModePayload) { _, new in new }
         if retryFork == nil {
             payload["turnId"] = context.turnID
-            payload["sourceItemId"] = context.message.id
+            payload["sourceItemId"] = context.message.itemID
             payload["position"] = "before"
         }
         do {
@@ -5978,6 +6091,7 @@ final class AppViewModel: ObservableObject {
 
     // Only the open directory needs these pages. Keep indexing off the stream's render path.
     let directoryChanged = PassthroughSubject<Void, Never>()
+    let searchHistoryChanged = PassthroughSubject<String, Never>()
     var directoryHistoryGeneration: Int { historyGeneration }
 
     // Compare only the searchable part of the latest turn, and only when a
@@ -6025,7 +6139,7 @@ final class AppViewModel: ObservableObject {
         guard threadID == selectedThreadID, generation == threadOpenGeneration, history == historyGeneration else {
             throw CancellationError()
         }
-        return MessageIndexResponse(data: page.data.filter { !removedItemIDs.contains($0.id) }, query: page.query)
+        return MessageIndexResponse(data: page.data.filter { !wasRemoved($0.id, in: $0.turnId) }, query: page.query)
     }
 
     func searchConversationMessages(_ query: String) async -> [ConversationSearchMatch] {
@@ -6035,7 +6149,7 @@ final class AppViewModel: ObservableObject {
         let response: ConversationSearchResponse? = try? await routedGet(
             "/api/search/messages", query: [URLQueryItem(name: "q", value: trimmed)])
         guard generation == connectionGeneration, !Task.isCancelled else { return [] }
-        return response?.data ?? []
+        return response?.data.filter { $0.threadId != selectedThreadID || !wasRemoved($0.messageId, in: $0.turnId) } ?? []
     }
 
     func requestMessageJump(threadID: String, messageID: String, turnID: String, query: String) {
@@ -6585,7 +6699,8 @@ final class AppViewModel: ObservableObject {
         let turnID = approval.turnId ?? activeTurnNotificationKeys[threadID]
         if approval.threadId == selectedThreadID, let turnID {
             let id = approval.receiptId ?? "approval-\(approval.id)-\(decision.rawValue)"
-            let existingIndex = liveMessages.firstIndex { $0.id == id }
+            guard !wasRemoved(id, in: turnID) else { return }
+            let existingIndex = liveIndex(id, turnID: turnID)
             let createdAt = existingIndex.flatMap { liveMessages[$0].createdAt } ?? nextLiveCreatedAt()
             let message = ChatMessage(
                 id: id,
@@ -6594,9 +6709,9 @@ final class AppViewModel: ObservableObject {
                 executionStatus: [.decline, .cancel].contains(decision) ? "declined" : "completed",
                 executionKind: "approval",
                 createdAt: createdAt,
-                threadID: approval.threadId
+                threadID: approval.threadId,
+                sourceTurnID: turnID
             )
-            liveMessageTurnIDs[id] = turnID
             systemMessages.removeAll { $0.id == id }
             if let existingIndex {
                 liveMessages[existingIndex] = message
@@ -6712,7 +6827,9 @@ final class AppViewModel: ObservableObject {
               let method = object["method"] as? String else { return }
         let params = object["params"] as? [String: Any] ?? [:]
         guard (params["threadId"] as? String ?? expectedThreadID) == expectedThreadID else { return }
+        let incomingItem = params["item"] as? [String: Any]
         let incomingTurn = params["turnId"] as? String ?? (params["turn"] as? [String: Any])?["id"] as? String
+            ?? incomingItem?["turnId"] as? String
         let terminal = ["turn/completed", "turn/failed", "turn/interrupted", "turn/cancelled", "turn/canceled"].contains(method)
         if threadStreamReplaying && (terminal || method == "turn/started") {
             replayNeedsRefresh = true
@@ -6721,8 +6838,17 @@ final class AppViewModel: ObservableObject {
         if terminal, let incomingTurn, let current = currentTurnID, incomingTurn != current { return }
         if let incomingTurn, incomingTurn == lastTerminalTurnID,
            terminal || method == "turn/started" || method.hasSuffix("/delta") { return }
-        if let id = params["itemId"] as? String ?? (params["item"] as? [String: Any])?["id"] as? String,
-           removedItemIDs.contains(id) { return }
+        if method == "item/removed" {
+            // The server sends a synthetic image notice for legacy clients,
+            // followed by the source removal. Only the latter can hide text.
+            if params["itemType"] as? String != "imageArtifact", let id = params["itemId"] as? String {
+                removeHiddenItem(id, from: expectedThreadID, turnID: incomingTurn)
+            }
+            return
+        }
+        if let id = params["itemId"] as? String, wasRemoved(id, in: incomingTurn) { return }
+        if let id = incomingItem?["id"] as? String,
+           wasRemoved(id, in: incomingTurn, imageArtifact: incomingItem?["type"] as? String == "imageArtifact") { return }
         if method == "thread/goal/updated" || method == "thread/goal/cleared" {
             guard !threadStreamReplaying, goalThreadID == expectedThreadID,
                   params["threadId"] as? String == expectedThreadID else { return }
@@ -6744,10 +6870,6 @@ final class AppViewModel: ObservableObject {
             }
             return
         }
-        if method == "item/removed", let id = params["itemId"] as? String {
-            removeHiddenItem(id, from: expectedThreadID)
-            return
-        }
         if method == "item/mcpToolCall/progress" || method == "item/reasoning/summaryTextDelta" {
             guard let id = params["itemId"] as? String, !threadStreamReplaying else { return }
             let thinking = method == "item/reasoning/summaryTextDelta"
@@ -6755,10 +6877,11 @@ final class AppViewModel: ObservableObject {
             var text: String
             if thinking {
                 let part = params["summaryIndex"] as? Int ?? 0
-                let previous = liveMessages.last { $0.id == id }?.text ?? ""
-                let split = !previous.isEmpty && (summaryPartIndices[id] ?? 0) != part
+                let key = TurnItemKey(turnID: incomingTurn, id: id)
+                let previous = liveIndex(id, turnID: incomingTurn).map { liveMessages[$0].text } ?? ""
+                let split = !previous.isEmpty && (summaryPartIndices[key] ?? 0) != part
                 text = previous + (split ? "\n\n" : "") + update
-                summaryPartIndices[id] = part
+                summaryPartIndices[key] = part
             } else {
                 text = String(update.prefix(600))
             }
@@ -6769,7 +6892,7 @@ final class AppViewModel: ObservableObject {
         if method == "thread/reverted" {
             invalidateHistory(of: expectedThreadID)
             if pendingOutgoing?.executionStatus == "sent" { pendingOutgoing = nil }
-            clearLiveMessages()
+            clearLiveMessages(keepingRemovals: true)
             liveRunning = false
             expandedProcessIDs = []
             pendingMessageJump = nil
@@ -6799,20 +6922,20 @@ final class AppViewModel: ObservableObject {
            let attachments = try? JSONDecoder().decode([MessageAttachment].self, from: data), !attachments.isEmpty {
             let turnID = liveTurnID(from: params, item: item, threadID: expectedThreadID)
             let id = item["id"] as? String ?? "\(turnID ?? expectedThreadID)-images"
-            guard !removedItemIDs.contains(id), !removedImageSource(id) else { return }
+            let artifact = item["type"] as? String == "imageArtifact"
+            guard !wasRemoved(id, in: incomingTurn, imageArtifact: artifact) else { return }
             // A tool starts as X and publishes its result as X-images. Finish
             // the corresponding row even if the final event only carries media.
-            if method == "item/completed", id.hasSuffix("-images") {
+            if method == "item/completed", artifact, id.hasSuffix("-images") {
                 let source = String(id.dropLast("-images".count))
-                if let index = liveMessages.firstIndex(where: { $0.id == source && $0.role == .execution }),
-                   turnID == nil || liveMessageTurnIDs[source] == nil || liveMessageTurnIDs[source] == turnID,
+                if let index = liveIndex(source, turnID: turnID), liveMessages[index].role == .execution,
                    liveMessages[index].executionState == .running {
                     liveMessages[index].executionStatus = item["status"] as? String ?? "completed"
                 }
             }
-            let message = ChatMessage(id: id, role: .assistant, text: "", sourceTurnID: turnID, attachments: attachments)
-            liveMessageTurnIDs[id] = turnID
-            if let index = liveMessages.firstIndex(where: { $0.id == id }) { liveMessages[index] = message }
+            let message = ChatMessage(id: id, role: .assistant, text: "", sourceTurnID: turnID,
+                                      attachments: attachments, isImageArtifact: artifact)
+            if let index = liveIndex(id, turnID: turnID) { liveMessages[index] = message }
             else { liveMessages.append(message) }
             if threadStreamReplaying { replayNeedsRefresh = true } else { reloadAfterEvent(expectedThreadID) }
             return
@@ -6852,12 +6975,9 @@ final class AppViewModel: ObservableObject {
         } else if method == "item/agentMessage/delta" || method == "item/plan/delta" {
             if !threadStreamReplaying && !liveRunning { liveRunning = true }
             guard let itemID = params["itemId"] as? String else { return }
-            appendLiveDelta(
-                id: itemID,
-                turnID: liveTurnID(from: params, threadID: expectedThreadID),
-                delta: params["delta"] as? String ?? ""
-            )
-            if method == "item/plan/delta", let index = liveMessages.firstIndex(where: { $0.id == itemID }) {
+            let turnID = liveTurnID(from: params, threadID: expectedThreadID)
+            appendLiveDelta(id: itemID, turnID: turnID, delta: params["delta"] as? String ?? "")
+            if method == "item/plan/delta", let index = liveIndex(itemID, turnID: turnID) {
                 liveMessages[index].phase = "final_answer"
             }
         } else if method == "item/completed" || method == "item/updated" {
@@ -6907,38 +7027,28 @@ final class AppViewModel: ObservableObject {
 
     private func invalidateHistory(of threadID: String) {
         historyGeneration += 1
+        searchHistoryChanged.send(threadID)
         initialCacheLoadGeneration = nil
         cancelDetailRead()
         lastCachedConversation = nil
         conversationCache.invalidateThread(threadID: threadID, profileID: selectedServerProfileID ?? "default")
     }
 
-    private func removeHiddenItem(_ id: String, from threadID: String) {
+    private func removeHiddenItem(_ id: String, from threadID: String, turnID: String? = nil) {
+        guard removedTurnsByItem[id]?.contains(nil) != true,
+              removedTurnsByItem[id, default: []].insert(turnID).inserted else { return }
         invalidateHistory(of: threadID)
-        removedItemIDs.insert(id)
-        suppressedCompactionMessageIDs.insert(id)
-        replayedMessageText.removeValue(forKey: id)
-        summaryPartIndices.removeValue(forKey: id)
-        liveMessageTurnIDs.removeValue(forKey: id)
+        replayedMessageText = replayedMessageText.filter { !wasRemoved($0.key.id, in: $0.key.turnID) }
+        summaryPartIndices = summaryPartIndices.filter { !wasRemoved($0.key.id, in: $0.key.turnID) }
         liveMessages.removeAll { message in
-            guard message.id == id || (!message.attachments.isEmpty && message.id == id + "-images") else { return false }
-            liveMessageTurnIDs.removeValue(forKey: message.id)
-            return true
+            wasRemoved(message.id, in: message.sourceTurnID, imageArtifact: message.isLiveArtifact)
         }
-        func strip(_ turns: inout [CloudexTurn]) {
-            for index in turns.indices where turns[index].items?.contains(where: wasRemoved) == true {
-                turns[index].items?.removeAll(where: wasRemoved)
-            }
+        if let jump = pendingMessageJump, jump.threadID == threadID, wasRemoved(jump.messageID, in: jump.turnID) {
+            pendingMessageJump = nil
         }
-        strip(&cachedOlderTurns)
-        if var current = detail {
-            strip(&current.turns)
-            detail = current
-        }
-        if var latest = searchReturnDetail {
-            strip(&latest.turns)
-            searchReturnDetail = latest
-        }
+        for index in cachedOlderTurns.indices { stripRemovedItems(&cachedOlderTurns[index]) }
+        if let current = detail { detail = filteringRemovedItems(current) }
+        if let latest = searchReturnDetail { searchReturnDetail = filteringRemovedItems(latest) }
         checkpointConversation()
         if threadStreamReplaying { replayNeedsRefresh = true } else { reloadAfterEvent(threadID) }
     }
@@ -7026,7 +7136,7 @@ final class AppViewModel: ObservableObject {
               let lastTurn = latestDetail?.turns.last,
               lastTurn.status != nil else { return false }
         return (turnID == nil || lastTurn.id == turnID) && !isTurnInProgress(lastTurn)
-            && !liveMessages.contains { $0.role == .assistant && $0.phase != "commentary" && liveMessageTurnIDs[$0.id] == lastTurn.id }
+            && !liveMessages.contains { $0.role == .assistant && $0.phase != "commentary" && $0.sourceTurnID == lastTurn.id }
     }
 
     private func startPolling(threadID: String) {

@@ -62,7 +62,27 @@ const answer = message => event("agent_message", { message, phase: "final_answer
 const originalReply = moderation => event("item_completed", {
   item: { id: "map-answer", type: "AgentMessage", phase: "final_answer", text: "旧版路线需要检查。", moderation },
 }, "inherited");
+const routeReply = (id, text, moderation) => event("item_completed", {
+  item: { id: "route-answer", type: "AgentMessage", phase: "final_answer", text, moderation },
+}, id);
+
 async function updateHistory(action) {
+  if (action === "route-reuse") {
+    const routes = [["north", "检查北线", "北线需要重新测量 north-loop"], ["south", "检查南线", "南线可以通行 south-loop"]];
+    const early = routes.map(([id, message, text]) => event("task_started", {}, id) +
+      event("user_message", { message }, id) + routeReply(id, text) + event("task_complete", {}, id));
+    const later = Array.from({ length: 14 }, (_, i) => {
+      const id = "revision" + i;
+      return event("task_started", {}, id) + event("user_message", { message: "核对车站 " + (i + 1) }, id) +
+        event("agent_message", { message: "车站 " + (i + 1) + " 坐标已核对。", phase: "final_answer" }, id) +
+        event("task_complete", {}, id);
+    });
+    return fs.writeFile(rollout(8), row("session_meta", { id: thread(8), name: "复查南北路线", cwd: "/ui/City Atlas", source: "cli" }) +
+      early.join("") + later.join(""));
+  }
+  if (action === "route-hide") {
+    return fs.appendFile(rollout(8), routeReply("north", "北线需要重新测量 north-loop", { display: { mode: "hide" } }));
+  }
   if (action === "branch") {
     const meta = { cwd: "/ui/City Atlas", source: "cli", history_mode: "paginated" };
     const base = row("session_meta", { ...meta, id: thread(6), name: "原版地图" }) +
@@ -126,7 +146,7 @@ async function updateHistory(action) {
       event("user_message", { message: "再测一次切换网络的情况。" }, "second"));
   }
   if (action !== "reset") return;
-  await Promise.all([5, 6, 7].map(n => fs.rm(rollout(n), { force: true })));
+  await Promise.all([5, 6, 7, 8].map(n => fs.rm(rollout(n), { force: true })));
   const records = [
     ["优化离线地图", "帮我检查离线地图，地铁里断网后还能继续下载吗？",
       answer("已确认收藏的路线保存在本机。正在检查断点续传和缓存清理。")],

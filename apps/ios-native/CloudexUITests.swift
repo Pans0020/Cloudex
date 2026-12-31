@@ -1186,6 +1186,45 @@ final class CloudexUITests: XCTestCase {
         XCTAssertFalse(removed.exists)
     }
 
+    func testDirectoryResolvesRepeatedItemIDsAndDropsOnlyTheWithdrawnTurn() {
+        continueAfterFailure = false
+        previewFixture(["history": "route-reuse"])
+        defer { previewFixture(["history": "reset"]) }
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-live-history", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["CLOUDEX_TEST_PROFILE_ID"] = UUID().uuidString
+        app.launch()
+        let row = conversationRow("复查南北路线", in: app)
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(app.staticTexts["车站 14 坐标已核对。"].waitForExistence(timeout: 8))
+        app.buttons["打开侧边面板"].tap()
+        let field = app.descendants(matching: .any).matching(identifier: "directory-search").firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("south-loop")
+        let answer = app.buttons.matching(identifier: "directory-assistant-route-answer")
+        let south = answer.matching(NSPredicate(format: "label CONTAINS %@", "south-loop")).firstMatch
+        let north = answer.matching(NSPredicate(format: "label CONTAINS %@", "north-loop")).firstMatch
+        XCTAssertTrue(south.waitForExistence(timeout: 8))
+        XCTAssertTrue(north.waitForNonExistence(timeout: 5))
+        south.tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+        let target = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "南线可以通行")).firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 8))
+        XCTAssertTrue(target.isHittable)
+        previewFixture(["history": "route-hide"])
+        // An unchanged latest page still invalidates this old search window.
+        XCTAssertTrue(target.waitForNonExistence(timeout: 8))
+        app.buttons["打开侧边面板"].tap()
+        XCTAssertTrue(south.waitForExistence(timeout: 8))
+        XCTAssertFalse(north.exists)
+        south.tap()
+        XCTAssertTrue(target.waitForExistence(timeout: 8))
+        XCTAssertTrue(target.isHittable)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "北线需要重新测量")).firstMatch.exists)
+    }
+
     func testDirectoryUpdatesWhileSteeringTheSameTurn() {
         continueAfterFailure = false
         let initial = previewFixture(["history": "reset"])["indexReads"] as? Int

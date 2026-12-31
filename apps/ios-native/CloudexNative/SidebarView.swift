@@ -254,6 +254,11 @@ struct CloudexRootView: View {
             if !query.isEmpty { conversationFilter = nil }
             scheduleMessageSearch(query)
         }
+        .onReceive(viewModel.searchHistoryChanged) { threadID in
+            guard !searchQuery.isEmpty else { return }
+            searchMatches.removeAll { $0.threadId == threadID }
+            scheduleMessageSearch(searchQuery)
+        }
         .onDisappear {
             searchRequest?.cancel()
         }
@@ -389,7 +394,7 @@ struct CloudexRootView: View {
                             conversationButton(entry.thread, projectCWD: entry.projectCWD,
                                                projectTitle: entry.project.displayName,
                                                activity: activity)
-                            ForEach(matches[entry.thread.id] ?? []) { match in
+                            ForEach(matches[entry.thread.id] ?? [], id: \.rowID) { match in
                                 searchMatchButton(match, thread: entry.thread, projectCWD: entry.projectCWD)
                             }
                         }
@@ -412,7 +417,7 @@ struct CloudexRootView: View {
                                 conversationButton(thread, projectCWD: project.isNoProjectLike ? nil : project.cwd,
                                                    activity: activity)
 
-                                ForEach(matches[thread.id] ?? []) { match in
+                                ForEach(matches[thread.id] ?? [], id: \.rowID) { match in
                                     searchMatchButton(
                                         match,
                                         thread: thread,

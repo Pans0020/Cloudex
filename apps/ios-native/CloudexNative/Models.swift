@@ -842,6 +842,7 @@ struct ConversationSearchMatch: Codable, Identifiable, Equatable {
     let text: String
     let snippet: String
     let createdAt: Double?
+    var rowID: [String] { [threadId, turnId, messageId] }
 }
 
 struct PendingMessageJump: Equatable {
@@ -1469,6 +1470,9 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     }
 
     var id: String
+    // A repeated wire ID only needs a unique suffix in the rendered list.
+    var originalItemID: String? = nil
+    var itemID: String { originalItemID ?? id }
     let role: Role
     let text: String
     var executionStatus: String? = nil
@@ -1487,7 +1491,10 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     var processDetailsLoaded: Bool = true
     var processExpanded = false // Presentation only, never restored from disk.
     var attachments: [MessageAttachment] = []
+    var isImageArtifact: Bool? = nil // Older cached live rows did not record their item type.
     var markdown: PreparedMarkdown? = nil
+
+    var isLiveArtifact: Bool { isImageArtifact ?? (role == .assistant && !attachments.isEmpty) }
 
     var executionState: ChatExecutionState {
         if executionStatus == "declined" { return .declined }
@@ -1508,6 +1515,7 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
         for (index, message) in rows.enumerated() where !ids.insert(message.id).inserted {
             var suffix = index
             while !ids.insert("\(message.id)-duplicate-\(suffix)").inserted { suffix += 1 }
+            result[index].originalItemID = message.itemID
             result[index].id = "\(message.id)-duplicate-\(suffix)"
         }
         return result
@@ -1517,7 +1525,7 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, role, text, executionStatus, executionDuration, executionExitCode, executionKind, executionCommand
         case editDiff, processItems, createdAt, isCompressed, threadID, sourceTurnID
-        case phase, processItemCount, processDetailsLoaded, attachments
+        case phase, processItemCount, processDetailsLoaded, attachments, isImageArtifact
     }
 }
 
