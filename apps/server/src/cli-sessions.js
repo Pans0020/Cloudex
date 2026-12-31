@@ -356,6 +356,14 @@ function usageFromPayload(payload, timestamp) {
   };
 }
 
+function recordAgentTurn(state, turn, createdAt, completedAt) {
+  // An index may identify the child only after its rollout has been cached.
+  // The parent's copied lifecycle is never evidence of this child's status.
+  if (state.identityCreatedAt && createdAt < state.identityCreatedAt) return;
+  state.agentLastTurnId = turn.id;
+  state.agentStatusUpdatedAt = lifecycleTime(completedAt, createdAt);
+}
+
 function parseSessionLine(state, record) {
   if (!record) return;
   const timestamp = timestampSeconds(record.timestamp);
@@ -387,6 +395,7 @@ function parseSessionLine(state, record) {
     state.historyMode = payload.history_mode || payload.historyMode || state.historyMode;
     state.threadSource = payload.thread_source || payload.threadSource || state.threadSource;
     state.attachedToThreadId = payload.attached_thread_parent_id || payload.attached_to_thread_id || payload.attachedToThreadId || state.attachedToThreadId;
+    if (isInternalThread(state)) return;
     Object.assign(state, threadRelationship({ ...payload, source: state.source, threadSource: state.threadSource }));
     return;
   }
@@ -396,10 +405,7 @@ function parseSessionLine(state, record) {
     const turn = getOrCreateTurn(state, turnId, timestamp);
     state.cwd = payload.cwd || state.cwd;
     turn.startedAt ||= timestamp;
-    if (!state.isSubagent || createdAt >= state.identityCreatedAt) {
-      state.agentLastTurnId = turn.id;
-      state.agentStatusUpdatedAt = createdAt;
-    }
+    recordAgentTurn(state, turn, createdAt);
     return;
   }
 
@@ -631,10 +637,7 @@ function parseSessionLine(state, record) {
   }
   if (payload.type === "task_started") {
     const turn = getOrCreateTurn(state, payload.turn_id, timestampSeconds(payload.started_at) || timestamp);
-    if (!state.isSubagent || createdAt >= state.identityCreatedAt) {
-      state.agentLastTurnId = turn.id;
-      state.agentStatusUpdatedAt = createdAt;
-    }
+    recordAgentTurn(state, turn, createdAt);
     turn.status = "inProgress";
     turn.startedAt = timestampSeconds(payload.started_at) || turn.startedAt || timestamp;
     turn.completedAt = null;
@@ -643,10 +646,7 @@ function parseSessionLine(state, record) {
   }
   if (payload.type === "task_complete") {
     const turn = getOrCreateTurn(state, payload.turn_id, timestampSeconds(payload.started_at) || timestamp);
-    if (!state.isSubagent || createdAt >= state.identityCreatedAt) {
-      state.agentLastTurnId = turn.id;
-      state.agentStatusUpdatedAt = lifecycleTime(payload.completed_at, createdAt);
-    }
+    recordAgentTurn(state, turn, createdAt, payload.completed_at);
     turn.completedAt = timestampSeconds(payload.completed_at) || timestamp;
     turn.durationMs = payload.duration_ms ?? turn.durationMs;
     turn.error = errorFromPayload(payload.error);
@@ -664,10 +664,7 @@ function parseSessionLine(state, record) {
   }
   if (payload.type === "turn_aborted") {
     const turn = getOrCreateTurn(state, payload.turn_id, timestampSeconds(payload.started_at) || timestamp);
-    if (!state.isSubagent || createdAt >= state.identityCreatedAt) {
-      state.agentLastTurnId = turn.id;
-      state.agentStatusUpdatedAt = lifecycleTime(payload.completed_at, createdAt);
-    }
+    recordAgentTurn(state, turn, createdAt, payload.completed_at);
     turn.completedAt = timestampSeconds(payload.completed_at) || timestamp;
     turn.durationMs = payload.duration_ms ?? turn.durationMs;
     turn.status = "interrupted";
@@ -754,15 +751,15 @@ async function scanSessionFiles(root) {
   return files;
 }
 
-export async function readCliThread(filePath, { includeTurns = true } = {}) {
+export async function readCliThread(filePath, { includeTurns = true, indexedChild } = {}) {
   const files = [...(Array.isArray(filePath) ? filePath : [filePath])].sort(segmentOrder);
   const reads = includeTurns ? detailReads : summaryReads;
   const key = files[0];
-  const signature = files.join("\n");
+  const signature = indexedChild ? JSON.stringify([files, indexedChild]) : files.join("\n");
   const previous = reads.get(key);
   if (previous?.signature === signature) return previous.reading;
   const reading = (previous?.reading.catch(() => {}) || Promise.resolve())
-    .then(() => readCliThreadUnqueued(files, includeTurns))
+    .then(() => readCliThreadUnqueued(files, includeTurns, indexedChild))
     .finally(() => { if (reads.get(key)?.reading === reading) reads.delete(key); });
   reads.set(key, { signature, reading });
   return reading;
@@ -902,7 +899,7 @@ async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
   }
 }
 
-async function readCliThreadUnqueued(files, includeTurns) {
+async function readCliThreadUnqueued(files, includeTurns, indexedChild) {
   const idFromPath = threadIdFromPath(files[0]);
   const fileStats = await Promise.all(files.map(async (filePath) => ({
     filePath, stat: await fs.stat(filePath),
@@ -968,15 +965,21 @@ async function readCliThreadUnqueued(files, includeTurns) {
       cache.delete(key);
     }
   }
+  // A fresh file can be observed halfway through its first session_meta.
+  // Keep the fragments above, but don't publish or write to an unidentified root.
+  if (state.identityCreatedAt == null && !state.turns.length) {
+    throw Object.assign(new Error("CLI session metadata is not ready"), { status: 409 });
+  }
   const createdAt = state.createdAt || fileStats[0].stat.birthtimeMs / 1000 || state.updatedAt;
   const recencyAt = Math.max(state.updatedAt || 0, updatedAt);
-  const activityTurns = state.isSubagent ? state.agentLastTurnId ? [state.turnMap.get(state.agentLastTurnId)] : [] : state.turns;
+  const isSubagent = !isInternalThread(state) && Boolean(state.isSubagent || indexedChild);
+  const activityTurns = isSubagent ? state.agentLastTurnId ? [state.turnMap.get(state.agentLastTurnId)] : [] : state.turns;
   const thread = {
     id: state.id,
     extra: null,
-    sessionId: state.sessionId || state.id,
+    sessionId: state.parentThreadId ? state.sessionId : indexedChild?.sessionId || state.sessionId || state.id,
     forkedFromId: null,
-    parentThreadId: state.parentThreadId || null,
+    parentThreadId: state.parentThreadId || indexedChild?.parentThreadId || null,
     ...(state.attachedToThreadId ? { attachedToThreadId: state.attachedToThreadId } : {}),
     preview: includeTurns ? previewFromTurns(state.turns) : state.userPreview || state.agentPreview || "未命名对话",
     ephemeral: false,
@@ -993,12 +996,12 @@ async function readCliThreadUnqueued(files, includeTurns) {
     cwd: state.cwd || "未指定项目目录",
     cliVersion: state.cliVersion,
     source: state.source || "codex-cli",
-    canAcceptDirectInput: !state.isSubagent,
-    threadSource: state.threadSource || "cli-local",
-    agentNickname: state.agentNickname || null,
-    agentRole: state.agentRole || null,
-    agentPath: state.agentPath || null,
-    ...(state.isSubagent ? {
+    canAcceptDirectInput: !isSubagent,
+    threadSource: isSubagent ? "subagent" : state.threadSource || "cli-local",
+    agentNickname: state.agentNickname || indexedChild?.agentNickname || null,
+    agentRole: state.agentRole || indexedChild?.agentRole || null,
+    agentPath: state.agentPath || indexedChild?.agentPath || null,
+    ...(isSubagent ? {
       agentStatus: activityTurns.at(-1)?.status === "inProgress"
         ? statusFromTurns(activityTurns, recencyAt).type === "active" ? "active" : "unknown"
         : activityTurns.length ? agentStatus(activityTurns.at(-1).status) : "pending",
@@ -1070,6 +1073,10 @@ async function latestUsage(file, size) {
   } finally { await handle.close(); }
 }
 
+function indexedRelationship(row) {
+  return threadRelationship({ ...row, source: safeJson(row.source) || row.source });
+}
+
 async function readProjectedThread(files, index, names, options) {
   if (!index) return null;
   const id = threadIdFromPath(files[0]);
@@ -1093,7 +1100,7 @@ async function readProjectedThread(files, index, names, options) {
   const updatedAt = Math.max((row.updated_at_ms || 0) / 1000, latest.completed_at || latest.started_at || 0,
     last.size !== null ? last.stat.mtimeMs / 1000 : 0);
   const status = statusFromTurns([latest], updatedAt);
-  const { isSubagent, ...relationship } = threadRelationship({ ...row, source: safeJson(row.source) || row.source });
+  const { isSubagent, ...relationship } = indexedRelationship(row);
   const thread = {
     id, sessionId: row.session_id || id, ...relationship, historyMode: row.history_mode, modelProvider: row.model_provider,
     model: row.model, reasoningEffort: row.reasoning_effort, cliVersion: row.cli_version,
@@ -1119,11 +1126,12 @@ async function readSessionGroup(files, index, names, options) {
   if (row && isInternalThread(row)) return null;
   const projected = await readProjectedThread(files, index, names, options);
   if (projected) return projected;
-  const detail = await readCliThread(files, options);
+  // The item projection may lag while state_5 still knows the spawn source
+  // or parent edge. Apply it to the result, never to the cached JSONL state.
+  const relation = row && indexedRelationship(row);
+  const indexedChild = relation?.isSubagent ? { ...relation, sessionId: row.session_id } : undefined;
+  const detail = await readCliThread(files, { ...options, indexedChild });
   if (isInternalThread(detail.thread)) return null;
-  if (row?.parent_thread_id && !detail.thread.parentThreadId) {
-    Object.assign(detail.thread, { parentThreadId: row.parent_thread_id, sessionId: row.session_id, threadSource: "subagent", canAcceptDirectInput: false });
-  }
   return detail;
 }
 
@@ -1156,7 +1164,7 @@ export async function listCliThreads({ archived = false, includeSubagents = conf
         const row = index?.threads.get(threadIdFromPath(group[0]));
         const result = await readSessionGroup(group, index, names, { includeTurns: false });
         if (!result) continue;
-        if (row && !row.thread_source && !result.thread.name && result.thread.preview === "未命名对话"
+        if (row && !row.thread_source && result.thread.canAcceptDirectInput && !result.thread.name && result.thread.preview === "未命名对话"
             && result.thread.status.type !== "active") continue;
         settled.push(result.thread);
       } catch { /* A file may have rotated between the directory scan and stat. */ }

@@ -14,6 +14,7 @@ const { listCliThreads, readCliThreadById, cliMessageReader } = await import("..
 const { indexedSessions } = await import("../src/codex-history-index.js");
 const { readNativeThread } = await import("../src/codex-pages.js");
 const { nativeItem } = await import("../src/codex-items.js");
+const { threadsWithHierarchy } = await import("../src/thread-hierarchy.js");
 
 const id = digit => "aaaaaaaa-aaaa-4aaa-8aaa-00000000000" + digit;
 const file = (thread, dir = sessions) => path.join(dir, "rollout-2026-12-30-" + thread + ".jsonl");
@@ -100,7 +101,23 @@ test("internal and attached threads stay hidden without indexes, while an archiv
   assert.deepEqual((await readCliThreadById(id(5))).turns.map(t => t.id), ["prior", "turn"]);
 });
 
-test("single-thread lookup limits both indexes and retains visibility while history is rebuilding", { skip: !process.getBuiltinModule?.("node:sqlite") }, async () => {
+test("a new rollout cannot appear as a writable root before its first record is complete", async () => {
+  const child = id(0);
+  const header = line("session_meta", { id: child, parent_thread_id: id(1) });
+  await fs.writeFile(file(child), "");
+  for (const chunk of ["", header.slice(0, -5)]) {
+    await fs.appendFile(file(child), chunk);
+    assert.ok(!(await listCliThreads({ includeSubagents: true })).some(thread => thread.id === child));
+    await assert.rejects(readCliThreadById(child), { status: 409 });
+  }
+  await fs.appendFile(file(child), header.slice(-5) + event("task_started"));
+  const detail = await readCliThreadById(child);
+  assert.equal(detail.thread.parentThreadId, id(1));
+  assert.equal(detail.thread.canAcceptDirectInput, false);
+  assert.equal(detail.thread.agentStatus, "active");
+});
+
+test("single-thread lookup limits both indexes and retains visibility while history is rebuilding", { skip: !process.getBuiltinModule?.("node:sqlite") }, async t => {
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const state = new DatabaseSync(path.join(home, "state_5.sqlite"));
   const history = new DatabaseSync(path.join(home, "thread_history_1.sqlite"));
@@ -138,5 +155,35 @@ test("single-thread lookup limits both indexes and retains visibility while hist
     history.exec("DROP TABLE thread_turns");
     await assert.rejects(readCliThreadById(id(8)), { status: 403 });
     assert.deepEqual(await (await cliMessageReader())(id(8)), []);
+
+    await t.test("fallback reads retain indexed ancestry, lifecycle and read-only orphan markers", async () => {
+      const child = id(9);
+      await fs.writeFile(file(id(1)), line("session_meta", { id: id(1) }));
+      await fs.appendFile(file(child), event("task_complete"));
+      const check = async (parent, status) => {
+        const rows = await listCliThreads({ includeSubagents: true });
+        const roots = threadsWithHierarchy(rows);
+        assert.ok(!roots.some(thread => thread.id === child));
+        const nested = roots.find(thread => thread.id === id(1))?.subagents.find(thread => thread.id === child);
+        assert.equal(nested?.id, parent ? child : undefined);
+        for (const thread of [rows.find(thread => thread.id === child), (await readCliThreadById(child)).thread]) {
+          assert.equal(thread.parentThreadId, parent);
+          assert.equal(thread.canAcceptDirectInput, false);
+          assert.equal(thread.agentStatus, status);
+        }
+      };
+      state.prepare("INSERT INTO thread_spawn_edges VALUES (?, ?)").run(id(1), child);
+      await check(id(1), "completed");
+      state.prepare("DELETE FROM thread_spawn_edges WHERE child_thread_id = ?").run(child);
+      const source = JSON.stringify({ subAgent: { thread_spawn: { parent_thread_id: id(1) } } });
+      state.prepare("UPDATE threads SET source=? WHERE id=?").run(source, child);
+      await fs.appendFile(file(child), event("task_started", { turn_id: "next" }));
+      await check(id(1), "active");
+      state.prepare("UPDATE threads SET source='vscode', thread_source='subagent' WHERE id=?").run(child);
+      await fs.appendFile(file(child), event("turn_aborted", { turn_id: "next" }));
+      await check(null, "interrupted");
+      await fs.writeFile(file(child), line("session_meta", { id: child, thread_source: "guardian_review", parent_thread_id: id(1) }));
+      await assert.rejects(readCliThreadById(child), { status: 403 });
+    });
   } finally { history.close(); state.close(); }
 });
