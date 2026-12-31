@@ -6,8 +6,31 @@ import UIKit
 @MainActor
 private final class HomeUpdates: ObservableObject {
     private var subscription: AnyCancellable?
+    private var draftSubscription: AnyCancellable?
+    private var draftLoad: Task<Void, Never>?
+    @Published private(set) var draftIDs: Set<String>?
     private var filterInput: (projects: [CloudexProject], pinned: Set<String>, query: String, matches: Set<String>)?
     private var filtered: [CloudexProject] = []
+
+    func observeDrafts(_ model: AppViewModel?) {
+        draftSubscription = nil
+        draftLoad?.cancel()
+        draftIDs = nil
+        guard let model else { return }
+        let host = model.directoryGeneration
+        draftSubscription = model.composerDraft.presenceChanged
+            .debounce(for: .milliseconds(80), scheduler: RunLoop.main)
+            .prepend(())
+            .sink { [weak self, weak model] in
+                guard let self, let model, model.directoryGeneration == host else { return }
+                self.draftLoad?.cancel()
+                self.draftLoad = Task { [weak self] in
+                    let ids = await model.directoryDraftIDs()
+                    guard !Task.isCancelled, model.directoryGeneration == host else { return }
+                    if self?.draftIDs != ids { self?.draftIDs = ids }
+                }
+            }
+    }
 
     func projects(_ projects: [CloudexProject], pinned: Set<String>, query: String, matches: Set<String>) -> [CloudexProject] {
         if let old = filterInput, old.projects == projects, old.pinned == pinned, old.query == query, old.matches == matches {
@@ -33,6 +56,8 @@ private final class HomeUpdates: ObservableObject {
         subscription = Publishers.MergeMany([
             model.$projects.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$selectedAgentProvider.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$hostAgentProviders.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$resolvingTask.map { _ in () }.eraseToAnyPublisher(),
             model.$pinnedThreadIDs.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$serverProfiles.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$serverOverviews.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
@@ -40,6 +65,10 @@ private final class HomeUpdates: ObservableObject {
             model.$selectedThreadID.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$selectedProjectCWD.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$isServerReachable.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$supportsThreadRename.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$supportsThreadUnarchive.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$supportsCLIThreadUnarchive.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            model.$archivesLocally.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$pendingApprovals.map { $0.compactMap(\.threadId) }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$pendingInputs.map { $0.compactMap(\.threadId) }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$isRefreshing.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
@@ -49,6 +78,58 @@ private final class HomeUpdates: ObservableObject {
             model.$threadNavigationRequest.map { _ in () }.eraseToAnyPublisher(),
             model.$models.map { _ in () }.eraseToAnyPublisher()
         ]).receive(on: RunLoop.main).sink { [weak self] in self?.objectWillChange.send() }
+    }
+}
+
+private enum ConversationFilter: String {
+    case all, pending, running, drafts
+
+    var label: String {
+        switch self {
+        case .all: "全部"
+        case .pending: "待处理"
+        case .running: "运行中"
+        case .drafts: "有草稿"
+        }
+    }
+
+    var emptyTitle: String {
+        switch self {
+        case .all: "没有对话"
+        case .pending: "没有待处理的对话"
+        case .running: "没有运行中的对话"
+        case .drafts: "没有草稿"
+        }
+    }
+}
+
+// Only a root conversation appears in the directory. A request anywhere
+// below it takes priority over running work, with one count per root.
+private struct DirectoryActivity {
+    var pending = Set<String>()
+    var running = Set<String>()
+    var drafts = Set<String>()
+
+    init(projects: [CloudexProject], requests: Set<String>, draftIDs: Set<String>?) {
+        for project in projects {
+            for thread in project.threads {
+                switch thread.workStatus(requests: requests) {
+                case .pending: pending.insert(thread.id)
+                case .running: running.insert(thread.id)
+                default: break
+                }
+                if draftIDs?.contains(thread.id) == true { drafts.insert(thread.id) }
+            }
+        }
+    }
+
+    func ids(for filter: ConversationFilter) -> Set<String>? {
+        switch filter {
+        case .all: nil
+        case .pending: pending
+        case .running: running
+        case .drafts: drafts
+        }
     }
 }
 
@@ -70,8 +151,9 @@ struct CloudexRootView: View {
     @State private var searchRequest: Task<Void, Never>?
     @State private var isSearchingMessages = false
     @State private var expandedProjectIDs: Set<String> = []
-    @State private var showAllRecent = false
+    @State private var conversationFilter: ConversationFilter?
     @State private var showingHosts = false
+    @State private var directoryAction: DirectoryAction?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSize
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -94,8 +176,11 @@ struct CloudexRootView: View {
         }
         .onChange(of: viewModel.threadNavigationRequest) { _, request in
             guard let request else { return }
+            directoryAction = nil
             lastOpenedThreadID = request.threadID
             if usesIPadLayout {
+                restoredIPadSelection = true
+                showingIPadDirectory = false
                 iPadSelectedThreadRoute = request.threadID
                 iPadPreferredCompactColumn = .detail
             } else {
@@ -109,7 +194,21 @@ struct CloudexRootView: View {
         .onChange(of: viewModel.projects.isEmpty) { _, empty in
             if usesIPadLayout, !empty { Task { await restoreIPadSelectionIfNeeded() } }
         }
+        .onChange(of: viewModel.resolvingTask) { _, task in
+            if usesIPadLayout, task == nil { Task { await restoreIPadSelectionIfNeeded() } }
+        }
         .onChange(of: viewModel.selectedThreadID) { old, new in
+            // Replace the temporary route only while this composer is still
+            // visible. Do not reopen a conversation after the user went back.
+            if let new, old == nil {
+                if usesIPadLayout, iPadSelectedThreadRoute?.hasPrefix("new-") == true {
+                    iPadSelectedThreadRoute = new
+                    lastOpenedThreadID = new
+                } else if !usesIPadLayout, navigationPath.last?.hasPrefix("new-") == true {
+                    navigationPath[navigationPath.count - 1] = new
+                    lastOpenedThreadID = new
+                }
+            }
             // Selected threads can be archived directly from the iPad sidebar.
             if usesIPadLayout, let old, new == nil, iPadSelectedThreadRoute == old {
                 iPadSelectedThreadRoute = nil
@@ -121,15 +220,31 @@ struct CloudexRootView: View {
             iPadSelectedThreadRoute = nil
             restoredIPadSelection = false
             expandedProjectIDs = []
-            showAllRecent = false
+            conversationFilter = nil
             searchQuery = ""
             searchMatches = []
             if oldValue != nil { lastOpenedThreadID = "" }
+        }
+        .onChange(of: viewModel.directoryGeneration) { _, _ in
+            directoryAction = nil
+            conversationFilter = nil
+        }
+        .onChange(of: viewModel.selectedAgentProvider) { _, _ in
+            directoryAction = nil
+            conversationFilter = nil
+            if usesIPadLayout { Task { await restoreIPadSelectionIfNeeded() } }
+        }
+        .onChange(of: conversationFilter != nil) { _, expanded in
+            homeUpdates.observeDrafts(expanded ? viewModel : nil)
+        }
+        .onChange(of: searchFieldFocused) { _, focused in
+            if focused { conversationFilter = nil }
         }
         .onChange(of: viewModel.pendingShares) { _, shares in
             if presentingSharedItem == nil, !viewModel.serverProfiles.isEmpty { presentingSharedItem = shares.first }
         }
         .onChange(of: searchQuery) { _, query in
+            if !query.isEmpty { conversationFilter = nil }
             scheduleMessageSearch(query)
         }
         .onDisappear {
@@ -141,6 +256,9 @@ struct CloudexRootView: View {
         .sheet(isPresented: $showingSettings) {
             SettingsView(isPresented: $showingSettings)
                 .environmentObject(viewModel)
+        }
+        .sheet(item: $directoryAction) { action in
+            DirectoryActionSheet(viewModel: viewModel, action: action)
         }
         .sheet(isPresented: $showingHosts) {
             NavigationStack {
@@ -191,19 +309,6 @@ struct CloudexRootView: View {
         }
     }
 
-    private var pendingThreadIDs: Set<String> {
-        var pending = Set(viewModel.pendingApprovals.compactMap(\.threadId) + viewModel.pendingInputs.compactMap(\.threadId))
-        for project in viewModel.projects {
-            for thread in project.threads {
-                if thread.awaitingAction || (thread.subagents?.isEmpty == false &&
-                    thread.descendants.contains(where: { pending.contains($0.id) || $0.awaitingAction })) {
-                    pending.insert(thread.id)
-                }
-            }
-        }
-        return pending
-    }
-
     private var phoneNavigation: some View {
         NavigationStack(path: $navigationPath) {
             workspaceList()
@@ -214,18 +319,31 @@ struct CloudexRootView: View {
     }
 
     private func workspaceList(windowed: Bool = false, bottomSafeArea: CGFloat = 0) -> some View {
-        let projects = filteredProjects
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searching = !query.isEmpty
+        let selection = searching || searchFieldFocused ? nil : conversationFilter
+        let expanded = selection != nil
         let matches = matchesByThreadID
-        let pinned = pinnedConversations
-        let searching = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let pending = pendingThreadIDs
-        let recent = searching ? [] : recentConversations(in: projects, pending: pending)
+        let allProjects = viewModel.agentProjects
+        let matchIDs = Set(matches.keys)
+        let projects = expanded ? allProjects : homeUpdates.projects(allProjects, pinned: viewModel.pinnedThreadIDs,
+                                                                    query: query, matches: matchIDs)
+        let pinned = expanded ? [] : pinnedConversations(in: allProjects, query: query, matches: matchIDs)
+        let requests = Set(viewModel.pendingApprovals.compactMap(\.threadId) + viewModel.pendingInputs.compactMap(\.threadId))
+        let activity = DirectoryActivity(projects: allProjects, requests: requests, draftIDs: homeUpdates.draftIDs)
+        let recent = searching ? [] : recentConversations(in: projects, activity: activity, expanded: expanded)
+        let filter = selection ?? .all
+        let visible = activity.ids(for: filter).map { ids in recent.filter { ids.contains($0.id) } } ?? recent
         return List {
             Section {
                 homeHeader
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
+            }
+
+            if searching || searchFieldFocused || (projects.isEmpty && pinned.isEmpty) {
+                archiveEntry
             }
 
             if !searching, !viewModel.serverProfiles.isEmpty, !viewModel.pendingShares.isEmpty {
@@ -235,32 +353,27 @@ struct CloudexRootView: View {
             }
 
             if !recent.isEmpty {
+                if expanded {
+                    Section {
+                        statusFilters(activity, total: recent.count, selected: filter)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    } header: {
+                        recentHeading("全部对话", expanded: true)
+                    }
+                }
                 Section {
-                    ForEach(recent.prefix(showAllRecent ? recent.count : 3)) { entry in
+                    if visible.isEmpty { emptyFilter(filter) }
+                    ForEach(visible) { entry in
                         conversationButton(entry.thread, projectCWD: entry.projectCWD,
                                            projectTitle: entry.project.displayName,
-                                           needsAction: pending.contains(entry.thread.id))
+                                           activity: activity)
                             .listRowInsets(EdgeInsets(top: 4, leading: 15, bottom: 4, trailing: 15))
                             .listRowBackground(conversationBackground(entry.thread))
                     }
                 } header: {
-                    HStack(alignment: .firstTextBaseline) {
-                        homeHeading("最近对话")
-                        if recent.count > 3 {
-                            Button {
-                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { showAllRecent.toggle() }
-                            } label: {
-                                Text(cloudexLocalized(showAllRecent ? "收起" : "查看全部"))
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(CloudexTheme.accent)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("recent-toggle")
-                        }
-                    }
-                    .textCase(nil)
+                    if !expanded { recentHeading("最近对话", expanded: false) }
                 }
             }
 
@@ -270,26 +383,29 @@ struct CloudexRootView: View {
                         VStack(alignment: .leading, spacing: 0) {
                             conversationButton(entry.thread, projectCWD: entry.projectCWD,
                                                projectTitle: entry.project.displayName,
-                                               needsAction: pending.contains(entry.thread.id))
+                                               activity: activity)
                             ForEach(matches[entry.thread.id] ?? []) { match in
                                 searchMatchButton(match, thread: entry.thread, projectCWD: entry.projectCWD)
                             }
                         }
                         .listRowBackground(conversationBackground(entry.thread))
                     }
-                } header: { homeHeading("置顶") }
+                } header: {
+                    if recent.isEmpty && !searching { recentHeading("置顶", expanded: false) }
+                    else { homeHeading("置顶") }
+                }
             }
 
-            ForEach(projects) { project in
+            ForEach(expanded ? [] : projects) { project in
                 Section {
-                    projectHeader(project, pending: pending)
+                    projectHeader(project, status: activity)
                         .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                         .listRowBackground(projectCardBackground(project, first: true, last: isProjectCollapsed(project)))
                     if !isProjectCollapsed(project) {
                         ForEach(project.threads) { thread in
                             VStack(alignment: .leading, spacing: 0) {
                                 conversationButton(thread, projectCWD: project.isNoProjectLike ? nil : project.cwd,
-                                                   needsAction: pending.contains(thread.id))
+                                                   activity: activity)
 
                                 ForEach(matches[thread.id] ?? []) { match in
                                     searchMatchButton(
@@ -342,15 +458,131 @@ struct CloudexRootView: View {
         )
     }
 
-    private func recentConversations(in projects: [CloudexProject], pending: Set<String>) -> [PinnedConversation] {
-        projects.flatMap { project in
-            project.threads.map { PinnedConversation(project: project, thread: $0) }
-        }.sorted { lhs, rhs in
+    private func recentConversations(in projects: [CloudexProject], activity: DirectoryActivity,
+                                     expanded: Bool) -> [PinnedConversation] {
+        func precedes(_ lhs: PinnedConversation, _ rhs: PinnedConversation) -> Bool {
             let left = lhs.thread, right = rhs.thread
-            if pending.contains(left.id) != pending.contains(right.id) { return pending.contains(left.id) }
-            if left.isActive != right.isActive { return left.isActive }
+            if activity.pending.contains(left.id) != activity.pending.contains(right.id) { return activity.pending.contains(left.id) }
+            if activity.running.contains(left.id) != activity.running.contains(right.id) { return activity.running.contains(left.id) }
             return (left.updatedAt ?? 0) > (right.updatedAt ?? 0)
         }
+        let rows = projects.lazy.flatMap { project in
+            project.threads.lazy.map { PinnedConversation(project: project, thread: $0) }
+        }
+        if expanded { return rows.sorted(by: precedes) }
+        // Keep only the visible three. Strict comparisons preserve input order on ties.
+        var top = [PinnedConversation]()
+        for row in rows {
+            if top.count == 3 {
+                guard precedes(row, top[2]) else { continue }
+                top.removeLast()
+            }
+            top.insert(row, at: top.firstIndex { precedes(row, $0) } ?? top.endIndex)
+        }
+        return top
+    }
+
+    private func recentHeading(_ title: String, expanded: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            if expanded {
+                HStack(spacing: 0) {
+                    ViewThatFits(in: .horizontal) {
+                        Text(cloudexLocalized(title)).fixedSize(horizontal: true, vertical: false)
+                        Text("对话").lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    .font(.title3.bold())
+                    .foregroundStyle(Color.primary)
+                    .accessibilityLabel(cloudexLocalized(title))
+                    .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                }
+            } else {
+                homeHeading(title)
+            }
+            if !searchFieldFocused {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                        conversationFilter = expanded ? nil : .all
+                    }
+                } label: {
+                    Group {
+                        if expanded && typeSize.isAccessibilitySize {
+                            Image(systemName: "chevron.up").font(.body.weight(.semibold))
+                        } else {
+                            Text(cloudexLocalized(expanded ? "收起" : "查看全部")).font(.subheadline.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(CloudexTheme.accent)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(cloudexLocalized(expanded ? "收起" : "查看全部"))
+                .accessibilityIdentifier("recent-toggle")
+            }
+        }
+        .textCase(nil)
+    }
+
+    private func statusFilters(_ activity: DirectoryActivity, total: Int, selected: ConversationFilter) -> some View {
+        func choice(_ filter: ConversationFilter) -> some View {
+            let count = activity.ids(for: filter)?.count ?? total
+            let loading = filter == .drafts && homeUpdates.draftIDs == nil
+            let active = selected == filter
+            let label = cloudexLocalized(filter.label)
+            return Button {
+                conversationFilter = filter
+            } label: {
+                HStack(spacing: 4) {
+                    Text(label)
+                    Text(loading ? "…" : String(count)).monospacedDigit().fixedSize()
+                }
+                .font(.subheadline.weight(active ? .semibold : .medium))
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .foregroundStyle(active ? CloudexTheme.onAction : Color.primary)
+                .background(active ? CloudexTheme.accent : CloudexTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(loading)
+            .accessibilityLabel(label)
+            .accessibilityValue(loading ? cloudexLocalized("正在加载") : String(count))
+            .accessibilityAddTraits(active ? .isSelected : [])
+            .accessibilityIdentifier("recent-filter-\(filter.rawValue)")
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                choice(.all)
+                choice(.pending)
+                choice(.running)
+                choice(.drafts)
+            }
+            VStack(spacing: 6) {
+                HStack(spacing: 6) { choice(.all); choice(.pending) }
+                HStack(spacing: 6) { choice(.running); choice(.drafts) }
+            }
+            VStack(spacing: 6) {
+                choice(.all)
+                choice(.pending)
+                choice(.running)
+                choice(.drafts)
+            }
+        }
+    }
+
+    private func emptyFilter(_ filter: ConversationFilter) -> some View {
+        VStack(spacing: 8) {
+            Text(cloudexLocalized(filter.emptyTitle)).font(.headline)
+            Button { conversationFilter = .all } label: {
+                Text("显示全部对话").frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(CloudexTheme.accent)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 16)
+        .listRowBackground(Color.clear)
     }
 
     private func homeHeading(_ title: String, count: Int? = nil) -> some View {
@@ -513,16 +745,14 @@ struct CloudexRootView: View {
             .sheet(isPresented: $showingIPadDirectory) {
                 NavigationStack {
                     IPadConversationDirectoryView(
-                        onSelect: { messageID, turnID in
-                            requestIPadMessageJump(messageID: messageID, turnID: turnID)
+                        onSelect: { messageID, turnID, query in
+                            requestIPadMessageJump(messageID: messageID, turnID: turnID, query: query)
                             showingIPadDirectory = false
                         },
                         onOpenPage: nil,
                         onClosePage: nil,
                         showsNavigationChrome: false
                     )
-                    .navigationTitle("侧边面板")
-                    .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button {
@@ -573,19 +803,19 @@ struct CloudexRootView: View {
                             Text(overview.map { host in
                                 host.isOnline
                                     ? cloudexLocalized(
-                                        "%lld 个项目 · %lld 个运行中 · %lld 个待审批",
-                                        Int64(host.projectCount), Int64(host.activeThreads.count), Int64(host.pendingApprovalCount)
+                                        "%lld 个项目 · %lld 个运行中 · %lld 个待处理",
+                                        Int64(host.projects.count), Int64(host.work.running), Int64(host.work.waiting)
                                     )
                                     : cloudexLocalized("离线")
                             } ?? cloudexLocalized("检查中"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            if let title = overview?.activeThreads.first {
+                            if let title = overview?.work.preferred?.title {
                                 Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
                         Spacer(minLength: 0)
-                        if let pending = overview?.pendingApprovalCount, pending > 0 {
+                        if let pending = overview?.work.waiting, pending > 0 {
                             Text("\(pending)")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.orange)
@@ -615,6 +845,7 @@ struct CloudexRootView: View {
                 }
             }
             Divider()
+            archiveEntry
             if !viewModel.serverProfiles.isEmpty {
                 Button { showingHosts = true } label: {
                     Label("主机概览", systemImage: "desktopcomputer")
@@ -648,38 +879,32 @@ struct CloudexRootView: View {
                                              cloudexLocalized(viewModel.isConnected ? "已连接" : "未连接")))
     }
 
-    private var filteredProjects: [CloudexProject] {
-        homeUpdates.projects(viewModel.agentProjects, pinned: viewModel.pinnedThreadIDs,
-            query: searchQuery.trimmingCharacters(in: .whitespacesAndNewlines), matches: Set(matchesByThreadID.keys))
-    }
-
-    private var pinnedConversations: [PinnedConversation] {
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        return viewModel.agentProjects
+    private func pinnedConversations(in projects: [CloudexProject], query: String, matches: Set<String>) -> [PinnedConversation] {
+        guard !viewModel.pinnedThreadIDs.isEmpty else { return [] }
+        return projects
             .flatMap { project in
-                project.threads.map { PinnedConversation(project: project, thread: $0) }
+                project.threads.filter { viewModel.isPinned($0.id) }.map { PinnedConversation(project: project, thread: $0) }
             }
             .filter { pinned in
-                viewModel.isPinned(pinned.thread.id)
-                    && (query.isEmpty
-                        || matchesByThreadID[pinned.thread.id]?.isEmpty == false
+                query.isEmpty
+                        || matches.contains(pinned.thread.id)
                         || [
                             pinned.thread.title,
                             pinned.thread.preview ?? "",
                             pinned.thread.cwd ?? "",
                             pinned.project.displayName,
-                        ].contains { $0.localizedCaseInsensitiveContains(query) })
+                        ].contains { $0.localizedCaseInsensitiveContains(query) }
             }
             .sorted { ($0.thread.updatedAt ?? 0) > ($1.thread.updatedAt ?? 0) }
     }
 
-    private func requestIPadMessageJump(messageID: String, turnID: String) {
+    private func requestIPadMessageJump(messageID: String, turnID: String, query: String) {
         guard let threadID = viewModel.selectedThreadID else { return }
         viewModel.requestMessageJump(
             threadID: threadID,
             messageID: messageID,
             turnID: turnID,
-            query: ""
+            query: query
         )
     }
 
@@ -688,7 +913,9 @@ struct CloudexRootView: View {
     }
 
     private func restoreIPadSelectionIfNeeded() async {
-        guard usesIPadLayout, !restoredIPadSelection, iPadSelectedThreadRoute == nil else { return }
+        guard usesIPadLayout, !restoredIPadSelection, iPadSelectedThreadRoute == nil,
+              !viewModel.isCreatingNew, viewModel.resolvingTask == nil,
+              viewModel.threadNavigationRequest == nil else { return }
 
         let projectThreads: [(project: CloudexProject, thread: CloudexThread)] = viewModel.agentProjects.flatMap { project in
             project.threads.map { thread in
@@ -779,11 +1006,11 @@ struct CloudexRootView: View {
             }
     }
 
-    private func projectHeader(_ project: CloudexProject, pending: Set<String>) -> some View {
+    private func projectHeader(_ project: CloudexProject, status: DirectoryActivity) -> some View {
         let expanded = !isProjectCollapsed(project)
         let searching = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let waiting = project.threads.count { pending.contains($0.id) }
-        let running = project.threads.count { $0.isActive && !pending.contains($0.id) }
+        let waiting = project.threads.count { status.pending.contains($0.id) }
+        let running = project.threads.count { status.running.contains($0.id) }
         let activity = [
             waiting > 0 ? cloudexLocalized("%lld %@", Int64(waiting), cloudexLocalized("待处理")) : nil,
             running > 0 ? cloudexLocalized("%lld %@", Int64(running), cloudexLocalized("运行中")) : nil
@@ -849,8 +1076,12 @@ struct CloudexRootView: View {
     }
 
     private func conversationButton(_ thread: CloudexThread, projectCWD: String?,
-                                    projectTitle: String? = nil, needsAction: Bool = false) -> some View {
-        Button {
+                                    projectTitle: String? = nil, activity: DirectoryActivity) -> some View {
+        let host = viewModel.directoryGeneration
+        let local = viewModel.archivesLocally
+        let needsAction = activity.pending.contains(thread.id)
+        let running = activity.running.contains(thread.id)
+        return Button {
             viewModel.clearMessageJumpRequest()
             lastOpenedThreadID = thread.id
             // Push immediately so the navigation bar switches to the child
@@ -860,21 +1091,58 @@ struct CloudexRootView: View {
                 await viewModel.openThread(thread, projectCWD: projectCWD)
             }
         } label: {
-            ThreadRow(thread: thread, projectTitle: projectTitle, needsAction: needsAction)
+            ThreadRow(thread: thread, projectTitle: projectTitle, waiting: needsAction, running: running)
                 .equatable()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .swipeActions {
-            Button(role: .destructive) {
-                Task { await viewModel.archive(thread.id) }
-            } label: {
-                Label("归档", systemImage: "archivebox")
-            }
+        .swipeActions(allowsFullSwipe: false) {
+            threadActions(thread, host: host, local: local, needsAction: needsAction)
         }
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             pinButton(thread)
+        }
+        .contextMenu {
+            pinButton(thread)
+            threadActions(thread, host: host, local: local, needsAction: needsAction)
+        }
+    }
+
+    @ViewBuilder
+    private var archiveEntry: some View {
+        if viewModel.canShowArchives {
+            let host = viewModel.directoryGeneration
+            Button {
+                guard host == viewModel.directoryGeneration else { return }
+                searchFieldFocused = false
+                directoryAction = DirectoryAction(generation: host, kind: .archived(searchQuery))
+            } label: {
+                Label("已归档", systemImage: "archivebox")
+            }
+            .accessibilityIdentifier("archived-conversations")
+        }
+    }
+
+    @ViewBuilder
+    private func threadActions(_ thread: CloudexThread, host: Int, local: Bool, needsAction: Bool) -> some View {
+        if viewModel.isConnected, !thread.isSubagent, thread.canAcceptDirectInput != false {
+            if thread.isCodexMain, viewModel.supportsThreadRename {
+                Button {
+                    guard host == viewModel.directoryGeneration else { return }
+                    searchFieldFocused = false
+                    directoryAction = DirectoryAction(generation: host, kind: .rename(thread))
+                } label: { Label("重命名", systemImage: "pencil") }
+                .tint(CloudexTheme.accent)
+            }
+            if !needsAction, thread.canArchive {
+                Button {
+                    guard host == viewModel.directoryGeneration else { return }
+                    searchFieldFocused = false
+                    directoryAction = DirectoryAction(generation: host, kind: .archive(thread, local))
+                } label: { Label("归档", systemImage: "archivebox") }
+                .tint(CloudexTheme.attention)
+            }
         }
     }
 
@@ -965,10 +1233,10 @@ struct CloudexRootView: View {
         Group {
             if #available(iOS 26.0, *) {
                 GlassEffectContainer(spacing: 4) {
-                    conversationSearchControls(useLiquidGlass: true)
+                    conversationSearchControls
                 }
             } else {
-                conversationSearchControls(useLiquidGlass: false)
+                conversationSearchControls
             }
         }
         .padding(.horizontal, 20)
@@ -999,7 +1267,7 @@ struct CloudexRootView: View {
         return windowWidth < screenWidth - 48 || windowHeight < screenHeight - 48
     }
 
-    private func conversationSearchControls(useLiquidGlass: Bool) -> some View {
+    private var conversationSearchControls: some View {
         HStack(spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
@@ -1008,7 +1276,8 @@ struct CloudexRootView: View {
                     .accessibilityHidden(true)
 
                 TextField(cloudexLocalized("搜索对话"), text: $searchQuery,
-                          prompt: Text(cloudexLocalized("搜索对话")).foregroundStyle(Color(uiColor: .secondaryLabel)))
+                          prompt: Text(cloudexLocalized(usesIPadLayout ? "搜索" : "搜索对话")).foregroundStyle(Color(uiColor: .secondaryLabel)))
+                    .accessibilityLabel("搜索对话")
                     .focused($searchFieldFocused)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -1021,17 +1290,20 @@ struct CloudexRootView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .padding(.trailing, -10)
                     .accessibilityLabel("清除搜索内容")
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity)
             .frame(minHeight: 52)
             .contentShape(Capsule())
-            .modifier(SearchFieldSurface(useLiquidGlass: useLiquidGlass))
+            .liquidGlass(in: Capsule(), interactive: true)
 
             if searchFieldFocused {
                 Button {
@@ -1044,7 +1316,7 @@ struct CloudexRootView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .modifier(SearchCloseSurface(useLiquidGlass: useLiquidGlass))
+                .liquidGlass(in: Circle(), interactive: true)
                 .accessibilityLabel("退出搜索")
                 .transition(.scale(scale: 0.65).combined(with: .opacity))
             } else if viewModel.isConnected || !viewModel.projects.isEmpty {
@@ -1061,7 +1333,7 @@ struct CloudexRootView: View {
                     HStack(spacing: 7) {
                         ForEach(viewModel.availableAgentProviders) { provider in
                             Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                                     viewModel.selectAgentProvider(provider)
                                 }
                             } label: {
@@ -1070,6 +1342,8 @@ struct CloudexRootView: View {
                                     .foregroundStyle(viewModel.selectedAgentProvider == provider ? .primary : .secondary)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 7)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .contentShape(Capsule())
@@ -1174,417 +1448,287 @@ private struct PinnedConversation: Identifiable, Equatable {
     }
 }
 
-private struct SearchFieldSurface: ViewModifier {
-    let useLiquidGlass: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), useLiquidGlass {
-            content.glassEffect(.regular.interactive(), in: Capsule())
-        } else {
-            content.background(.ultraThinMaterial, in: Capsule())
-        }
+private struct DirectoryAction: Identifiable {
+    enum Kind {
+        case rename(CloudexThread)
+        case archive(CloudexThread, Bool)
+        case archived(String)
     }
+
+    let id = UUID()
+    let generation: Int
+    let kind: Kind
 }
 
-private struct SearchCloseSurface: ViewModifier {
-    let useLiquidGlass: Bool
+private struct DirectoryActionSheet: View {
+    let viewModel: AppViewModel
+    let action: DirectoryAction
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @FocusState private var focused: Bool
+    @State private var name = ""
+    @State private var saving = false
+    @State private var errorText: String?
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), useLiquidGlass {
-            content.glassEffect(.regular.interactive(), in: Circle())
-        } else {
-            content.background(.ultraThinMaterial, in: Circle())
-        }
-    }
-}
-
-private final class SearchBarGlassContainerView: UIView {
-    let searchBar = UISearchBar(frame: .zero)
-    private var glassContentView: UIView?
-    private var searchFieldGlassView: UIVisualEffectView?
-    private var cancelButtonGlassView: UIVisualEffectView?
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-
-        let hostView: UIView
-        if #available(iOS 26.0, *) {
-            let containerEffect = UIGlassContainerEffect()
-            // Apple defines this as the distance at which neighboring glass
-            // elements begin merging. Keep it slightly wider than the native
-            // search bar gap so the cancel button visibly adheres to the field.
-            containerEffect.spacing = 20
-            let effectView = UIVisualEffectView(effect: containerEffect)
-            effectView.backgroundColor = .clear
-            hostView = effectView
-
-            let fieldEffect = UIGlassEffect(style: .regular)
-            fieldEffect.isInteractive = true
-            let fieldGlassView = UIVisualEffectView(effect: fieldEffect)
-            fieldGlassView.isUserInteractionEnabled = false
-
-            let cancelEffect = UIGlassEffect(style: .regular)
-            cancelEffect.isInteractive = true
-            let cancelGlassView = UIVisualEffectView(effect: cancelEffect)
-            cancelGlassView.isUserInteractionEnabled = false
-            cancelGlassView.isHidden = true
-
-            effectView.contentView.addSubview(fieldGlassView)
-            effectView.contentView.addSubview(cancelGlassView)
-            effectView.contentView.addSubview(searchBar)
-            glassContentView = effectView.contentView
-            searchFieldGlassView = fieldGlassView
-            cancelButtonGlassView = cancelGlassView
-        } else {
-            hostView = UIView(frame: .zero)
-            hostView.addSubview(searchBar)
-        }
-
-        backgroundColor = .clear
-        hostView.translatesAutoresizingMaskIntoConstraints = false
-        searchBar.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(hostView)
-
-        NSLayoutConstraint.activate([
-            hostView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            hostView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            hostView.topAnchor.constraint(equalTo: topAnchor),
-            hostView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            searchBar.leadingAnchor.constraint(equalTo: hostView.leadingAnchor),
-            searchBar.trailingAnchor.constraint(equalTo: hostView.trailingAnchor),
-            searchBar.topAnchor.constraint(equalTo: hostView.topAnchor),
-            searchBar.bottomAnchor.constraint(equalTo: hostView.bottomAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        guard #available(iOS 26.0, *),
-              let glassContentView,
-              let searchFieldGlassView,
-              let cancelButtonGlassView else { return }
-
-        searchBar.layoutIfNeeded()
-
-        let textField = searchBar.searchTextField
-        let fieldFrame = textField.convert(textField.bounds, to: glassContentView)
-        searchFieldGlassView.frame = fieldFrame
-        searchFieldGlassView.layer.cornerRadius = fieldFrame.height / 2
-        searchFieldGlassView.layer.cornerCurve = .continuous
-        searchFieldGlassView.clipsToBounds = true
-
-        let cancelButton = allSubviews(of: searchBar)
-            .compactMap { $0 as? UIButton }
-            .first { !$0.isDescendant(of: textField) && !$0.isHidden && $0.alpha > 0.01 }
-
-        guard let cancelButton else {
-            cancelButtonGlassView.isHidden = true
-            return
-        }
-
-        let cancelFrame = cancelButton.convert(cancelButton.bounds, to: glassContentView)
-        cancelButtonGlassView.frame = cancelFrame
-        cancelButtonGlassView.layer.cornerRadius = cancelFrame.height / 2
-        cancelButtonGlassView.layer.cornerCurve = .continuous
-        cancelButtonGlassView.clipsToBounds = true
-        cancelButtonGlassView.isHidden = cancelFrame.isEmpty
-    }
-
-    private func allSubviews(of view: UIView) -> [UIView] {
-        view.subviews + view.subviews.flatMap(allSubviews(of:))
-    }
-}
-
-private struct SystemSearchField: UIViewRepresentable {
-    @Binding var text: String
-    @Binding var isFocused: Bool
-    let prompt: String
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    func makeUIView(context: Context) -> SearchBarGlassContainerView {
-        let container = SearchBarGlassContainerView(frame: .zero)
-        let searchBar = container.searchBar
-        searchBar.delegate = context.coordinator
-        searchBar.searchBarStyle = .default
-        searchBar.placeholder = prompt
-        searchBar.autocapitalizationType = .none
-        searchBar.autocorrectionType = .no
-        searchBar.returnKeyType = .search
-        searchBar.setShowsCancelButton(false, animated: false)
-        return container
-    }
-
-    func updateUIView(_ container: SearchBarGlassContainerView, context: Context) {
-        context.coordinator.parent = self
-        let searchBar = container.searchBar
-        if searchBar.text != text {
-            searchBar.text = text
-        }
-        if searchBar.showsCancelButton != isFocused {
-            searchBar.setShowsCancelButton(isFocused, animated: searchBar.window != nil)
-        }
-        if isFocused, !searchBar.isFirstResponder {
-            searchBar.becomeFirstResponder()
-        } else if !isFocused, searchBar.isFirstResponder {
-            searchBar.resignFirstResponder()
-        }
-    }
-
-    final class Coordinator: NSObject, UISearchBarDelegate {
-        var parent: SystemSearchField
-
-        init(_ parent: SystemSearchField) {
-            self.parent = parent
-        }
-
-        func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
-            // During Chinese/Japanese/Korean IME composition UISearchBar sends
-            // textDidChange for the unfinished marked (拼音) text. Do not use
-            // that temporary text to filter conversations until composition
-            // has been committed.
-            guard searchBar.searchTextField.markedTextRange == nil else { return }
-            parent.text = searchText
-        }
-
-        func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
-            parent.isFocused = false
-            searchBar.resignFirstResponder()
-        }
-
-        func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
-            parent.isFocused = true
-            searchBar.setShowsCancelButton(true, animated: true)
-        }
-
-        func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
-            parent.isFocused = false
-        }
-
-        func searchBarCancelButtonClicked(_ searchBar: UISearchBar) {
-            parent.text = ""
-            parent.isFocused = false
-            searchBar.text = ""
-            searchBar.setShowsCancelButton(false, animated: true)
-            searchBar.resignFirstResponder()
-        }
-    }
-}
-
-struct SidebarView: View {
-    @EnvironmentObject private var viewModel: AppViewModel
-    @Binding var isPresented: Bool
-
-    @State private var snapshot = SidebarSnapshot.empty
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        NavigationStack {
-            List {
+        switch action.kind {
+        case .archived(let query):
+            ArchivedConversations(viewModel: viewModel, generation: action.generation, query: query)
+        case .archive(let thread, let local):
+            editor(thread, localArchive: local)
+        case .rename(let thread):
+            editor(thread, localArchive: nil)
+                .onAppear {
+                    name = thread.title
+                    focused = true
+                }
+        }
+    }
+
+    private func editor(_ thread: CloudexThread, localArchive: Bool?) -> some View {
+        let rename = localArchive == nil
+        let valid = CloudexThread.validName(trimmed) && trimmed != thread.title
+        return NavigationStack {
+            Form {
                 Section {
-                    Button {
-                        viewModel.startNewChat(projectCWD: viewModel.selectedProjectCWD)
-                        isPresented = false
-                    } label: {
-                        Label("新对话", systemImage: "square.and.pencil")
-                            .fontWeight(.semibold)
-                    }
-                }
-
-                Section("有项目") {
-                    if snapshot.projectGroups.isEmpty {
-                        Text("没有项目").foregroundStyle(.secondary)
-                    }
-                    ForEach(snapshot.projectGroups) { project in
-                        NavigationLink(value: project.id) {
-                            ProjectRow(project: project)
-                                .equatable()
-                        }
-                    }
-                }
-
-                Section("无项目") {
-                    if snapshot.noProjectThreads.isEmpty {
-                        Text("没有对话").foregroundStyle(.secondary)
-                    }
-                    ForEach(snapshot.noProjectThreads) { thread in
-                        ThreadRow(thread: thread)
-                            .equatable()
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                Task {
-                                    await viewModel.openThread(thread, projectCWD: nil)
-                                    isPresented = false
+                    if rename {
+                        HStack {
+                            TextField(cloudexLocalized("对话名称"), text: $name)
+                                .focused($focused)
+                                .autocorrectionDisabled()
+                                .submitLabel(.done)
+                                .accessibilityIdentifier("thread-name")
+                                .onSubmit { if valid { save(thread, localArchive: nil) } }
+                            if !name.isEmpty {
+                                Button {
+                                    name = ""
+                                    focused = true
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(CloudexTheme.secondary)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("清除名称")
                             }
-                            .swipeActions {
-                                archiveButton(thread)
-                            }
+                        }
+                    } else {
+                        Text(thread.title).font(.headline).lineLimit(4)
+                    }
+                } header: {
+                    Text(viewModel.serverProfileTitle).textCase(nil)
+                } footer: {
+                    if rename {
+                        if !trimmed.isEmpty && !CloudexThread.validName(trimmed) {
+                            Text("请输入最多 200 个字符的单行名称。").foregroundStyle(CloudexTheme.failure)
+                        } else {
+                            Text("新名称将同步到 Codex。")
+                        }
+                    } else if !thread.isCodexMain && !viewModel.canShowArchives {
+                        Text("这台主机暂不支持恢复。归档后，对话和本机草稿会从列表中隐藏。")
+                    } else if thread.isCodexMain && localArchive == false {
+                        Text("此对话也会在 Codex 中归档。排队消息将暂停。")
+                    } else {
+                        Text("仅在这台主机的 Cloudex 中归档。排队消息将暂停。")
                     }
                 }
-            }
-            .navigationTitle("项目与对话")
-            .navigationDestination(for: String.self) { projectID in
-                if let project = snapshot.project(id: projectID) {
-                    ProjectThreadsView(project: project, threads: project.sortedThreads, isPresented: $isPresented)
-                        .environmentObject(viewModel)
-                } else {
-                    Text("项目不存在")
-                        .foregroundStyle(.secondary)
+                if let errorText {
+                    Text(errorText).font(.subheadline).foregroundStyle(CloudexTheme.failure)
                 }
             }
-            .onAppear {
-                snapshot = SidebarSnapshot(projects: viewModel.agentProjects)
-            }
-            .onReceive(viewModel.$projects.removeDuplicates()) { projects in
-                snapshot = SidebarSnapshot(projects: viewModel.agentProjects)
-            }
+            .disabled(saving)
+            .scrollContentBackground(.hidden)
+            .background(CloudexTheme.homeCanvas)
+            .navigationTitle(cloudexLocalized(rename ? "重命名对话" : "归档对话"))
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { Task { await viewModel.refresh() } } label: {
-                        Image(systemName: "arrow.clockwise")
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if saving {
+                        ProgressView().accessibilityLabel("正在处理…")
+                    } else {
+                        Button(cloudexLocalized(rename ? "保存" : "归档")) {
+                            save(thread, localArchive: localArchive)
+                        }
+                        .accessibilityIdentifier("confirm-thread-action")
+                        .disabled(rename && !valid)
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { isPresented = false }
-                }
             }
         }
+        .interactiveDismissDisabled(saving)
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
     }
 
-    private func archiveButton(_ thread: CloudexThread) -> some View {
-        Button(role: .destructive) {
-            Task { await viewModel.archive(thread.id) }
-        } label: {
-            Label("归档", systemImage: "archivebox")
+    private func save(_ thread: CloudexThread, localArchive: Bool?) {
+        guard !saving else { return }
+        let title = trimmed
+        saving = true
+        errorText = nil
+        Task {
+            defer { saving = false }
+            do {
+                if let localArchive {
+                    try await viewModel.archive(thread, generation: action.generation, local: localArchive)
+                } else {
+                    try await viewModel.renameThread(thread, to: title, generation: action.generation)
+                }
+                dismiss()
+            } catch is CancellationError { dismiss() }
+            catch { errorText = error.localizedDescription }
         }
     }
 }
 
+private struct ArchivedConversations: View {
+    let viewModel: AppViewModel
+    let generation: Int
+    @State var query: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var threads: [CloudexThread] = []
+    @State private var selected: CloudexThread?
+    @State private var restoring: String?
+    @State private var loading = true
+    @State private var searching = false
+    @State private var errorText: String?
 
-private struct SidebarSnapshot: Equatable {
-    static let empty = SidebarSnapshot(projectGroups: [], noProjectThreads: [])
-
-    let projectGroups: [CloudexProject]
-    let noProjectThreads: [CloudexThread]
-
-    init(projects: [CloudexProject]) {
-        self.projectGroups = projects
-            .filter { !$0.isNoProjectLike }
-            .map { $0.withSortedThreads }
-            .sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
-        self.noProjectThreads = projects
-            .filter(\.isNoProjectLike)
-            .flatMap(\.threads)
-            .sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
+    private var visibleThreads: [CloudexThread] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return threads }
+        return threads.filter { thread in
+            [thread.title, thread.preview ?? "", thread.cwd ?? ""].contains { $0.localizedCaseInsensitiveContains(needle) }
+        }
     }
-
-    private init(projectGroups: [CloudexProject], noProjectThreads: [CloudexThread]) {
-        self.projectGroups = projectGroups
-        self.noProjectThreads = noProjectThreads
-    }
-
-    func project(id: String) -> CloudexProject? {
-        projectGroups.first { $0.id == id }
-    }
-}
-
-private extension CloudexProject {
-    var sortedThreads: [CloudexThread] {
-        threads.sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
-    }
-
-    var withSortedThreads: CloudexProject {
-        CloudexProject(id: id, name: name, cwd: cwd, threads: sortedThreads, updatedAt: updatedAt)
-    }
-}
-
-private struct ProjectThreadsView: View {
-    @EnvironmentObject private var viewModel: AppViewModel
-    let project: CloudexProject
-    let threads: [CloudexThread]
-    @Binding var isPresented: Bool
 
     var body: some View {
-        List {
-            Section {
-                Button {
-                    viewModel.startNewChat(projectCWD: project.cwd)
-                    isPresented = false
-                } label: {
-                    Label("在此项目中新建对话", systemImage: "square.and.pencil")
+        let visible = visibleThreads
+        return NavigationStack {
+            List {
+                if let errorText {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(errorText).font(.subheadline).foregroundStyle(CloudexTheme.failure)
+                        Button("刷新") { Task { await reload() } }
+                            .frame(minHeight: 44)
+                            .disabled(loading || restoring != nil)
+                    }
+                }
+                if !visible.isEmpty {
+                    Section {
+                        ForEach(visible) { thread in
+                            row(thread)
+                        }
+                    } header: { Text(viewModel.serverProfileTitle).textCase(nil) }
+                } else if loading {
+                    ProgressView().frame(maxWidth: .infinity).accessibilityLabel("正在加载")
+                        .listRowBackground(Color.clear)
+                } else if errorText == nil {
+                    CloudexEmptyState(symbol: threads.isEmpty ? "archivebox" : "magnifyingglass",
+                        title: threads.isEmpty ? "没有已归档的对话" : "没有找到匹配的对话",
+                        detail: threads.isEmpty ? "此主机上已归档的对话会显示在这里。" : "试试项目名或对话标题。")
+                        .frame(maxWidth: .infinity)
+                        .listRowBackground(Color.clear)
                 }
             }
-
-            Section("对话") {
-                if threads.isEmpty {
-                    Text("这个项目还没有对话").foregroundStyle(.secondary)
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(CloudexTheme.homeCanvas)
+            .navigationTitle(cloudexLocalized("已归档"))
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, isPresented: $searching, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: Text("搜索已归档对话"))
+            .refreshable { if !loading && restoring == nil && selected == nil { await reload() } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }.disabled(restoring != nil)
                 }
-                ForEach(threads) { thread in
-                    ThreadRow(thread: thread)
-                        .equatable()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            Task {
-                                await viewModel.openThread(thread, projectCWD: project.cwd)
-                                isPresented = false
-                            }
-                        }
-                        .swipeActions {
-                            Button(role: .destructive) {
-                                Task { await viewModel.archive(thread.id) }
-                            } label: {
-                                Label("归档", systemImage: "archivebox")
-                            }
-                        }
-                }
+            }
+            .alert(cloudexLocalized("恢复对话"), isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
+                   presenting: selected) { thread in
+                Button("取消", role: .cancel) {}
+                Button("恢复") { restore(thread) }
+            } message: { thread in
+                Text(thread.title + "\n\n" + cloudexLocalized(thread.archiveScope == "codex"
+                    ? "此对话也会在 Codex 中恢复。排队消息仍会暂停。"
+                    : "仅在这台主机的 Cloudex 中恢复。排队消息仍会暂停。"))
             }
         }
-        .navigationTitle(project.displayName)
-        .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(restoring != nil)
+        .task { await reload() }
     }
-}
 
-private struct ProjectRow: View, Equatable {
-    let project: CloudexProject
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "folder")
-                .foregroundStyle(.blue)
-                .frame(width: 30)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(project.displayName)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(cloudexLocalized("%lld 个对话", Int64(project.threads.count)))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+    private func row(_ thread: CloudexThread) -> some View {
+        let scope = thread.archiveScope == "codex" ? "Codex" : "Cloudex"
+        let cwd = thread.cwd.map { ($0 as NSString).lastPathComponent } ?? ""
+        let updated = DateFormatting.compact(from: thread.updatedAt)
+        return Button { selected = thread } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(thread.title).font(.body.weight(.medium)).lineLimit(3)
+                    Text([scope, cwd, updated].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.footnote).foregroundStyle(CloudexTheme.secondary).lineLimit(2)
+                }
+                .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if restoring == thread.id { ProgressView() }
+                else {
+                    Image(systemName: "arrow.uturn.backward.circle")
+                        .font(.title2)
+                        .foregroundStyle(CloudexTheme.accent)
+                        .accessibilityHidden(true)
+                }
             }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 2)
+        .buttonStyle(.plain)
+        .disabled(restoring != nil || loading)
+        .accessibilityHint("恢复对话")
+    }
+
+    private func reload() async {
+        loading = true
+        defer { loading = false }
+        do {
+            threads = try await viewModel.archivedThreads(generation: generation)
+            errorText = nil
+        } catch is CancellationError {}
+        catch { errorText = error.localizedDescription }
+    }
+
+    private func restore(_ thread: CloudexThread) {
+        guard restoring == nil, !loading else { return }
+        restoring = thread.id
+        errorText = nil
+        Task {
+            defer { restoring = nil }
+            do {
+                try await viewModel.restoreThread(thread, generation: generation)
+                threads.removeAll { $0.id == thread.id }
+                if threads.isEmpty { searching = false }
+            } catch is CancellationError { dismiss() }
+            catch APIClientError.server(status: 409, message: _) {
+                threads.removeAll { $0.id == thread.id }
+                await reload()
+                if errorText == nil { errorText = cloudexLocalized("对话已变化，请重新核对归档范围。") }
+            } catch { errorText = error.localizedDescription }
+        }
     }
 }
 
 private struct ThreadRow: View, Equatable {
     let thread: CloudexThread
     var projectTitle: String?
-    var needsAction = false
-
-    private var waiting: Bool {
-        needsAction || thread.awaitingAction
-    }
+    let waiting: Bool
+    let running: Bool
 
     private func metadata(updated: String, tint: Color, project: String?) -> some View {
         HStack(spacing: 6) {
-            if waiting || thread.isActive {
+            if waiting || running {
                 Text(cloudexLocalized(waiting ? "待处理" : "运行中"))
                     .fontWeight(.semibold)
                     .foregroundStyle(tint)
@@ -1603,11 +1747,11 @@ private struct ThreadRow: View, Equatable {
         let tint = waiting ? CloudexTheme.attention : CloudexTheme.accent
         let updated = DateFormatting.compact(from: thread.updatedAt)
         return HStack(spacing: prominent ? 12 : 10) {
-            Image(systemName: waiting ? "exclamationmark.bubble.fill" : thread.isActive ? "waveform" : "bubble.left")
+            Image(systemName: waiting ? "exclamationmark.bubble.fill" : running ? "waveform" : "bubble.left")
                 .font(.system(size: prominent ? 18 : 15, weight: .medium))
-                .foregroundStyle(waiting || thread.isActive ? tint : CloudexTheme.secondary)
+                .foregroundStyle(waiting || running ? tint : CloudexTheme.secondary)
                 .frame(width: prominent ? 36 : 24, height: 36)
-                .background(prominent ? (waiting || thread.isActive ? tint : CloudexTheme.secondary).opacity(0.10) : .clear, in: Circle())
+                .background(prominent ? (waiting || running ? tint : CloudexTheme.secondary).opacity(0.10) : .clear, in: Circle())
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(thread.title)
@@ -1615,7 +1759,7 @@ private struct ThreadRow: View, Equatable {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                if prominent || waiting || thread.isActive || !updated.isEmpty {
+                if prominent || waiting || running || !updated.isEmpty {
                     ViewThatFits(in: .horizontal) {
                         metadata(updated: updated, tint: tint, project: projectTitle)
                         if let projectTitle {

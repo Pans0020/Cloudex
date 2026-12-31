@@ -42,6 +42,8 @@ struct CurrentTaskSnapshot: Codable {
     let title: String
     let activeCount: Int
     let updatedAt: Date
+    var waitingCount: Int? = nil
+    var openURL: URL? = nil
 
     static func load() -> CurrentTaskSnapshot? {
         guard let data = UserDefaults(suiteName: CloudexShared.groupID)?.data(forKey: "currentTask") else { return nil }

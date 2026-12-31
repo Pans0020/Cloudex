@@ -20,11 +20,13 @@ Cloudex connects your iPhone or iPad to the coding agents on your computer. Open
 
 ## What you can do
 
-- **Find work quickly.** Pending approvals and active conversations come first. Search messages, pin a thread, or start in a specific project. On iPad, keep the list open alongside a conversation or hide it for reading.
+- **Find work quickly.** Filter recent conversations by pending requests, activity or drafts. Search across projects and pin a thread. On supported hosts, rename, archive and restore main conversations. On iPad, keep the list alongside a conversation or hide it for reading.
+- **Return to a specific turn.** Search the conversation directory for a question or reply and jump to the matching text. Save bookmarks on your device. Tap the title for usage, goal status and budget, or copy a terminal resume command when available.
 - **Follow agents.** Open the subagent summary in a parent conversation for the current status of each child. Tap a child for its read-only history and its own children. Background tasks stay out of the main list.
 - **Send with context.** Choose from the host's models, reasoning levels, supported speeds and modes. Check the active task before steering or stopping it. Queue follow-ups while the agent works.
-- **Revise a question.** Tap the pencil on an eligible Codex message, edit the text and keep or remove attachments. Sending creates a branch at that point. The original conversation and its draft stay intact. If delivery is uncertain, check history before sending again.
-- **Review changes.** Browse project files, previews and Git changes. Attach a file or photo, dictate a draft, or share content from another app. The widget shows the last synchronized state.
+- **Revise a question.** Tap the pencil on an eligible Codex message, edit the text and keep or remove attachments. Sending creates a branch at that point. The original conversation and its draft stay intact. When the original is still listed, you can return to it from the branch. If delivery is uncertain, check history before sending again.
+- **Review changes.** Browse project files, previews and Git changes. Attach a file or photo, dictate a draft, or share content from another app.
+- **Check progress at a glance.** The widget counts main conversations, including work in their subagents. Pending requests take priority. Tap a task in the widget or a result notification to reopen the current host’s main conversation. In Settings, Sync Status shows the route, the last host check, event subscriptions, Codex control and the history source separately.
 
 ## Start the controller
 

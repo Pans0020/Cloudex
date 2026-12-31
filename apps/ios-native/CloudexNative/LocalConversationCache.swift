@@ -77,8 +77,7 @@ final class LocalConversationCache: Sendable {
             guard let status = turn.status?.lowercased(),
                   !["inprogress", "in_progress", "active", "running"].contains(status) else { return turn }
             let items = turn.items ?? []
-            let finalAgentIndex = items.lastIndex { $0.type == "agentMessage" && $0.phase == "final_answer" || $0.type == "plan" }
-                ?? items.lastIndex { $0.type == "agentMessage" || $0.type == "plan" }
+            let finalAgentIndex = turn.finalAnswerIndex
             let visibleItems = items.enumerated().compactMap { index, item -> TurnItem? in
                 // Keep the same receipts and artifacts as a compact server page, even offline.
                 if item.type == "userMessage" || index == finalAgentIndex || item.attachments?.isEmpty == false

@@ -69,7 +69,11 @@ struct APIClient {
               var components = URLComponents(string: normalizedBaseURL + path) else {
             throw APIClientError.invalidServerURL
         }
-        if !queryItems.isEmpty { components.queryItems = queryItems }
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+            // URLSearchParams on the controller treats a literal '+' as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         guard let url = components.url else { throw APIClientError.invalidServerURL }
         return url
     }
@@ -191,7 +195,10 @@ struct APIClient {
         guard let http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let message = object?["error"] as? String ?? String(data: data, encoding: .utf8) ?? ""
+            var message = object?["error"] as? String ?? String(data: data, encoding: .utf8) ?? ""
+            if object?["queuePaused"] as? Bool == true {
+                message += "\n" + cloudexLocalized("队列已暂停，请刷新核对归档结果，确认后再继续队列。")
+            }
             if let unconfirmed = object?["sendUnconfirmed"] as? Bool {
                 throw APIClientError.submission(message: message, unconfirmed: unconfirmed)
             }

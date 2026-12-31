@@ -121,6 +121,21 @@ struct SettingsView: View {
         let others = viewModel.serverProfiles.filter { $0.id != viewModel.selectedServerProfileID }
         let iconSize: CGFloat = 44
         return Section {
+            if viewModel.activeServerProfile != nil || viewModel.isConnected {
+                NavigationLink {
+                    SyncStatusView(diagnostics: viewModel.syncDiagnostics)
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: "waveform.path.ecg")
+                            .foregroundStyle(CloudexTheme.accent)
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .frame(width: iconSize)
+                            .accessibilityHidden(true)
+                        Text("同步状态")
+                    }
+                }
+                .accessibilityIdentifier("sync-diagnostics")
+            }
             Button {
                 showingQRCodeScanner = true
             } label: {
@@ -243,13 +258,110 @@ struct SettingsView: View {
             if isConnecting || (!viewModel.isConnected && viewModel.isRefreshing) {
                 Label("正在连接…", systemImage: "clock").foregroundStyle(CloudexTheme.secondary)
             } else if viewModel.isConnected {
-                Label(cloudexLocalized("已连接 · %@", viewModel.activeConnectionTitle), systemImage: "checkmark.circle.fill")
+                Label(cloudexLocalized("主机可达 · %@", viewModel.activeConnectionTitle), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(CloudexTheme.accent)
             } else {
                 Label("未连接", systemImage: "exclamationmark.circle").foregroundStyle(CloudexTheme.attention)
             }
         }
         .font(.subheadline.weight(.medium))
+    }
+}
+
+private struct SyncStatusView: View {
+    @EnvironmentObject private var viewModel: AppViewModel
+    @ObservedObject var diagnostics: SyncDiagnostics
+
+    var body: some View {
+        Form {
+            Section {
+                status("主机状态", diagnostics.reachability, yes: "可达", no: "检查失败",
+                       unknown: "尚未检查", id: "sync-host")
+                row("当前线路", viewModel.activeConnectionTitle, id: "sync-route")
+                row("上次检查", checkedAt, id: "sync-checked-at")
+                if let elapsed = diagnostics.elapsedMs {
+                    row("检查耗时", cloudexLocalized("%lld 毫秒", Int64(elapsed)), id: "sync-elapsed")
+                }
+            } header: {
+                if viewModel.activeServerProfile != nil {
+                    Text(viewModel.serverProfileTitle).textCase(nil)
+                }
+            } footer: {
+                if diagnostics.elapsedMs != nil {
+                    Text("检查耗时包括网络请求和切换线路的时间。")
+                }
+            }
+            .listRowBackground(CloudexTheme.surface)
+
+            Section {
+                status("全局事件", viewModel.globalStreamOpen, yes: "已订阅", no: "未订阅", id: "sync-global-stream")
+                status("当前对话", viewModel.selectedThreadStreamOpen, yes: "已订阅", no: "未订阅",
+                       unknown: "未选择对话", id: "sync-thread-stream")
+            } header: {
+                Text("事件订阅")
+            } footer: {
+                Text("主机收到新内容后才会推送。桌面版和 CLI 的回复可能分批显示。")
+            }
+            .listRowBackground(CloudexTheme.surface)
+
+            if viewModel.selectedAgentProvider == .codex {
+                Section {
+                    status("控制通道", diagnostics.codexConnected, yes: "已连接", no: "未连接", id: "sync-codex")
+                    row("历史来源", historySource, id: "sync-history")
+                    if diagnostics.historySource == "cli-local" {
+                        status("读取压缩记录", diagnostics.compressedHistory, yes: "支持", no: "不支持",
+                               id: "sync-compressed")
+                    }
+                } header: {
+                    Text(verbatim: "Codex").textCase(nil)
+                } footer: {
+                    if diagnostics.historySource == "cli-local" {
+                        Text("读取主机本地记录不依赖 Codex 控制通道。")
+                    }
+                }
+                .listRowBackground(CloudexTheme.surface)
+            }
+        }
+        .listSectionSpacing(12)
+        .scrollContentBackground(.hidden)
+        .background(CloudexTheme.homeCanvas)
+        .navigationTitle("同步状态")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var checkedAt: String {
+        guard let date = diagnostics.checkedAt else { return cloudexLocalized("尚未检查") }
+        return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .standard)
+    }
+
+    private var historySource: String {
+        switch diagnostics.historySource {
+        case "cli-local": cloudexLocalized("主机本地记录")
+        case "api-only": "Codex app-server"
+        default: cloudexLocalized("未知")
+        }
+    }
+
+    private func status(_ title: String, _ state: Bool?, yes: String, no: String,
+                        unknown: String = "未知", id: String) -> some View {
+        let value = state.map { $0 ? yes : no } ?? unknown
+        let color = state.map { $0 ? CloudexTheme.accent : CloudexTheme.attention } ?? CloudexTheme.secondary
+        return row(title, cloudexLocalized(value), color: color, id: id)
+    }
+
+    private func row(_ title: String, _ value: String, color: Color = CloudexTheme.secondary, id: String) -> some View {
+        let label = cloudexLocalized(title)
+        return LabeledContent {
+            Text(value).monospacedDigit().foregroundStyle(color)
+        } label: {
+            Text(label)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(value)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityIdentifier(id)
     }
 }
 

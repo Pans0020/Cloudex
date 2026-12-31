@@ -4,6 +4,7 @@ import Combine
 @MainActor
 final class ComposerDraft: ObservableObject {
     private let defaults: UserDefaults
+    let presenceChanged = PassthroughSubject<Void, Never>()
     private(set) var key: String?
     private(set) var unresolved: [ChatMessage] = []
     private var unassigned = false
@@ -14,17 +15,20 @@ final class ComposerDraft: ObservableObject {
         didSet {
             guard let key, text != oldValue else { return }
             defaults.set(text.isEmpty ? nil : text, forKey: key)
+            if text.isEmpty != oldValue.isEmpty { presenceChanged.send() }
         }
     }
 
     func saveFiles(_ files: [RemoteFileEntry]) {
         guard let key else { return }
         defaults.set(files.isEmpty ? nil : try? JSONEncoder().encode(files), forKey: key + ".files")
+        presenceChanged.send()
     }
 
     func saveSteering(_ pending: String) {
         guard let key else { return }
         defaults.set(pending.isEmpty ? nil : pending, forKey: key + ".steer")
+        presenceChanged.send()
     }
 
     // A POST can finish after navigation or an app restart. Save its contents before
@@ -47,8 +51,35 @@ final class ComposerDraft: ObservableObject {
         store(unresolved + [copy], at: key)
     }
 
+    private nonisolated static func storagePrefix(_ profile: String) -> String {
+        "cloudex.composer.\(profile.utf8.count):\(profile)"
+    }
+
     private func storageKey(_ profile: String, _ target: String) -> String {
-        "cloudex.composer.\(profile.utf8.count):\(profile)\(target.utf8.count):\(target)"
+        Self.storagePrefix(profile) + "\(target.utf8.count):\(target)"
+    }
+
+    // Only read preference keys. A thread ID can itself end in ".files" or
+    // ".outgoing", so split on the encoded UTF-8 length before testing suffixes.
+    static func threadIDs(profile: String, suite: String?) async -> Set<String> {
+        await Task.detached(priority: .utility) { () -> Set<String> in
+            let domain = suite.map { $0 as CFString } ?? kCFPreferencesCurrentApplication
+            let keys = CFPreferencesCopyKeyList(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String] ?? []
+            let prefix = storagePrefix(profile).utf8
+            let thread = "thread:".utf8
+            var ids = Set<String>()
+            for key in keys where key.utf8.starts(with: prefix) {
+                let encoded = key.utf8.dropFirst(prefix.count)
+                guard let colon = encoded.firstIndex(of: UInt8(ascii: ":")),
+                      let size = Int(String(decoding: encoded[..<colon], as: UTF8.self)) else { continue }
+                let target = encoded[encoded.index(after: colon)...]
+                guard target.starts(with: thread), size > thread.count, size <= target.count,
+                      ["", ".files", ".steer"].contains(String(decoding: target.dropFirst(size), as: UTF8.self)),
+                      let id = String(bytes: target.prefix(size).dropFirst(thread.count), encoding: .utf8) else { continue }
+                ids.insert(id)
+            }
+            return ids
+        }.value
     }
 
     // Thread creation may succeed even when its first turn fails. Keep that

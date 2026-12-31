@@ -19,6 +19,11 @@ struct CloudexNativeApp: App {
                 .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--ui-dark-fixture") ? .dark : nil)
                 #endif
                 .environmentObject(viewModel)
+                .onOpenURL { url in
+                    if let target = viewModel.widgetLinks.destination(for: url) {
+                        CloudexAppDelegate.notifications.navigate(to: target)
+                    }
+                }
                 .onAppear {
                     CloudexAppDelegate.notifications.attach(viewModel: viewModel)
                     CloudexAppDelegate.notifications.setAppIsInForeground(scenePhase == .active)
@@ -58,7 +63,11 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
 
     private weak var viewModel: AppViewModel?
     private var appIsInForeground = true
-    private var pendingReview: (id: String, key: String)?
+    private enum Route {
+        case review(String, String)
+        case task(TaskDestination)
+    }
+    private var pendingRoute: Route?
 
     func configure() {
         #if DEBUG
@@ -83,18 +92,28 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
 
     @MainActor func attach(viewModel: AppViewModel) {
         self.viewModel = viewModel
-        openPendingReview()
+        openPendingRoute()
     }
 
     @MainActor func setAppIsInForeground(_ value: Bool) {
         appIsInForeground = value
-        if value { openPendingReview() }
+        if value { openPendingRoute() }
     }
 
-    @MainActor private func openPendingReview() {
-        guard appIsInForeground, let viewModel, let review = pendingReview else { return }
-        pendingReview = nil
-        Task { await viewModel.handleApprovalNotification(id: review.id, requestKey: review.key, decision: nil) }
+    @MainActor func navigate(to target: TaskDestination) {
+        pendingRoute = .task(target)
+        openPendingRoute()
+    }
+
+    @MainActor private func openPendingRoute() {
+        guard appIsInForeground, let viewModel, let route = pendingRoute else { return }
+        pendingRoute = nil
+        switch route {
+        case let .review(id, key):
+            Task { await viewModel.handleApprovalNotification(id: id, requestKey: key, decision: nil) }
+        case let .task(destination):
+            Task { await viewModel.openTask(destination) }
+        }
     }
 
     func scheduleApproval(_ approval: ApprovalRequest) {
@@ -121,7 +140,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         center.removeDeliveredNotifications(withIdentifiers: ["approval-\(approvalID)"])
     }
 
-    func scheduleTaskResult(threadID: String, title: String, success: Bool, detail: String? = nil) {
+    func scheduleTaskResult(destination: TaskDestination, title: String, success: Bool, detail: String? = nil) {
         let enabled = UserDefaults.standard.object(
             forKey: success ? "cloudex.notifyTaskSuccess" : "cloudex.notifyTaskFailure"
         ) as? Bool ?? true
@@ -130,9 +149,10 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         content.title = cloudexLocalized(success ? "任务已完成" : "任务失败")
         content.body = detail?.isEmpty == false ? "\(title)\n\(detail!)" : title
         content.sound = .default
-        content.userInfo = ["threadID": threadID]
+        guard let data = try? JSONEncoder().encode(destination) else { return }
+        content.userInfo = ["taskDestination": data]
         let request = UNNotificationRequest(
-            identifier: "task-result-\(threadID)-\(UUID().uuidString)",
+            identifier: "task-result-\(UUID().uuidString)",
             content: content,
             trigger: nil
         )
@@ -161,15 +181,25 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        guard let approvalID = response.notification.request.content.userInfo["approvalID"] as? String,
-              let requestKey = response.notification.request.content.userInfo["requestKey"] as? String else {
+        let content = response.notification.request.content
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+           let data = content.userInfo["taskDestination"] as? Data,
+           let target = try? JSONDecoder().decode(TaskDestination.self, from: data) {
+            Task { @MainActor [weak self] in
+                self?.navigate(to: target)
+                completionHandler()
+            }
+            return
+        }
+        guard let approvalID = content.userInfo["approvalID"] as? String,
+              let requestKey = content.userInfo["requestKey"] as? String else {
             completionHandler()
             return
         }
         if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
             Task { @MainActor [weak self] in
-                self?.pendingReview = (approvalID, requestKey)
-                self?.openPendingReview()
+                self?.pendingRoute = .review(approvalID, requestKey)
+                self?.openPendingRoute()
                 completionHandler()
             }
             return

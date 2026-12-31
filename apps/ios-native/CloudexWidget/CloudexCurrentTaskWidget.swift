@@ -8,47 +8,158 @@ struct CurrentTaskEntry: TimelineEntry {
 
 struct CurrentTaskProvider: TimelineProvider {
     func placeholder(in context: Context) -> CurrentTaskEntry {
-        CurrentTaskEntry(date: Date(), snapshot: CurrentTaskSnapshot(
-            hostName: "Mac", title: "正在运行的任务", activeCount: 1, updatedAt: Date()))
+        let now = Date()
+        return CurrentTaskEntry(date: now, snapshot: CurrentTaskSnapshot(
+            hostName: "Mac", title: String(localized: "发布前检查"),
+            activeCount: 2, updatedAt: now, waitingCount: 1))
     }
 
     func getSnapshot(in context: Context, completion: @escaping (CurrentTaskEntry) -> Void) {
-        completion(CurrentTaskEntry(date: Date(), snapshot: CurrentTaskSnapshot.load()))
+        // Gallery previews must never disclose a user's host or conversation.
+        completion(context.isPreview ? placeholder(in: context) : CurrentTaskEntry(date: Date(), snapshot: CurrentTaskSnapshot.load()))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<CurrentTaskEntry>) -> Void) {
-        completion(Timeline(entries: [CurrentTaskEntry(date: Date(), snapshot: CurrentTaskSnapshot.load())],
-                            policy: .after(Date().addingTimeInterval(15 * 60))))
+        let now = Date()
+        let snapshot = CurrentTaskSnapshot.load()
+        let refresh = now.addingTimeInterval(15 * 60)
+        var entries = [CurrentTaskEntry(date: now, snapshot: snapshot)]
+        // WidgetKit may defer its next refresh past midnight. At that point
+        // replace the time-only label with the date without requesting a sync.
+        if let snapshot, Calendar.current.isDate(snapshot.updatedAt, inSameDayAs: now),
+           let midnight = Calendar.current.dateInterval(of: .day, for: now)?.end, midnight <= refresh {
+            entries.append(CurrentTaskEntry(date: midnight, snapshot: snapshot))
+        }
+        completion(Timeline(entries: entries, policy: .after(refresh)))
     }
 }
 
 struct CurrentTaskWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var renderingMode
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
     let entry: CurrentTaskEntry
 
+    private var medium: Bool { family == .systemMedium }
+    private var accessory: Bool { family == .accessoryRectangular }
+    private var accent: Color {
+        guard renderingMode == .fullColor else { return .primary }
+        return scheme == .dark ? Color(red: 0.49, green: 0.83, blue: 0.77) : Color(red: 0.08, green: 0.40, blue: 0.37)
+    }
+    private var attention: Color {
+        guard renderingMode == .fullColor else { return .primary }
+        return scheme == .dark ? Color(red: 1, green: 0.72, blue: 0.34) : Color(red: 0.63, green: 0.31, blue: 0.02)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Image(systemName: "server.rack")
-                Text(entry.snapshot?.hostName ?? "Cloudex").lineLimit(1)
-            }
-            .font(.caption.weight(.semibold))
-            Text(entry.snapshot?.title ?? "打开 Cloudex 查看任务")
-                .font(family == .accessoryRectangular ? .caption : .headline)
-                .lineLimit(family == .accessoryRectangular ? 2 : 3)
-            if family != .accessoryRectangular {
-                Text("\(entry.snapshot?.activeCount ?? 0) 个运行中")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if let updatedAt = entry.snapshot?.updatedAt {
-                    Text("上次同步 \(updatedAt, style: .relative)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            if let snapshot = entry.snapshot {
+                HStack(spacing: 6) {
+                    host(snapshot.hostName)
+                    if medium || accessory {
+                        Spacer(minLength: 0)
+                        lastSync(snapshot.updatedAt).layoutPriority(1)
+                    }
                 }
+                Spacer(minLength: accessory ? 0 : 4)
+                Text(verbatim: title(snapshot))
+                    .font(accessory ? .caption.weight(.semibold) : medium ? .title3.weight(.semibold) : .headline)
+                    .lineLimit(accessory || typeSize >= .xxLarge ? 1 : 2)
+                    .minimumScaleFactor(0.85)
+                    .privacySensitive()
+                Spacer(minLength: accessory ? 0 : 5)
+                ViewThatFits(in: .horizontal) {
+                    counts(snapshot, compact: false).fixedSize(horizontal: true, vertical: false)
+                    counts(snapshot, compact: true)
+                }
+                if family == .systemSmall {
+                    lastSync(snapshot.updatedAt).padding(.top, 4)
+                }
+            } else {
+                host("Cloudex")
+                if !accessory { Spacer(minLength: 6) }
+                Text("打开 Cloudex 同步对话")
+                    .font(accessory ? .caption : .headline)
+                    .lineLimit(accessory ? 2 : 3)
+                    .minimumScaleFactor(0.85)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .containerBackground(.fill.tertiary, for: .widget)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .containerBackground(for: .widget) {
+            scheme == .dark ? Color(red: 0.066, green: 0.077, blue: 0.081) : Color(red: 0.96, green: 0.98, blue: 0.97)
+        }
+        .widgetURL(entry.snapshot?.openURL)
+    }
+
+    private func host(_ name: String) -> some View {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return HStack(spacing: 5) {
+            Image(systemName: "server.rack")
+                .foregroundStyle(accent)
+                .widgetAccentable()
+                .accessibilityHidden(true)
+            Text(verbatim: trimmed.isEmpty ? "Cloudex" : trimmed)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .privacySensitive(!trimmed.isEmpty && entry.snapshot != nil)
+        }
+        .font(accessory ? .caption2.weight(.medium) : .caption.weight(.semibold))
+    }
+
+    private func title(_ snapshot: CurrentTaskSnapshot) -> String {
+        let title = snapshot.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if !title.isEmpty { return title }
+        if snapshot.activeCount > 0 || (snapshot.waitingCount ?? 0) > 0 { return String(localized: "未命名对话") }
+        return String(localized: "无运行任务")
+    }
+
+    private func counts(_ snapshot: CurrentTaskSnapshot, compact: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: medium ? 22 : 10) {
+            // Older snapshots only recorded the running count.
+            if let waiting = snapshot.waitingCount {
+                count(waiting, label: "待处理", symbol: "exclamationmark.bubble.fill", tint: attention, compact: compact)
+            }
+            count(snapshot.activeCount, label: "运行中", symbol: "waveform", tint: accent, compact: compact)
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+    }
+
+    private func count(_ value: Int, label: LocalizedStringKey, symbol: String, tint: Color, compact: Bool) -> some View {
+        let number = max(0, value)
+        return HStack(alignment: .firstTextBaseline, spacing: 4) {
+            if compact || medium { Image(systemName: symbol) }
+            Text(number, format: .number.notation(.compactName))
+                .font(accessory ? .caption.bold() : medium ? .title2.bold() : .subheadline.bold())
+                .monospacedDigit()
+            if !compact { Text(label).foregroundStyle(.primary) }
+        }
+        .font(medium ? .subheadline : .caption2)
+        .foregroundStyle(number > 0 ? tint : Color.secondary)
+        .widgetAccentable(number > 0)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(label))
+        .accessibilityValue(Text(number, format: .number))
+    }
+
+    private func lastSync(_ date: Date) -> some View {
+        // A clock alone would make yesterday's snapshot look current.
+        let today = Calendar.current.isDate(date, inSameDayAs: entry.date)
+        return HStack(spacing: 4) {
+            if accessory { Image(systemName: "clock") }
+            else { Text("上次同步") }
+            if today { Text(date, style: .time) }
+            else { Text(verbatim: date.formatted(date: .numeric, time: medium ? .shortened : .omitted)) }
+        }
+        .font(.caption2)
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("上次同步")
+        .accessibilityValue(Text(date, format: .dateTime.month().day().hour().minute()))
     }
 }
 
@@ -61,7 +172,7 @@ struct CloudexCurrentTaskWidget: Widget {
             CurrentTaskWidgetView(entry: entry)
         }
         .configurationDisplayName("当前任务")
-        .description("查看最近同步的主机和任务状态")
+        .description("查看待处理和运行中的主会话数及上次同步时间。")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
     }
 }

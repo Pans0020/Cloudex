@@ -158,6 +158,7 @@ let queue = makeQueue();
 let fault = {};
 let forbiddenRequests = 0;
 let indexReads = 0;
+let healthReads = 0;
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   if (url.pathname === "/fixture-control") {
@@ -171,9 +172,16 @@ const server = http.createServer(async (req, res) => {
     }
     const snapshot = await queue.list("ui-CV");
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, items: snapshot.items })); return;
+    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, healthReads, items: snapshot.items })); return;
   }
   if (url.pathname === "/forbidden-network") { forbiddenRequests++; res.end("forbidden"); return; }
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    healthReads++;
+    if (fault.healthUnavailable) {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Health check unavailable" })); return;
+    }
+  }
   if (req.method === "GET" && url.pathname.endsWith("/message-index")) indexReads++;
   if ((req.method === "GET" && (/^\/api\/(projects|events|approvals|inputs|health)$/.test(url.pathname)
       || /^\/api\/threads\/[\da-f-]+(?:\/stream|\/goal|\/message-index|\/turns\/\w+)?$/.test(url.pathname)))

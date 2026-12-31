@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A60000000000000000000001 /* ConversationInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000001 /* ConversationInfo.swift */; };
+		A60000000000000000000002 /* TaskNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000002 /* TaskNavigation.swift */; };
 		A50000000000000000000001 = {isa = PBXBuildFile; fileRef = B50000000000000000000001; };
 		A40000000000000000000001 = {isa = PBXBuildFile; fileRef = B40000000000000000000001; };
 		A30000000000000000000001 = {isa = PBXBuildFile; fileRef = B30000000000000000000001; };
@@ -43,9 +45,14 @@
 		A0000000000000000000001C /* SharedInbox.swift in Widget Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000017 /* SharedInbox.swift */; };
 		A0000000000000000000001D /* CloudexShare.appex in Embed Extensions */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001C /* CloudexShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A0000000000000000000001E /* CloudexWidget.appex in Embed Extensions */ = {isa = PBXBuildFile; fileRef = B00000000000000000000020 /* CloudexWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A00000000000000000000024 /* en.lproj/Localizable.strings in Widget Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000011 /* en.lproj/Localizable.strings */; };
+		A00000000000000000000025 /* zh-Hant.lproj/Localizable.strings in Widget Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000012 /* zh-Hant.lproj/Localizable.strings */; };
+		A00000000000000000000026 /* ja.lproj/Localizable.strings in Widget Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* ja.lproj/Localizable.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		B60000000000000000000001 /* ConversationInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationInfo.swift; sourceTree = "<group>"; };
+		B60000000000000000000002 /* TaskNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskNavigation.swift; sourceTree = "<group>"; };
 		B50000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilePreview.swift; sourceTree = "<group>"; };
 		B40000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudexTheme.swift; sourceTree = "<group>"; };
 		B30000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChatList.swift; sourceTree = "<group>"; };
@@ -147,6 +154,8 @@
 				B40000000000000000000001 /* CloudexTheme.swift */,
 				B50000000000000000000001,
 				B00000000000000000000006 /* ContentView.swift */,
+				B60000000000000000000001 /* ConversationInfo.swift */,
+				B60000000000000000000002 /* TaskNavigation.swift */,
 				B00000000000000000000007 /* SidebarView.swift */,
 				B00000000000000000000008 /* SettingsView.swift */,
 				B00000000000000000000009 /* RemoteFilePickerView.swift */,
@@ -258,7 +267,11 @@
 
 /* Begin PBXResourcesBuildPhase section */
 		D00000000000000000000007 /* Share Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		D0000000000000000000000A /* Widget Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		D0000000000000000000000A /* Widget Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (
+			A00000000000000000000024 /* en.lproj/Localizable.strings in Widget Resources */,
+			A00000000000000000000025 /* zh-Hant.lproj/Localizable.strings in Widget Resources */,
+			A00000000000000000000026 /* ja.lproj/Localizable.strings in Widget Resources */,
+		); runOnlyForDeploymentPostprocessing = 0; };
 		D00000000000000000000003 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -294,6 +307,8 @@
 				A30000000000000000000001 /* NativeChatList.swift in Sources */,
 				A40000000000000000000001 /* CloudexTheme.swift in Sources */,
 				A00000000000000000000006 /* ContentView.swift in Sources */,
+				A60000000000000000000001 /* ConversationInfo.swift in Sources */,
+				A60000000000000000000002 /* TaskNavigation.swift in Sources */,
 				A00000000000000000000007 /* SidebarView.swift in Sources */,
 				A00000000000000000000008 /* SettingsView.swift in Sources */,
 				A00000000000000000000009 /* RemoteFilePickerView.swift in Sources */,

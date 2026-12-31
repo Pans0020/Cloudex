@@ -30,12 +30,14 @@ private final class ProbeProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let attempt = Self.state.record(request)
         let stream = request.url?.host == "stream.invalid"
-        let fail = request.url?.host == "fail.invalid"
+        let paused = request.url?.path == "/archive"
+        let fail = request.url?.host == "fail.invalid" || paused
         let work = DispatchWorkItem { [self] in
             let response = HTTPURLResponse(url: request.url!, statusCode: fail ? 503 : 200,
                 httpVersion: "HTTP/1.1", headerFields: ["Content-Type": stream ? "text/event-stream" : "application/json"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            let body = stream ? "id: epoch:\(attempt + 6)\nevent: notification\ndata: \(attempt)\n\n"
+            let body = paused ? #"{"error":"Unknown archive outcome","queuePaused":true,"sendUnconfirmed":true}"#
+                : stream ? "id: epoch:\(attempt + 6)\nevent: notification\ndata: \(attempt)\n\n"
                 : #"{"value":""# + (request.url?.host == "fast.invalid" ? "fast" : "slow") + #""}"#
             client?.urlProtocol(self, didLoad: Data(body.utf8))
             if !stream || attempt == 1 { client?.urlProtocolDidFinishLoading(self) }
@@ -54,6 +56,18 @@ private struct NetworkRecoveryCheck {
     @MainActor static func main() async throws {
         URLProtocol.registerClass(ProbeProtocol.self)
         defer { URLProtocol.unregisterClass(ProbeProtocol.self) }
+        let api = APIClient(serverURL: "https://example.invalid", token: "")
+        let query = try api.makeURL(path: "/index", queryItems: [
+            URLQueryItem(name: "q", value: "C++ A+B"), URLQueryItem(name: "path", value: "/docs/1+2&3"),
+        ])
+        precondition(query.absoluteString.contains("q=C%2B%2B%20A%2BB"))
+        precondition(query.absoluteString.contains("1%2B2%263"))
+        do {
+            let _: EmptyResponse = try await api.post("/archive")
+            preconditionFailure("An uncertain archive should not be treated as successful")
+        } catch APIClientError.submission(let message, let unconfirmed) {
+            precondition(unconfirmed && message.contains("Unknown archive outcome") && message.contains("队列已暂停"))
+        }
         let start = ContinuousClock.now
         let (available, value): (APIClient, ValueResponse) = try await APIClient.getFirstAvailable(
             "/read", servers: ["http://slow.invalid", "http://fast.invalid"], token: "")
@@ -79,7 +93,7 @@ private struct NetworkRecoveryCheck {
         let reads = ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests.filter { $0.httpMethod == "GET" } }
         precondition(reads.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData }, "Live snapshots used an HTTP cache")
         let writes = ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests.filter { $0.httpMethod == "POST" } }
-        precondition(writes.count == 1 && writes[0].timeoutInterval == 45, "A side-effecting write was retried or timed out early")
+        precondition(writes.map { $0.url?.path } == ["/archive", "/write"] && writes.allSatisfy { $0.timeoutInterval == 45 }, "A side-effecting write was retried or timed out early")
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ProbeProtocol.self]

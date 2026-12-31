@@ -46,8 +46,8 @@ func highlightedAttributedString(_ source: AttributedString, query: String?) -> 
           ) {
         guard let lower = AttributedString.Index(match.lowerBound, within: result),
               let upper = AttributedString.Index(match.upperBound, within: result) else { break }
-        result[lower..<upper].foregroundColor = .white
-        result[lower..<upper].backgroundColor = .blue
+        result[lower..<upper].foregroundColor = CloudexTheme.onAction
+        result[lower..<upper].backgroundColor = CloudexTheme.accent
         searchStart = match.upperBound
     }
     return result
@@ -171,6 +171,18 @@ enum AgentProvider: String, CaseIterable, Identifiable, Codable {
     case qwen
     case claude
 
+    // Match the controller's provider groups and default order. A missing or
+    // unfamiliar group must not exclude providers discovered on older hosts.
+    static func options(for group: String?) -> [AgentProvider]? {
+        switch group {
+        case "all": allCases
+        case "both": [.codex, .qwen]
+        case "codex-claude": [.codex, .claude]
+        case "qwen-claude": [.qwen, .claude]
+        default: group.flatMap { AgentProvider(rawValue: $0) }.map { [$0] }
+        }
+    }
+
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -193,8 +205,56 @@ struct HealthResponse: Codable {
     let codexConnected: Bool?
     let pendingApprovalCount: Int?
     let pendingInputCount: Int?
+    var threadRename: Bool? = nil
+    var threadUnarchive: Bool? = nil
+    var cliThreadUnarchive: Bool? = nil
+    var historySource: String? = nil
+    var threadGoal: Bool? = nil
+    var compressedHistory: Bool? = nil
+    var agentProvider: String? = nil
 
     var hasNoPendingRequests: Bool { pendingApprovalCount == 0 && pendingInputCount == 0 }
+}
+
+struct ThreadGoal: Decodable, Equatable, Sendable {
+    let threadId: String
+    let objective: String
+    let status: String
+    let tokenBudget: Int?
+    let tokensUsed: Int
+    let timeUsedSeconds: Int
+    let updatedAt: Int
+
+    var statusLabel: String {
+        switch status {
+        case "active": return cloudexLocalized("运行中")
+        case "paused": return cloudexLocalized("已暂停")
+        case "blocked": return cloudexLocalized("受阻")
+        case "usageLimited": return cloudexLocalized("已达用量上限")
+        case "budgetLimited": return cloudexLocalized("已达预算上限")
+        case "complete": return cloudexLocalized("已完成")
+        default: return cloudexLocalized("状态未知")
+        }
+    }
+
+    var budgetFraction: Double? {
+        guard let tokenBudget, tokenBudget > 0 else { return nil }
+        return min(1, Double(tokensUsed) / Double(tokenBudget))
+    }
+
+    func valid(for id: String) -> Bool {
+        threadId == id && tokensUsed >= 0 && (tokenBudget ?? 0) >= 0 && updatedAt >= 0
+            && timeUsedSeconds >= 0 && Double(timeUsedSeconds) < Double(Int.max)
+    }
+}
+
+struct ThreadGoalResponse: Decodable, Sendable {
+    let goal: ThreadGoal?
+}
+
+enum ThreadGoalEvent {
+    case changed(ThreadGoal?)
+    case refresh
 }
 
 struct CollaborationModesResponse: Decodable {
@@ -317,9 +377,7 @@ struct ServerProfile: Codable, Identifiable, Equatable {
 struct ServerOverview: Identifiable, Equatable {
     let id: String
     let isOnline: Bool
-    let projectCount: Int
-    let activeThreads: [String]
-    let pendingApprovalCount: Int
+    let work: CurrentWork
     let projects: [CloudexProject]
 }
 
@@ -523,7 +581,7 @@ struct CloudexProject: Codable, Identifiable, Equatable {
 
 struct CloudexThread: Codable, Identifiable, Equatable {
     let id: String
-    let name: String?
+    var name: String?
     let preview: String?
     let cwd: String?
     let status: ThreadStatus?
@@ -534,6 +592,7 @@ struct CloudexThread: Codable, Identifiable, Equatable {
     let provider: String?
     var reasoningEffort: String? = nil
     var syncRevision: String? = nil
+    var inheritedRevision: String? = nil
     var parentThreadId: String? = nil
     var agentNickname: String? = nil
     var agentRole: String? = nil
@@ -542,10 +601,12 @@ struct CloudexThread: Codable, Identifiable, Equatable {
     var threadSource: String? = nil
     var canAcceptDirectInput: Bool? = nil
     var subagents: [CloudexThread]? = nil
+    var archiveScope: String? = nil
+    var forkedFromId: String? = nil
 
     var title: String {
         let value = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let value, !value.isEmpty, !Self.isNoiseTitle(value) { return value }
+        if let value, !value.isEmpty { return value }
         let fallback = preview?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let fallback, !fallback.isEmpty { return fallback }
         return cloudexLocalized("未命名对话")
@@ -590,6 +651,22 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         }
     }
 
+    enum WorkStatus { case pending, running }
+
+    // A root counts once. A request at any depth outranks ongoing work.
+    func workStatus(requests: Set<String>) -> WorkStatus? {
+        if requests.contains(id) || awaitingAction || agentActivity == "waiting" { return .pending }
+        var running = isActive || agentActivity == "active"
+        for child in subagents ?? [] {
+            switch child.workStatus(requests: requests) {
+            case .pending: return .pending
+            case .running: running = true
+            case nil: break
+            }
+        }
+        return running ? .running : nil
+    }
+
     var descendants: [CloudexThread] {
         (subagents ?? []).flatMap { [$0] + $0.descendants }
     }
@@ -606,10 +683,6 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         AgentProvider(rawValue: provider ?? "") ?? .codex
     }
 
-    private static func isNoiseTitle(_ value: String) -> Bool {
-        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["exec", "apply_patch", "tool", "command"].contains(normalized)
-    }
 }
 
 struct CloudexUsage: Codable, Equatable {
@@ -617,6 +690,11 @@ struct CloudexUsage: Codable, Equatable {
     let last: TokenUsage?
     let modelContextWindow: Int?
     let updatedAt: Double?
+
+    var contextRemaining: Int? {
+        guard let window = modelContextWindow, window > 0, let used = last?.totalTokens, used >= 0 else { return nil }
+        return max(0, window - used)
+    }
 
     private enum CodingKeys: String, CodingKey {
         case total
@@ -700,7 +778,7 @@ struct ThreadStatus: Codable, Equatable {
 }
 
 struct ThreadDetail: Codable, Equatable {
-    let thread: CloudexThread
+    var thread: CloudexThread
     var turns: [CloudexTurn]
     var hasMoreBefore: Bool? = nil
     var nextBefore: String? = nil
@@ -740,6 +818,7 @@ struct MobileHistoryPage: Decodable {
 
 struct MessageIndexResponse: Codable {
     let data: [MessageIndexItem]
+    var query: String? = nil
 }
 
 struct MessageIndexItem: Codable, Identifiable, Equatable {
@@ -775,7 +854,7 @@ struct PendingMessageJump: Equatable {
 struct ThreadNavigationRequest: Equatable {
     let id = UUID()
     let threadID: String
-    var reviewingApproval = false
+    var showLatest = false
 }
 
 struct CloudexTurn: Codable, Equatable {
@@ -810,6 +889,18 @@ struct CloudexTurn: Codable, Equatable {
         // Older completed rollouts may not label their final answer.
         let stopped = failureDescription != nil
         return items.lastIndex { $0.type == "agentMessage" && (!stopped || $0.phase != "commentary") }
+    }
+
+    var directoryMessages: [MessageIndexItem] {
+        let last = finalAnswerIndex
+        return (items ?? []).enumerated().compactMap { position, item in
+            guard item.type == "userMessage" || position == last else { return nil }
+            let text = item.renderedText
+            guard !text.isEmpty else { return nil }
+            return MessageIndexItem(id: item.id ?? "\(id)-\(item.type)-\(position)", turnId: id,
+                role: item.type == "userMessage" ? "user" : "assistant", text: text,
+                createdAt: item.createdAt ?? startedAt)
+        }
     }
 
     var processDetailsAreLoaded: Bool {
@@ -1524,5 +1615,40 @@ enum DateFormatting {
 extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self
+    }
+}
+
+extension CloudexThread {
+    var isCodexMain: Bool {
+        (provider == nil || provider == AgentProvider.codex.rawValue) && !isSubagent && canAcceptDirectInput != false
+    }
+
+    var resumeCommand: String? {
+        guard isCodexMain, let session = UUID(uuidString: id) else { return nil }
+        return "codex resume " + session.uuidString.lowercased()
+    }
+
+    var isRestorable: Bool {
+        if isCodexMain { return archiveScope == "cloudex" || archiveScope == "codex" }
+        return (provider == AgentProvider.claude.rawValue || provider == AgentProvider.qwen.rawValue)
+            && archiveScope == "cloudex" && canArchive
+    }
+
+    var canArchive: Bool {
+        !isSubagent && canAcceptDirectInput != false && !hasUnfinishedWork
+    }
+
+    private var hasUnfinishedWork: Bool {
+        isActive || awaitingAction || ["active", "waiting", "pending"].contains(agentActivity)
+            || subagents?.contains(where: \.hasUnfinishedWork) == true
+    }
+
+    static func validName(_ name: String) -> Bool {
+        (1...200).contains(name.unicodeScalars.count) && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
+            && name.unicodeScalars.contains { !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint }
+            && !name.unicodeScalars.contains { scalar in
+                scalar.properties.generalCategory == .control || CharacterSet.newlines.contains(scalar)
+                    || (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
+            }
     }
 }

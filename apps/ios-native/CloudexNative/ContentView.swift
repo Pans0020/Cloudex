@@ -148,12 +148,11 @@ struct ContentView: View {
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var latestVisible = true
     @State private var footerID = "chat-footer-" + UUID().uuidString
-    @State private var messageJumpSnapshot: [MessageJumpItem] = []
     @State private var messageTextHighlight: MessageTextHighlight?
-    @State private var loadingJumpID: String?
+    @State private var loadingJump: PendingMessageJump?
     @State private var collapseProcessRequest = 0
     @State private var floatingCollapseVisible = false
-    @State private var showingTokenUsage = false
+    @State private var showingConversationInfo = false
     @State private var showingMessageDirectory = false
     @State private var taskTimerTurnID: String?
     @State private var taskTimerStartedAt: Double?
@@ -179,6 +178,32 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+        if let origin = viewModel.sourceConversation, expectedThreadID == viewModel.selectedThreadID {
+            Button {
+                composerFocused = false
+                Task { await viewModel.openSourceConversation(origin.id, from: expectedThreadID) }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch").accessibilityHidden(true)
+                    Text("原对话").fontWeight(.semibold).fixedSize()
+                    Text(origin.title).foregroundStyle(CloudexTheme.secondary)
+                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right").font(.caption.weight(.medium)).accessibilityHidden(true)
+                }
+                .font(.subheadline)
+                .foregroundStyle(CloudexTheme.accent)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .background(CloudexTheme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("open-source-conversation")
+            .accessibilityLabel(cloudexLocalized("返回原对话，%@", origin.title))
+            .disabled(viewModel.isBusy)
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+        }
         if !viewModel.selectedSubagents.isEmpty {
             Button { showingSubagents = true } label: {
                 SubagentSummary(agents: viewModel.selectedSubagents).equatable()
@@ -306,25 +331,14 @@ struct ContentView: View {
                 }
             }
             ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
-                    Text(viewModel.navigationTitle)
-                        .font(.headline)
-                        .lineLimit(1)
-                    HStack(spacing: 5) {
-                        let indicator = navigationIndicator
-                        Image(systemName: indicator.symbol)
-                            .font(.system(size: indicator.symbol == "circle.fill" ? 6 : 11, weight: .medium))
-                            .foregroundStyle(indicator.tint)
-                            .accessibilityHidden(true)
-                        Text(navigationActivity)
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                            .foregroundStyle(CloudexTheme.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(navigationActivity)
+                if viewModel.selectedThread != nil {
+                    Button { showingConversationInfo = true } label: { conversationTitle }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("conversation-info")
+                        .accessibilityHint("查看对话信息")
+                } else {
+                    conversationTitle
                 }
-                .frame(maxWidth: 220)
             }
             if showsDirectoryButton {
                 if let onToggleDirectory {
@@ -357,6 +371,9 @@ struct ContentView: View {
         }
         .onDisappear { speechInput.stop() }
         .onChange(of: viewModel.conversationGeneration) { _, _ in
+            showingConversationInfo = false
+            messageTextHighlight = nil
+            loadingJump = nil
             editingQueueItem = nil
             showingFilePicker = false
             showingPhotosPicker = false
@@ -429,16 +446,17 @@ struct ContentView: View {
             InputRequestSheet(input: input)
                 .environmentObject(viewModel)
         }
-        .sheet(isPresented: $showingTokenUsage) {
-            TokenUsageSheet(usage: viewModel.displayedUsage)
-                .presentationDetents([.medium])
+        .sheet(isPresented: $showingConversationInfo) {
+            ConversationInfoSheet()
+                .environmentObject(viewModel)
+                .id(viewModel.conversationGeneration)
         }
         .sheet(isPresented: $showingMessageDirectory) {
             NavigationStack {
-                MessageJumpListView(
-                    messages: messageJumpSnapshot,
-                    onSelect: { showMessage($0.id) }
-                )
+                MessageJumpListView(onSelect: { messageID, turnID, query in
+                    guard let threadID = viewModel.selectedThreadID else { return }
+                    viewModel.requestMessageJump(threadID: threadID, messageID: messageID, turnID: turnID, query: query)
+                })
                 .environmentObject(viewModel)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -454,21 +472,6 @@ struct ContentView: View {
             .interactiveDismissDisabled(true)
             .presentationDragIndicator(.hidden)
         }
-        .onChange(of: viewModel.messageIndex, initial: true) { _, items in
-            // A native Menu loses its internal scroll position whenever its
-            // children are rebuilt. Keep its data stable while a task streams
-            // new messages, then refresh once after the task finishes.
-            guard !viewModel.active || messageJumpSnapshot.isEmpty else { return }
-            let snapshot = MessageJumpItem.paired(from: items, turns: viewModel.detail?.turns ?? [])
-            if messageJumpSnapshot != snapshot {
-                messageJumpSnapshot = snapshot
-            }
-        }
-        .onChange(of: viewModel.active) { _, active in
-            if !active {
-                messageJumpSnapshot = MessageJumpItem.paired(from: viewModel.messageIndex, turns: viewModel.detail?.turns ?? [])
-            }
-        }
         .onChange(of: viewModel.detail, initial: true) { _, _ in syncTaskTimerState() }
         .onChange(of: viewModel.liveRunning, initial: true) { _, _ in syncTaskTimerState() }
         .onChange(of: viewModel.renderedMessages) { _, _ in fulfillPendingMessageJumpIfPossible() }
@@ -477,7 +480,7 @@ struct ContentView: View {
         }
         .onChange(of: viewModel.pendingMessageJump) { _, _ in fulfillPendingMessageJumpIfPossible() }
         .onReceive(viewModel.$threadNavigationRequest) { request in
-            if let request, request.reviewingApproval, request.threadID == expectedThreadID,
+            if let request, request.showLatest, request.threadID == expectedThreadID,
                request.threadID == viewModel.selectedThreadID { showLatestChatContent() }
         }
     }
@@ -485,6 +488,37 @@ struct ContentView: View {
     private var liquidBackground: some View {
         CloudexTheme.canvas
         .ignoresSafeArea()
+    }
+
+    private var conversationTitle: some View {
+        VStack(spacing: 1) {
+            HStack(spacing: 4) {
+                Text(viewModel.navigationTitle)
+                    .font(.headline)
+                    .lineLimit(1)
+                if viewModel.selectedThread != nil {
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(CloudexTheme.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            HStack(spacing: 5) {
+                let indicator = navigationIndicator
+                Image(systemName: indicator.symbol)
+                    .font(.system(size: indicator.symbol == "circle.fill" ? 6 : 11, weight: .medium))
+                    .foregroundStyle(indicator.tint)
+                    .accessibilityHidden(true)
+                Text(navigationActivity)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .foregroundStyle(CloudexTheme.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(navigationActivity)
+        }
+        .frame(maxWidth: 220, minHeight: 44)
+        .contentShape(Rectangle())
     }
 
     private var navigationIndicator: (symbol: String, tint: Color) {
@@ -835,7 +869,7 @@ struct ContentView: View {
             taskTimerBubble
 
             Button {
-                showingTokenUsage = true
+                showingConversationInfo = true
             } label: {
                 Text(contextRemainingLabel)
                     .font(.caption2.weight(.semibold))
@@ -1153,18 +1187,13 @@ struct ContentView: View {
             await viewModel.restoreLatestWindow()
             guard viewModel.selectedThreadID == thread else { return }
             latestVisible = true
+            messageTextHighlight = nil
             chatListActions.showLatest()
         }
     }
 
-    private func showMessage(_ messageID: String, highlightQuery: String? = nil) {
-        if !viewModel.renderedMessages.contains(where: { $0.id == messageID }),
-           let threadID = viewModel.selectedThreadID,
-           let item = viewModel.messageIndex.first(where: { $0.id == messageID }) {
-            viewModel.requestMessageJump(threadID: threadID, messageID: messageID, turnID: item.turnId, query: highlightQuery ?? "")
-            return
-        }
-        messageTextHighlight = highlightQuery.map { MessageTextHighlight(messageID: messageID, query: $0) }
+    private func showMessage(_ messageID: String, highlightQuery: String) {
+        messageTextHighlight = highlightQuery.isEmpty ? nil : MessageTextHighlight(messageID: messageID, query: highlightQuery)
         chatListActions.showMessage(messageID)
     }
 
@@ -1172,12 +1201,13 @@ struct ContentView: View {
         guard !viewModel.isOpeningThread,
               let request = viewModel.pendingMessageJump,
               request.threadID == viewModel.selectedThreadID else { return }
-        if !viewModel.renderedMessages.contains(where: { $0.id == request.messageID }) {
-            guard loadingJumpID != request.messageID else { return }
-            loadingJumpID = request.messageID
+        if !viewModel.isDisplayingMessage(request.messageID, turnID: request.turnID) {
+            guard loadingJump != request else { return }
+            loadingJump = request
             Task {
                 let loaded = await viewModel.loadMessageFromIndex(messageID: request.messageID, turnID: request.turnID)
-                loadingJumpID = nil
+                guard loadingJump == request else { return }
+                loadingJump = nil
                 guard viewModel.pendingMessageJump == request else { return }
                 viewModel.clearMessageJumpRequest()
                 if loaded { showMessage(request.messageID, highlightQuery: request.query) }
@@ -1192,9 +1222,8 @@ struct ContentView: View {
     private var contextRemainingLabel: String {
         guard let usage = viewModel.displayedUsage,
               let window = usage.modelContextWindow,
-              let used = usage.last?.totalTokens else { return cloudexLocalized("上下文") }
-        let remaining = max(0, window - used)
-        let percent = Int((Double(remaining) / Double(max(1, window)) * 100).rounded())
+              let remaining = usage.contextRemaining else { return cloudexLocalized("上下文") }
+        let percent = Int((Double(remaining) / Double(window) * 100).rounded())
         return cloudexLocalized("余 %lld%%", Int64(percent))
     }
 
@@ -1403,52 +1432,6 @@ private struct AgentBuiltInCommand: Identifiable {
 }
 
 
-
-private struct TokenUsageSheet: View {
-    let usage: CloudexUsage?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if let last = usage?.last {
-                    Section(cloudexLocalized("本轮对话")) {
-                        usageRow(cloudexLocalized("输入 Token"), value: last.inputTokens)
-                        usageRow(cloudexLocalized("缓存输入"), value: last.cachedInputTokens)
-                        usageRow(cloudexLocalized("输出 Token"), value: last.outputTokens)
-                        usageRow(cloudexLocalized("推理输出"), value: last.reasoningOutputTokens)
-                        usageRow(cloudexLocalized("合计"), value: last.totalTokens)
-                    }
-                }
-                if let total = usage?.total {
-                    Section(cloudexLocalized("整段对话累计")) {
-                        usageRow(cloudexLocalized("输入 Token"), value: total.inputTokens)
-                        usageRow(cloudexLocalized("输出 Token"), value: total.outputTokens)
-                        usageRow(cloudexLocalized("合计"), value: total.totalTokens)
-                    }
-                }
-                if let window = usage?.modelContextWindow {
-                    Section(cloudexLocalized("上下文窗口")) {
-                        usageRow(cloudexLocalized("窗口大小"), value: window)
-                        let used = usage?.last?.totalTokens ?? 0
-                        usageRow(cloudexLocalized("本轮剩余"), value: max(0, window - used))
-                    }
-                }
-                if usage?.last == nil && usage?.total == nil {
-                    ContentUnavailableView(cloudexLocalized("暂无 Token 数据"), systemImage: "chart.bar.xaxis")
-                }
-            }
-            .navigationTitle(cloudexLocalized("Token 使用量"))
-            .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-
-    @ViewBuilder
-    private func usageRow(_ title: String, value: Int?) -> some View {
-        if let value {
-            LabeledContent(title, value: "\(value.formatted())")
-        }
-    }
-}
 
 private struct PendingSteerBubble: View {
     let text: String
@@ -3421,65 +3404,325 @@ private struct ApprovalBubble: View {
     }
 }
 
-private struct MessageJumpItem: Identifiable, Equatable {
+private struct MessageJumpItem: Identifiable, Sendable {
     let id: String
-    let turnID: String
-    let title: String
-    let body: String
-    let dateTime: String
-    let processingDuration: String
+    let messages: [MessageIndexItem]
+    let durationMs: Double?
 
-    static func paired(from items: [MessageIndexItem], turns: [CloudexTurn]) -> [MessageJumpItem] {
-        var result: [MessageJumpItem] = []
-        var pendingUser: MessageIndexItem?
-        let turnsByID = Dictionary(turns.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
-
-        func makeItem(user: MessageIndexItem, assistant: MessageIndexItem?) -> MessageJumpItem {
-            let turn = turnsByID[user.turnId]
-            let duration = turn?.durationMs.flatMap { DateFormatting.duration(fromMilliseconds: $0).nilIfEmpty }
-                ?? {
-                    guard let startedAt = user.createdAt,
-                          let completedAt = assistant?.createdAt,
-                          completedAt >= startedAt else { return nil }
-                    return DateFormatting.duration(fromSeconds: completedAt - startedAt).nilIfEmpty
-                }()
-                ?? ""
-            return MessageJumpItem(
-                id: user.id,
-                turnID: user.turnId,
-                title: user.text,
-                body: assistant?.text ?? "",
-                dateTime: DateFormatting.string(from: user.createdAt),
-                processingDuration: duration
-            )
-        }
-
-        for item in items {
-            if item.role == "user" {
-                if let pendingUser {
-                    result.append(makeItem(user: pendingUser, assistant: nil))
-                }
-                pendingUser = item
-            } else if let user = pendingUser {
-                result.append(makeItem(user: user, assistant: item))
-                pendingUser = nil
+    // A steer belongs to the same turn. Keep every user message and let each
+    // question or reply jump to its own ID, including assistant-only turns.
+    static func results(turns: [CloudexTurn], remote: MessageIndexResponse? = nil, query: String) async -> [Self] {
+        let worker = Task.detached(priority: .userInitiated) { () -> [Self] in
+            let local = Dictionary(turns.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+            let index = remote?.data ?? []
+            var byTurn = Dictionary(grouping: index, by: \.turnId)
+            var order = index.map(\.turnId)
+            // Older hosts only return previews. While a directory is open the
+            // latest local turn can also grow after its remote index was read.
+            let needsLocal = remote == nil || (!query.isEmpty && remote?.query == nil)
+            let localTurns = needsLocal ? turns[...] : turns.suffix(1)
+            for turn in localTurns {
+                guard !Task.isCancelled else { return [] }
+                byTurn[turn.id] = turn.directoryMessages
+                order.append(turn.id)
             }
+            var rows: [Self] = []
+            for id in order {
+                guard !Task.isCancelled else { return [] }
+                guard !id.isEmpty, let source = byTurn.removeValue(forKey: id) else { continue }
+                var seen = Set<String>()
+                var matches = query.isEmpty
+                var messages: [MessageIndexItem] = []
+                for message in source where !message.id.isEmpty && seen.insert(message.id).inserted {
+                    let text = (query.isEmpty ? String(message.text.prefix(240)) : message.text)
+                        .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    guard !text.isEmpty else { continue }
+                    let snippet: String
+                    if !query.isEmpty, let hit = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) {
+                        matches = true
+                        let start = text.index(hit.lowerBound, offsetBy: -18, limitedBy: text.startIndex) ?? text.startIndex
+                        let end = text.index(hit.upperBound, offsetBy: 110, limitedBy: text.endIndex) ?? text.endIndex
+                        snippet = (start > text.startIndex ? "…" : "") + text[start..<end] + (end < text.endIndex ? "…" : "")
+                    } else {
+                        snippet = String(text.prefix(240))
+                    }
+                    var summary = snippet
+                    if message.role == "assistant", snippet.contains("**") || snippet.contains("`") || snippet.contains("]("),
+                       let inline = try? AttributedString(markdown: snippet,
+                           options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+                        let plain = String(inline.characters)
+                        // Preserve literal queries for Markdown syntax and hidden link targets.
+                        if !plain.isEmpty && (query.isEmpty || plain.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil) {
+                            summary = plain
+                        }
+                    }
+                    messages.append(MessageIndexItem(id: message.id, turnId: id, role: message.role,
+                                                     text: summary, createdAt: message.createdAt))
+                }
+                if matches && !messages.isEmpty {
+                    rows.append(Self(id: id, messages: messages, durationMs: local[id]?.durationMs))
+                }
+            }
+            return rows
         }
+        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+    }
 
-        if let pendingUser {
-            result.append(makeItem(user: pendingUser, assistant: nil))
-        }
-        return result
+    var metadata: String {
+        let start = messages.first?.createdAt
+        let date = DateFormatting.string(from: start)
+        let duration: String
+        if let durationMs { duration = DateFormatting.duration(fromMilliseconds: durationMs) }
+        else if let start, messages.count > 1, let end = messages.last?.createdAt,
+                messages.last?.role == "assistant", end > start {
+            duration = DateFormatting.duration(fromSeconds: end - start)
+        } else { duration = "" }
+        return [date, duration.isEmpty ? "" : cloudexLocalized("处理 %@", duration)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
+private struct ConversationDirectory: View {
+    @EnvironmentObject private var viewModel: AppViewModel
+    let threadID: String
+    let bookmarkKey: String
+    let visible: Bool
+    let onSelect: (MessageIndexItem, String) -> Void
+    @State private var query = ""
+    @State private var resultQuery = ""
+    @State private var rows: [MessageJumpItem] = []
+    @State private var bookmarks: Set<String> = []
+    @State private var bookmarkedOnly = false
+    @State private var indexing = true
+    @State private var fetching = false
+    @State private var warning: String?
+    @State private var retry = 0
+    @State private var history: AppViewModel.DirectoryStamp?
+    @State private var remote: (request: Request, response: MessageIndexResponse)?
+
+    private struct Request: Equatable {
+        let query: String
+        let lastID: String?
+        let status: String?
+        let revision: String?
+        let updatedAt: Double?
+        let connected: Bool
+        let visible: Bool
+        let partial: Bool
+        let retry: Int
+    }
+
+    private struct ResultsKey: Equatable {
+        let request: Request
+        let history: AppViewModel.DirectoryStamp?
+        let hasRemote: Bool
+    }
+
+    var body: some View {
+        let request = Request(query: query.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+            lastID: history?.latestID, status: history?.latestStatus,
+            revision: history?.revision, updatedAt: history?.updatedAt,
+            connected: viewModel.isConnected, visible: visible && history != nil,
+            partial: history?.partial == true, retry: retry)
+        let page = remote?.request == request ? remote?.response : nil
+        let key = ResultsKey(request: request, history: history, hasRemote: page != nil)
+        let searching = indexing || fetching
+        let filtered = bookmarkedOnly ? rows.filter { bookmarks.contains($0.id) } : rows
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                DirectorySearchField(text: $query, visible: visible)
+                    .frame(minHeight: 44)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button { bookmarkedOnly.toggle() } label: {
+                    Image(systemName: bookmarkedOnly ? "bookmark.fill" : "bookmark")
+                        .foregroundStyle(bookmarkedOnly ? CloudexTheme.onAction : CloudexTheme.accent)
+                        .frame(width: 44, height: 44)
+                        .background(bookmarkedOnly ? CloudexTheme.accent : CloudexTheme.surface, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("directory-bookmarks")
+                .accessibilityLabel(cloudexLocalized(bookmarkedOnly ? "显示全部消息" : "只看本机书签"))
+                .accessibilityAddTraits(bookmarkedOnly ? .isSelected : [])
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            if let warning {
+                HStack {
+                    Text(cloudexLocalized(warning)).font(.footnote).foregroundStyle(CloudexTheme.secondary)
+                    Spacer()
+                    Button("重试") { retry += 1 }.frame(minWidth: 44, minHeight: 44)
+                }
+                .padding(.horizontal, 20)
+            }
+            if filtered.isEmpty {
+                if searching {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if !resultQuery.isEmpty {
+                    ContentUnavailableView("没有匹配的消息", systemImage: "magnifyingglass")
+                } else if bookmarkedOnly {
+                    ContentUnavailableView {
+                        Label("暂无书签", systemImage: "bookmark")
+                    } description: {
+                        Text("在对话目录中点书签图标，保存这一轮问答。")
+                    } actions: {
+                        Button("显示全部消息") { bookmarkedOnly = false }
+                    }
+                } else {
+                    ContentUnavailableView("暂无对话", systemImage: "text.bubble")
+                }
+            } else {
+                List(filtered) { row in
+                    resultRow(row)
+                        .listRowBackground(CloudexTheme.surface)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 10, trailing: 6))
+                }
+                .listStyle(.insetGrouped)
+                .contentMargins(.top, 0, for: .scrollContent)
+                .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .overlay(alignment: .top) {
+                    if searching { ProgressView().progressViewStyle(.linear) }
+                }
+            }
+        }
+        .background(CloudexTheme.homeCanvas)
+        .onAppear { bookmarks = Set(UserDefaults.standard.stringArray(forKey: bookmarkKey) ?? []) }
+        .onChange(of: query) { _, _ in retry = 0 }
+        .onChange(of: visible, initial: true) { _, shown in history = shown ? viewModel.directoryStamp : nil }
+        .onReceive(viewModel.directoryChanged) {
+            if visible { history = viewModel.directoryStamp }
+        }
+        .task(id: request) { await refresh(request) }
+        .task(id: key) {
+            guard request.visible else { return }
+            indexing = true
+            let result = await MessageJumpItem.results(turns: viewModel.directoryHistory, remote: page, query: request.query)
+            guard !Task.isCancelled else { return }
+            rows = result
+            resultQuery = request.query
+            indexing = false
+        }
+    }
+
+    @ViewBuilder
+    private func resultRow(_ row: MessageJumpItem) -> some View {
+        let marked = bookmarks.contains(row.id)
+        HStack(alignment: .top, spacing: 2) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(row.messages) { message in
+                    let question = message.role == "user"
+                    Button { onSelect(message, resultQuery) } label: {
+                        Text(highlightedAttributedString(message.text, query: resultQuery))
+                            .font(question ? .headline : .subheadline)
+                            .foregroundStyle(question ? Color.primary : CloudexTheme.secondary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(cloudexLocalized(question ? "跳转到问题：%@" : "跳转到回复：%@", message.text))
+                    .accessibilityIdentifier("directory-\(message.role)-\(message.id)")
+                }
+                let metadata = row.metadata
+                if !metadata.isEmpty {
+                    Text(metadata).font(.caption.monospacedDigit()).foregroundStyle(CloudexTheme.secondary)
+                        .padding(.top, 6)
+                }
+            }
+            Button {
+                if marked { bookmarks.remove(row.id) } else { bookmarks.insert(row.id) }
+                if bookmarks.isEmpty { UserDefaults.standard.removeObject(forKey: bookmarkKey) }
+                else { UserDefaults.standard.set(Array(bookmarks), forKey: bookmarkKey) }
+            } label: {
+                Image(systemName: marked ? "bookmark.fill" : "bookmark")
+                    .foregroundStyle(marked ? CloudexTheme.accent : CloudexTheme.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("directory-bookmark-\(row.id)")
+            .accessibilityLabel(cloudexLocalized(marked ? "移除本机书签" : "添加本机书签"))
+            .accessibilityValue(row.messages.first?.text ?? "")
+        }
+    }
+
+    private func refresh(_ request: Request) async {
+        remote = nil
+        fetching = false
+        warning = nil
+        guard request.visible, request.partial else { return }
+        let query = request.query
+        fetching = true
+        defer { if !Task.isCancelled { fetching = false } }
+        guard request.connected || request.retry > 0 else {
+            warning = "仅显示已加载的消息"
+            return
+        }
+        do {
+            if !query.isEmpty { try await Task.sleep(for: .milliseconds(220)) }
+            let page = try await viewModel.loadMessageIndex(threadID: threadID, query: query)
+            try Task.checkCancellation()
+            remote = (request, page)
+            if !query.isEmpty && page.query == nil { warning = "旧版主机仅支持搜索已加载的消息和历史摘要" }
+        } catch {
+            guard !Task.isCancelled else { return }
+            warning = "仅显示已加载的消息"
+        }
+    }
+}
+
+// UISearchTextField exposes marked text, so unfinished Chinese and Japanese
+// composition never starts a search or gets overwritten by a network update.
+private struct DirectorySearchField: UIViewRepresentable {
+    @Binding var text: String
+    let visible: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeUIView(context: Context) -> UISearchTextField {
+        let field = UISearchTextField()
+        field.accessibilityIdentifier = "directory-search"
+        field.placeholder = cloudexLocalized("在此对话中查找")
+        field.accessibilityLabel = field.placeholder
+        field.font = .preferredFont(forTextStyle: .body)
+        field.adjustsFontForContentSizeCategory = true
+        field.autocorrectionType = .no
+        field.autocapitalizationType = .none
+        field.returnKeyType = .search
+        field.clearButtonMode = .always
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.addTarget(context.coordinator, action: #selector(Coordinator.edited(_:)), for: .editingChanged)
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateUIView(_ field: UISearchTextField, context: Context) {
+        if field.markedTextRange == nil, field.text != text { field.text = text }
+        if !visible && field.isFirstResponder { field.resignFirstResponder() }
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        let text: Binding<String>
+        init(_ text: Binding<String>) { self.text = text }
+        @objc func edited(_ field: UITextField) {
+            if field.markedTextRange == nil { text.wrappedValue = field.text ?? "" }
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            textField.resignFirstResponder()
+            return true
+        }
+    }
+}
+
+
 struct IPadConversationDirectoryView: View {
     @EnvironmentObject private var viewModel: AppViewModel
-    let onSelect: (_ messageID: String, _ turnID: String) -> Void
+    let onSelect: (_ messageID: String, _ turnID: String, _ query: String) -> Void
     let onOpenPage: (() -> Void)?
     let onClosePage: (() -> Void)?
     var showsNavigationChrome = true
-    @State private var messages: [MessageJumpItem] = []
 
     @ViewBuilder
     var body: some View {
@@ -3502,25 +3745,11 @@ struct IPadConversationDirectoryView: View {
                 directoryContent
             }
         }
-        .onChange(of: viewModel.messageIndex, initial: true) { _, items in
-            guard !viewModel.active || messages.isEmpty else { return }
-            let snapshot = MessageJumpItem.paired(from: items, turns: viewModel.detail?.turns ?? [])
-            if messages != snapshot { messages = snapshot }
-        }
-        .onChange(of: viewModel.active) { _, active in
-            guard !active else { return }
-            let snapshot = MessageJumpItem.paired(
-                from: viewModel.messageIndex,
-                turns: viewModel.detail?.turns ?? []
-            )
-            if messages != snapshot { messages = snapshot }
-        }
     }
 
     private var directoryContent: some View {
         MessageJumpListView(
-            messages: messages,
-            onSelect: { onSelect($0.id, $0.turnID) },
+            onSelect: onSelect,
             onExpand: onOpenPage,
             dismissOnSelection: false,
             showsNavigationChrome: showsNavigationChrome
@@ -3532,14 +3761,21 @@ struct IPadConversationDirectoryView: View {
 private struct MessageJumpListView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var viewModel: AppViewModel
-    let messages: [MessageJumpItem]
-    let onSelect: (MessageJumpItem) -> Void
+    let onSelect: (_ messageID: String, _ turnID: String, _ query: String) -> Void
     var onExpand: (() -> Void)? = nil
     var dismissOnSelection = true
     var showsNavigationChrome = true
-    @State private var pendingSelection: MessageJumpItem?
+    @State private var pendingSelection: (request: PendingMessageJump, generation: Int)?
     @State private var selectedSubpage = ConversationSubpage.conversation
     @State private var visitedSubpages: Set<ConversationSubpage> = [.conversation]
+
+    private var pageTitle: LocalizedStringKey {
+        switch selectedSubpage {
+        case .conversation: "对话目录"
+        case .files: "文件"
+        case .review: "审阅"
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -3580,6 +3816,8 @@ private struct MessageJumpListView: View {
                 }
             }
         }
+        .navigationTitle(pageTitle)
+        .navigationBarTitleDisplayMode(.inline)
         .onChange(of: selectedSubpage) { _, page in visitedSubpages.insert(page) }
         .onChange(of: workspaceID) { _, _ in visitedSubpages = [.conversation, selectedSubpage] }
         .modifier(DirectoryNavigationChromeModifier(
@@ -3592,56 +3830,30 @@ private struct MessageJumpListView: View {
             // Wait until the pop transition has handed scrolling back to the
             // parent conversation before starting its explicit positioning.
             DispatchQueue.main.async {
-                onSelect(selection)
+                let request = selection.request
+                guard request.threadID == viewModel.selectedThreadID, selection.generation == viewModel.conversationGeneration else { return }
+                onSelect(request.messageID, request.turnID, request.query)
             }
         }
     }
 
     @ViewBuilder
     private var conversationDirectory: some View {
-        if messages.isEmpty {
-            ContentUnavailableView("暂无对话", systemImage: "text.bubble")
-        } else {
-            List(messages) { message in
-                Button {
-                    if dismissOnSelection {
-                        pendingSelection = message
-                        dismiss()
-                    } else {
-                        onSelect(message)
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(normalizedText(message.title))
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(3)
-                            .multilineTextAlignment(.leading)
-
-                        Text(message.body.isEmpty ? cloudexLocalized("暂无 Codex 回复") : normalizedText(message.body))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                            .multilineTextAlignment(.leading)
-
-                        HStack(spacing: 10) {
-                            Text(message.dateTime)
-                            Spacer(minLength: 8)
-                            Text(message.processingDuration.isEmpty
-                                 ? cloudexLocalized("处理中")
-                                 : cloudexLocalized("处理 %@", message.processingDuration))
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                    }
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+        if let threadID = viewModel.selectedThreadID {
+            let key = "cloudex.bookmarks.\(viewModel.client.cacheScope).\(viewModel.selectedAgentProvider.rawValue).\(threadID)"
+            ConversationDirectory(threadID: threadID, bookmarkKey: key, visible: selectedSubpage == .conversation) { item, query in
+                guard viewModel.selectedThreadID == threadID else { return }
+                if dismissOnSelection {
+                    pendingSelection = (PendingMessageJump(threadID: threadID, messageID: item.id,
+                        turnID: item.turnId, query: query), viewModel.conversationGeneration)
+                    dismiss()
+                } else {
+                    onSelect(item.id, item.turnId, query)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("跳转到：\(normalizedText(message.title))")
             }
+            .id("\(key).\(viewModel.conversationGeneration).\(viewModel.directoryHistoryGeneration)")
+        } else {
+            ContentUnavailableView("暂无对话", systemImage: "text.bubble")
         }
     }
 
@@ -3651,13 +3863,6 @@ private struct MessageJumpListView: View {
         viewModel.selectedProjectCWD
             ?? viewModel.selectedThread?.cwd
             ?? ""
-    }
-
-    private func normalizedText(_ source: String) -> String {
-        source
-            .replacingOccurrences(of: "\n", with: " ")
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
     }
 }
 
@@ -3669,8 +3874,6 @@ private struct DirectoryNavigationChromeModifier: ViewModifier {
     func body(content: Content) -> some View {
         if isVisible {
             content
-                .navigationTitle("侧边面板")
-                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     if let onExpand {
                         ToolbarItem(placement: .topBarLeading) {
