@@ -1,10 +1,5 @@
-# Resources
+# Cloudex 资源
 
-这里放不属于某一个运行时模块的资源：
-
-- `icons/`：移动端和桌面端图标源文件
-- `screenshots/`：测试截图和产品参考图
-- `config/`：不同环境的配置模板
-- `docs/`：协议、部署和产品说明
-
-暂时没有提交二进制资源，目录会随着移动端 UI 和品牌资源建设逐步补充。
+- [Cloudex 图标](icons/cloudex.png) 用于项目说明。iOS 应用图标见 [Cloudex.icon](../apps/ios-native/Cloudex.icon)。
+- [服务配置示例](config/server.env.example) 展示了网络和文件目录设置。部署时使用独立的随机令牌，不要提交实际凭据。
+- [原生界面说明和模拟器实拍](../docs/design/native-glass.md) 记录当前版本的交互与视觉方案。
