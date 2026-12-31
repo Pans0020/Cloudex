@@ -1,14 +1,19 @@
 import os from "node:os";
 import fs from "node:fs/promises";
 import { watch } from "node:fs";
+import * as zlib from "node:zlib";
 import path from "node:path";
+import { commandActivity, editedFilesFromSections, editedPatchSections, isHiddenAgentMessage, nativeItem, redactCommand } from "./codex-items.js";
+import { addIndexedAgentStates, indexedSessions, indexedTurns } from "./codex-history-index.js";
+export { commandActivity } from "./codex-items.js";
 import { mediaAttachments } from "./media-attachments.js";
 import crypto from "node:crypto";
 import { config } from "./config.js";
-import { agentStatus, threadRelationship } from "./thread-hierarchy.js";
+import { agentStatus, isInternalThread, recordAgentStates, threadRelationship } from "./thread-hierarchy.js";
 
+export const supportsCompressedHistory = typeof zlib.createZstdDecompress === "function";
 const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const SESSION_FILE_RE = new RegExp(`^rollout-.*-(${UUID_RE})(?:_(${UUID_RE}))?\\.jsonl$`, "i");
+const SESSION_FILE_RE = new RegExp(`^rollout-.*-(${UUID_RE})(?:_(${UUID_RE}))?\\.jsonl(?:\\.zst)?$`, "i");
 const ARCHIVE_FILE = path.join(config.stateDir, "archived-cli-threads.json");
 const SESSION_INDEX_FILE = path.join(config.codexHome || path.join(os.homedir(), ".codex"), "session_index.jsonl");
 const ARCHIVED_SESSION_DIR = process.env.CODEX_ARCHIVED_SESSIONS_DIR || path.join(path.dirname(config.codexSessionsDir), "archived_sessions");
@@ -67,14 +72,14 @@ function timestampPrecise(value) {
   return Number.isFinite(parsed) ? parsed / 1000 : 0;
 }
 
-function safeJson(line) {
-  try { return JSON.parse(line); } catch { return null; }
+function lifecycleTime(value, recordedAt) {
+  // Some Codex turn timestamps are truncated to seconds.
+  const at = timestampPrecise(value);
+  return !at || at === Math.floor(recordedAt) ? recordedAt : at;
 }
 
-function redactCommand(command) {
-  return String(command || "")
-    .replace(/(Authorization:\s*Bearer\s+)[^'"\s]+/gi, "$1[REDACTED]")
-    .replace(/\b(OPENAI_API_KEY|AUTH_TOKEN|CODEX_API_KEY)=(["'])?(?!\$\()[^\s"']+\2/gi, "$1=[REDACTED]");
+function safeJson(line) {
+  try { return JSON.parse(line); } catch { return null; }
 }
 
 function commandResult(output) {
@@ -114,126 +119,6 @@ function jsAssignedString(source, variable) {
   const match = String(source || "").match(new RegExp(`\\b(?:const|let|var)\\s+${variable}\\s*=\\s*("(?:\\\\.|[^"\\\\])*")`));
   if (!match) return null;
   try { return JSON.parse(match[1]); } catch { return null; }
-}
-
-export function commandActivity(command) {
-  const value = String(command || "").trim();
-  const mutating = /(^|[;&|]\s*)(npm|npx|node|xcodebuild|make|kill|mv|cp|rm|mkdir|touch|chmod|git\s+(add|commit|push|pull|checkout|switch|restore|reset)|curl\b[^\n]*(--request|-X)\s*(POST|PUT|PATCH|DELETE))\b/i;
-  if (mutating.test(value)) return "ran";
-  const explored = /(^|[;&|]\s*|\b)(rg|grep|find|fd|ls|pwd|head|tail|cat|wc|stat|which|ps\s+aux|sed\s+-n|git\s+(status|diff|log|show)|command\s+-v)\b/i;
-  return explored.test(value) ? "explored" : "ran";
-}
-
-function editedFiles(patch) {
-  const sections = editedPatchSections(patch);
-  return editedFilesFromSections(sections);
-}
-
-function editedFilesFromSections(sections) {
-  if (sections.length === 0) return "files";
-  return sections.map((section) => {
-    const title = `${section.name} +${section.additions} -${section.deletions}`;
-    if (section.snippets.length === 0) return title;
-    return `${title}\n${section.snippets.join("\n")}`;
-  }).join("\n");
-}
-
-function editedPatchSections(patch) {
-  const sections = [];
-  let current = null;
-  for (const line of String(patch || "").split(/\r?\n/)) {
-    const header = line.match(/^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/);
-    if (header) {
-    current = { name: path.basename(header[1].trim()), lines: [] };
-    sections.push(current);
-    continue;
-  }
-    if (!current || line.startsWith("*** ")) continue;
-    if (line.startsWith("*** Move to:")) continue;
-    current.lines.push(line);
-  }
-  return sections.map((section) => ({
-    name: section.name,
-    additions: section.lines.filter((line) => line.trimStart().startsWith("+")).length,
-    deletions: section.lines.filter((line) => line.trimStart().startsWith("-")).length,
-    snippets: patchSnippets(section.lines),
-    lines: patchDiffLines(section.lines),
-  })).filter((section) => section.name);
-}
-
-function patchSnippets(lines) {
-  const changedIndexes = lines
-    .map((line, index) => (/^[+-]/.test(line) ? index : -1))
-    .filter((index) => index >= 0);
-  const snippets = [];
-  let cursor = 0;
-  while (cursor < changedIndexes.length && snippets.length < 10) {
-    const start = changedIndexes[cursor];
-    let end = start;
-    cursor += 1;
-    while (cursor < changedIndexes.length && changedIndexes[cursor] <= end + 1) {
-      end = changedIndexes[cursor];
-      cursor += 1;
-    }
-    const from = Math.max(0, start - 1);
-    const to = Math.min(lines.length - 1, end + 1);
-    for (let index = from; index <= to; index += 1) {
-      const rendered = renderPatchLine(lines[index]);
-      const text = stringifyPatchLine(rendered);
-      if (text && !snippets.includes(text)) snippets.push(text);
-    }
-  }
-  return snippets;
-}
-
-function patchDiffLines(lines) {
-  const result = [];
-  let oldLineNumber = 1;
-  let newLineNumber = 1;
-  for (const rawLine of lines) {
-    if (rawLine.startsWith("@@")) {
-      result.push({ kind: "header", text: rawLine.trim(), lineNumber: null });
-      const range = rawLine.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
-      if (range) {
-        oldLineNumber = Number(range[1]);
-        newLineNumber = Number(range[2]);
-      }
-      continue;
-    }
-    const parsed = renderPatchLine(rawLine);
-    if (!parsed) continue;
-    const kind = parsed.kind;
-    if (kind === "context") {
-      result.push({ kind, text: parsed.text, lineNumber: newLineNumber });
-      oldLineNumber += 1;
-      newLineNumber += 1;
-    } else if (kind === "addition") {
-      result.push({ kind, text: parsed.text, lineNumber: newLineNumber });
-      newLineNumber += 1;
-    } else if (kind === "deletion") {
-      result.push({ kind, text: parsed.text, lineNumber: oldLineNumber });
-      oldLineNumber += 1;
-    }
-  }
-  return result;
-}
-
-function stringifyPatchLine(line) {
-  if (!line) return "";
-  if (line.kind === "addition") return `  + ${line.text}`;
-  if (line.kind === "deletion") return `  - ${line.text}`;
-  if (line.kind === "context") return `    ${line.text}`;
-  return line.text || "";
-}
-
-function renderPatchLine(line) {
-  if (!line) return "";
-  const prefix = line[0];
-  const value = line.slice(1).trimEnd();
-  if (prefix === "+") return { kind: "addition", text: value };
-  if (prefix === "-") return { kind: "deletion", text: value };
-  if (prefix === " ") return { kind: "context", text: value.trimEnd() };
-  return { kind: "context", text: line.trimEnd() };
 }
 
 function nestedExecInvocation(input) {
@@ -359,6 +244,39 @@ function addUniqueItem(turn, item) {
   turn.items.push(item);
 }
 
+// A rollout can contain both a model input and the completed UI item. Keep
+// the UI identity, even for two distinct steers with exactly the same text.
+const completedItems = new WeakSet();
+function reconcileItem(turn, item) {
+  const index = turn.items.findLastIndex(candidate => candidate.id === item.id ||
+    (candidate.type === item.type && !completedItems.has(candidate) &&
+      (itemPlainText(candidate).trim() === itemPlainText(item).trim() ||
+        item.type === "userMessage" && candidate.content.some(part => part.type === "image")
+          && item.content.some(part => ["image", "localImage"].includes(part.type)))));
+  if (index >= 0) turn.items[index] = item;
+  else turn.items.push(item);
+  completedItems.add(item);
+}
+
+const hiddenReplies = new WeakMap();
+function agentReply(state, turn, payload, item, completed = false) {
+  const blocked = hiddenReplies.get(turn);
+  const text = item.text?.trim();
+  const fingerprint = () => crypto.createHash("sha256").update(text || "").digest("hex");
+  if (isHiddenAgentMessage(payload)) {
+    // A following response_item or task_complete can repeat the original text
+    // without its display policy. Never reconstruct it from those echoes.
+    hiddenReplies.set(turn, (blocked || new Set()).add(item.id).add(fingerprint()));
+    turn.items = turn.items.filter(other => other.type !== "agentMessage" ||
+      other.id !== item.id && other.text?.trim() !== text);
+    if (state.agentPreview === text?.slice(0, 180)) state.agentPreview = null;
+    return;
+  }
+  if (!text || text.startsWith("<turn_aborted>") || blocked?.has(item.id) || blocked?.has(fingerprint())) return;
+  if (completed) reconcileItem(turn, item);
+  else addUniqueItem(turn, item);
+}
+
 function removeCompactionSummary(state, compactionMessage) {
   const wrapper = String(compactionMessage || "");
   for (let turnIndex = state.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
@@ -438,6 +356,14 @@ function usageFromPayload(payload, timestamp) {
   };
 }
 
+function recordAgentTurn(state, turn, createdAt, completedAt) {
+  // An index may identify the child only after its rollout has been cached.
+  // The parent's copied lifecycle is never evidence of this child's status.
+  if (state.identityCreatedAt && createdAt < state.identityCreatedAt) return;
+  state.agentLastTurnId = turn.id;
+  state.agentStatusUpdatedAt = lifecycleTime(completedAt, createdAt);
+}
+
 function parseSessionLine(state, record) {
   if (!record) return;
   const timestamp = timestampSeconds(record.timestamp);
@@ -468,6 +394,8 @@ function parseSessionLine(state, record) {
     state.modelProvider = payload.model_provider || payload.modelProvider || state.modelProvider;
     state.historyMode = payload.history_mode || payload.historyMode || state.historyMode;
     state.threadSource = payload.thread_source || payload.threadSource || state.threadSource;
+    state.attachedToThreadId = payload.attached_thread_parent_id || payload.attached_to_thread_id || payload.attachedToThreadId || state.attachedToThreadId;
+    if (isInternalThread(state)) return;
     Object.assign(state, threadRelationship({ ...payload, source: state.source, threadSource: state.threadSource }));
     return;
   }
@@ -477,10 +405,7 @@ function parseSessionLine(state, record) {
     const turn = getOrCreateTurn(state, turnId, timestamp);
     state.cwd = payload.cwd || state.cwd;
     turn.startedAt ||= timestamp;
-    if (!state.isSubagent || createdAt >= state.identityCreatedAt) {
-      state.agentLastTurnId = turn.id;
-      state.agentStatusUpdatedAt = createdAt;
-    }
+    recordAgentTurn(state, turn, createdAt);
     return;
   }
 
@@ -613,9 +538,9 @@ function parseSessionLine(state, record) {
     }
     if (payload.type !== "message" || payload.role !== "assistant") return;
     const text = outputTextFromResponse(payload);
-    if (!text || text.startsWith("<turn_aborted>")) return;
+    if (!text && !isHiddenAgentMessage(payload)) return;
     const turn = getOrCreateTurn(state, turnId, timestamp);
-    addUniqueItem(turn, {
+    agentReply(state, turn, payload, {
       type: "agentMessage",
       id: payload.id || `${turn.id}-${payload.role}-${turn.items.length}`,
       text,
@@ -629,15 +554,39 @@ function parseSessionLine(state, record) {
   state.name = threadNameFromPayload(payload) || state.name;
   if (payload.type === "item_completed") {
     const completed = payload.item || {};
+    if (["UserMessage", "userMessage", "AgentMessage", "agentMessage", "Plan", "plan"].includes(completed.type)) {
+      const turn = getOrCreateTurn(state, payload.turn_id || payload.turnId, timestamp);
+      const type = completed.type[0].toLowerCase() + completed.type.slice(1);
+      const basic = { type, id: completed.id || `${turn.id}-${type}-${turn.items.length}`,
+        createdAt: timestampPrecise(payload.started_at_ms) || createdAt };
+      if (type === "userMessage") {
+        const content = (completed.content || []).map(part => part.type === "local_image" ? { ...part, type: "localImage" } : part);
+        reconcileItem(turn, { ...basic, clientId: completed.client_id ?? completed.clientId, content });
+      } else {
+        const item = { ...basic, text: outputTextFromResponse(completed), phase: completed.phase };
+        if (type === "agentMessage") agentReply(state, turn, completed, item, true);
+        else addUniqueItem(turn, item);
+      }
+      return;
+    }
+    if (["CommandExecution", "commandExecution", "Reasoning", "reasoning"].includes(completed.type)) {
+      const type = completed.type[0].toLowerCase() + completed.type.slice(1);
+      const argv = completed.command;
+      const command = Array.isArray(argv) ? (argv.length === 3 && ["-lc", "-c"].includes(argv[1]) ? argv[2] : argv.join(" ")) : argv;
+      const item = nativeItem({ type, id: completed.id, command, createdAt, status: completed.status,
+        exitCode: completed.exit_code ?? completed.exitCode, summary: completed.summary_text ?? completed.summary,
+        durationMs: completed.durationMs }, payload.started_at_ms, payload.completed_at_ms);
+      if (item) {
+        const turn = getOrCreateTurn(state, payload.turn_id || payload.turnId, timestamp);
+        if (type === "commandExecution") reconcileItem(turn, item);
+        else if (!turn.items.some(existing => existing.id === item.id)) turn.items.push(item);
+      }
+      return;
+    }
     if (["SubAgentActivity", "subAgentActivity", "CollabAgentToolCall", "collabAgentToolCall"].includes(completed.type)) {
-      state.subagentStates ||= {};
-      const childId = completed.agent_thread_id || completed.agentThreadId;
-      if (childId && ["started", "completed"].includes(completed.kind)) {
-        state.subagentStates[childId] = { status: agentStatus(completed.kind), updatedAt: createdAt, evidence: "activity" };
-      }
-      for (const [id, value] of Object.entries(completed.agents_states || completed.agentsStates || {})) {
-        state.subagentStates[id] = { status: agentStatus(value.status), updatedAt: createdAt };
-      }
+      state.subagentStates ||= Object.create(null);
+      const updatedAt = timestampPrecise(payload.completed_at_ms ?? payload.completedAtMs) || createdAt;
+      recordAgentStates(state.subagentStates, completed, updatedAt, config.activeStaleSeconds);
       return;
     }
     const attachments = mediaAttachments(completed);
@@ -645,9 +594,9 @@ function parseSessionLine(state, record) {
       const turn = getOrCreateTurn(state, payload.turn_id, timestamp);
       addUniqueItem(turn, { type: "imageArtifact", id: `${completed.id || turn.id}-images`, attachments, createdAt });
     }
-    if (!["McpToolCall", "FileChange"].includes(completed.type)) return;
+    if (!["McpToolCall", "mcpToolCall", "FileChange", "fileChange"].includes(completed.type)) return;
     const turn = getOrCreateTurn(state, payload.turn_id, timestamp);
-    if (completed.type === "McpToolCall") {
+    if (["McpToolCall", "mcpToolCall"].includes(completed.type)) {
       addUniqueItem(turn, {
         type: "commandExecution",
         id: completed.id || `${turn.id}-mcp-${turn.items.length}`,
@@ -657,23 +606,21 @@ function parseSessionLine(state, record) {
         createdAt,
       });
     } else {
-      const files = Object.keys(completed.changes || {});
-      if (!files.length) return;
-      const existingEdit = turn.items.findLast((item) => item.activity === "edited"
-        && files.some((file) => item.command?.includes(path.basename(file)))
+      const changes = Array.isArray(completed.changes) ? completed.changes
+        : Object.entries(completed.changes || {}).map(([file, change]) => ({
+          path: file, kind: { type: change.type }, diff: change.unified_diff ?? change.content,
+        }));
+      if (!changes.length) return;
+      const edit = nativeItem({ type: "fileChange", id: completed.id || `${turn.id}-edit-${turn.items.length}`,
+        changes, status: completed.status || "completed", createdAt }, payload.started_at_ms, payload.completed_at_ms);
+      const existing = turn.items.findLastIndex(item => item.activity === "edited" && !completedItems.has(item)
+        && edit.diff.some(file => item.command?.includes(file.name))
         && (item.status === "inProgress" || Math.abs((item.createdAt || 0) - createdAt) < 10));
-      if (existingEdit) {
-        existingEdit.status = completed.status || "completed";
-        return;
-      }
-      addUniqueItem(turn, {
-        type: "commandExecution",
-        id: completed.id || `${turn.id}-edit-${turn.items.length}`,
-        command: files.map((file) => path.basename(file)).join(", "),
-        activity: "edited",
-        status: completed.status || "completed",
-        createdAt,
-      });
+      if (existing >= 0) {
+        if (!edit.diff.some(file => file.lines.length)) edit.diff = turn.items[existing].diff;
+        turn.items[existing] = edit;
+      } else addUniqueItem(turn, edit);
+      completedItems.add(edit);
     }
     return;
   }
@@ -690,10 +637,7 @@ function parseSessionLine(state, record) {
   }
   if (payload.type === "task_started") {
     const turn = getOrCreateTurn(state, payload.turn_id, timestampSeconds(payload.started_at) || timestamp);
-    if (!state.isSubagent || createdAt >= state.identityCreatedAt) {
-      state.agentLastTurnId = turn.id;
-      state.agentStatusUpdatedAt = createdAt;
-    }
+    recordAgentTurn(state, turn, createdAt);
     turn.status = "inProgress";
     turn.startedAt = timestampSeconds(payload.started_at) || turn.startedAt || timestamp;
     turn.completedAt = null;
@@ -702,16 +646,13 @@ function parseSessionLine(state, record) {
   }
   if (payload.type === "task_complete") {
     const turn = getOrCreateTurn(state, payload.turn_id, timestampSeconds(payload.started_at) || timestamp);
-    if (!state.isSubagent || createdAt >= state.identityCreatedAt) {
-      state.agentLastTurnId = turn.id;
-      state.agentStatusUpdatedAt = timestampPrecise(payload.completed_at) || createdAt;
-    }
+    recordAgentTurn(state, turn, createdAt, payload.completed_at);
     turn.completedAt = timestampSeconds(payload.completed_at) || timestamp;
     turn.durationMs = payload.duration_ms ?? turn.durationMs;
     turn.error = errorFromPayload(payload.error);
     turn.status = turn.error ? "failed" : "completed";
     if (payload.last_agent_message) {
-      addUniqueItem(turn, {
+      agentReply(state, turn, payload, {
         type: "agentMessage",
         id: `${turn.id}-last-agent-message`,
         text: String(payload.last_agent_message),
@@ -723,10 +664,7 @@ function parseSessionLine(state, record) {
   }
   if (payload.type === "turn_aborted") {
     const turn = getOrCreateTurn(state, payload.turn_id, timestampSeconds(payload.started_at) || timestamp);
-    if (!state.isSubagent || createdAt >= state.identityCreatedAt) {
-      state.agentLastTurnId = turn.id;
-      state.agentStatusUpdatedAt = timestampPrecise(payload.completed_at) || createdAt;
-    }
+    recordAgentTurn(state, turn, createdAt, payload.completed_at);
     turn.completedAt = timestampSeconds(payload.completed_at) || timestamp;
     turn.durationMs = payload.duration_ms ?? turn.durationMs;
     turn.status = "interrupted";
@@ -745,7 +683,7 @@ function parseSessionLine(state, record) {
   }
   if (payload.type === "agent_message") {
     const turn = getOrCreateTurn(state, payload.turn_id || state.currentTurnId, timestamp);
-    addUniqueItem(turn, {
+    agentReply(state, turn, payload, {
       type: "agentMessage",
       id: `${turn.id}-event-agent-${turn.items.length}`,
       text: payload.message || "",
@@ -762,6 +700,16 @@ export function threadIdFromPath(filePath) {
 
 export function isContinuationPath(filePath) {
   return Boolean(path.basename(filePath).match(SESSION_FILE_RE)?.[2]);
+}
+
+function segmentId(file) {
+  const match = path.basename(file).match(SESSION_FILE_RE);
+  return match[2] || match[1];
+}
+
+function segmentOrder(left, right) {
+  return Number(isContinuationPath(left)) - Number(isContinuationPath(right))
+    || path.basename(left).localeCompare(path.basename(right)) || left.localeCompare(right);
 }
 
 export async function findSessionFiles(root = config.codexSessionsDir) {
@@ -784,36 +732,41 @@ async function scanSessionFiles(root) {
     await Promise.all(entries.map(async (entry) => {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) return walk(fullPath);
-      if (entry.isFile() && entry.name.endsWith(".jsonl") && threadIdFromPath(fullPath)) results.push(fullPath);
+      if (entry.isFile() && threadIdFromPath(fullPath)) results.push(fullPath);
     }));
   }
   await Promise.all([walk(root), ...(root === config.codexSessionsDir ? [walk(ARCHIVED_SESSION_DIR)] : [])]);
+  // Rotation can briefly expose both copies of a single segment.
+  const paths = new Set(results);
+  const files = results.filter(file => !file.endsWith(".zst") || !paths.has(file.slice(0, -4)));
   if (root === config.codexSessionsDir) {
     const byId = new Map();
-    for (const file of results) {
+    for (const file of files) {
       const id = threadIdFromPath(file);
       if (!byId.has(id)) byId.set(id, []);
       byId.get(id).push(file);
     }
-    sessionFileSnapshot = { version, scannedAt: Date.now(), files: new Set(results), byId };
+    sessionFileSnapshot = { version, scannedAt: Date.now(), files: new Set(files), byId };
   }
-  return results;
+  return files;
 }
 
-export async function readCliThread(filePath, { includeTurns = true } = {}) {
-  const files = [...(Array.isArray(filePath) ? filePath : [filePath])]
-    .sort((left, right) => path.basename(left).localeCompare(path.basename(right)) || left.localeCompare(right));
+export async function readCliThread(filePath, { includeTurns = true, indexedChild } = {}) {
+  const files = [...(Array.isArray(filePath) ? filePath : [filePath])].sort(segmentOrder);
   const reads = includeTurns ? detailReads : summaryReads;
   const key = files[0];
-  const signature = files.join("\n");
+  const signature = indexedChild ? JSON.stringify([files, indexedChild]) : files.join("\n");
   const previous = reads.get(key);
   if (previous?.signature === signature) return previous.reading;
   const reading = (previous?.reading.catch(() => {}) || Promise.resolve())
-    .then(() => readCliThreadUnqueued(files, includeTurns))
+    .then(() => readCliThreadUnqueued(files, includeTurns, indexedChild))
     .finally(() => { if (reads.get(key)?.reading === reading) reads.delete(key); });
   reads.set(key, { signature, reading });
   return reading;
 }
+
+const summaryItems = new Set(["SubAgentActivity", "subAgentActivity", "CollabAgentToolCall", "collabAgentToolCall",
+  "UserMessage", "userMessage", "AgentMessage", "agentMessage"]);
 
 function parseSummaryLine(state, record) {
   const payload = record?.payload || {};
@@ -822,7 +775,7 @@ function parseSummaryLine(state, record) {
     if (payload.role === "user" && state.userPreview) return;
     if (payload.role === "assistant" && (state.userPreview || state.agentPreview)) return;
   } else if (record?.type === "event_msg") {
-    if (payload.type === "item_completed" && !["SubAgentActivity", "subAgentActivity", "CollabAgentToolCall", "collabAgentToolCall"].includes(payload.item?.type)) return;
+    if (payload.type === "item_completed" && !summaryItems.has(payload.item?.type)) return;
     if (payload.type === "user_message" && state.userPreview) return;
     if (payload.type === "agent_message" && (state.userPreview || state.agentPreview)) return;
   }
@@ -839,11 +792,13 @@ function parseSummaryLine(state, record) {
 // Only skip headers whose canonical structure is already complete. Unusual key
 // orders and message records still go through JSON.parse below.
 function skipSummaryRecord(bytes) {
-  const header = bytes.subarray(0, 1024).toString("utf8").match(
+  const prefix = bytes.subarray(0, 1024).toString("utf8");
+  const header = prefix.match(
     /^\s*\{\s*"timestamp"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"type"\s*:\s*"([^"\\]*)"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"\\]*)"/);
-  return header?.[1] === "response_item" && header[2] !== "message"
-    || header?.[1] === "event_msg" && header[2] === "item_completed"
-      && !/"item"\s*:\s*\{\s*"type"\s*:\s*"(?:SubAgentActivity|subAgentActivity|CollabAgentToolCall|collabAgentToolCall)"/.test(bytes.subarray(0, 1024).toString("utf8"));
+  if (header?.[1] === "response_item") return header[2] !== "message";
+  if (header?.[1] !== "event_msg" || header[2] !== "item_completed") return false;
+  const type = prefix.match(/"item"\s*:\s*\{\s*"type"\s*:\s*"([^"\\]*)"/)?.[1];
+  return type !== undefined && !summaryItems.has(type);
 }
 
 async function appendMatches(filePath, previous) {
@@ -860,9 +815,25 @@ async function appendMatches(filePath, previous) {
   } finally { await handle.close(); }
 }
 
+async function* sessionChunks(handle, compressed, start, size) {
+  const chunkSize = 256 * 1024;
+  if (compressed) {
+    if (!supportsCompressedHistory) throw new Error("Compressed Codex history needs Zstandard support. Use Node.js 24 LTS.");
+    const input = handle.createReadStream({ autoClose: false, highWaterMark: chunkSize });
+    yield* input.compose(zlib.createZstdDecompress({ chunkSize }));
+    return;
+  }
+  const bytes = Buffer.allocUnsafe(Math.min(chunkSize, Math.max(1, size - start)));
+  while (start < size) {
+    const { bytesRead } = await handle.read(bytes, 0, Math.min(bytes.length, size - start), start);
+    if (!bytesRead) break;
+    start += bytesRead;
+    yield bytes.subarray(0, bytesRead);
+  }
+}
+
 async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
   const start = previous?.position || 0;
-  const bytes = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(1, stat.size - start)));
   const handle = await fs.open(filePath, "r");
   try {
     let position = start;
@@ -872,22 +843,28 @@ async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
     let skipping = previous?.skipping || false;
     let head = previous?.head;
     let tail = previous?.tail;
-    const parse = includeTurns ? parseSessionLine : parseSummaryLine;
-    while (position < stat.size) {
-      const result = await handle.read(bytes, 0, Math.min(bytes.length, stat.size - position), position);
-      if (result.bytesRead === 0) break;
-      position += result.bytesRead;
-      const chunk = bytes.subarray(0, result.bytesRead);
+    let ordinal = previous?.ordinal || 0;
+    let firstVisible = previous?.firstVisible || 0;
+    const parse = record => {
+      // The subagent header precedes an optional copy of its parent's context.
+      const boundary = record?.payload?.subagent_history_start_ordinal;
+      if (!ordinal && record?.type === "session_meta" && Number.isSafeInteger(boundary) && boundary > 0) firstVisible = boundary;
+      if (includeTurns) parseSessionLine(state, record);
+      else parseSummaryLine(state, record);
+    };
+    for await (const chunk of sessionChunks(handle, filePath.endsWith(".zst"), start, stat.size)) {
+      position += chunk.length;
       head ||= Buffer.from(chunk.subarray(0, 4096));
       tail = Buffer.from(chunk.subarray(Math.max(0, chunk.length - 256)));
       let from = 0;
       let newline;
       while ((newline = chunk.indexOf(10, from)) >= 0) {
         const end = chunk.subarray(from, newline);
-        if (!skipping && (includeTurns || fragments.length || !skipSummaryRecord(end))) {
+        if (ordinal >= firstVisible && !skipping && (includeTurns || fragments.length || !skipSummaryRecord(end))) {
           const line = fragments.length ? Buffer.concat([...fragments, end], fragmentBytes + end.length) : end;
-          parse(state, safeJson(line.toString("utf8")));
+          parse(safeJson(line.toString("utf8")));
         }
+        ordinal++;
         offset = position - chunk.length + newline + 1;
         fragments = [];
         fragmentBytes = 0;
@@ -895,7 +872,8 @@ async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
         from = newline + 1;
       }
       if (from < chunk.length) {
-        if (!includeTurns && !fragmentBytes && !skipping) skipping = skipSummaryRecord(chunk.subarray(from));
+        if (ordinal < firstVisible) skipping = true;
+        else if (!includeTurns && !fragmentBytes && !skipping) skipping = skipSummaryRecord(chunk.subarray(from));
         if (!skipping) {
           fragments.push(Buffer.from(chunk.subarray(from)));
           fragmentBytes += chunk.length - from;
@@ -907,20 +885,21 @@ async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
     if (fragmentBytes && /}\s*$/.test(fragments.at(-1).toString("utf8"))) {
       const record = safeJson(Buffer.concat(fragments, fragmentBytes).toString("utf8"));
       if (record) {
-        parse(state, record);
+        parse(record);
+        ordinal++;
         offset = position;
         fragments = [];
         fragmentBytes = 0;
       }
     }
-    return { offset, position, fragments, fragmentBytes, skipping,
+    return { offset, position, fragments, fragmentBytes, skipping, ordinal, firstVisible,
       head: head || Buffer.alloc(0), tail: tail || Buffer.alloc(0) };
   } finally {
     await handle.close();
   }
 }
 
-async function readCliThreadUnqueued(files, includeTurns) {
+async function readCliThreadUnqueued(files, includeTurns, indexedChild) {
   const idFromPath = threadIdFromPath(files[0]);
   const fileStats = await Promise.all(files.map(async (filePath) => ({
     filePath, stat: await fs.stat(filePath),
@@ -934,7 +913,7 @@ async function readCliThreadUnqueued(files, includeTurns) {
     && detailCache.files.every((cached, index) => {
       const { filePath, stat } = fileStats[index];
       return cached.filePath === filePath && cached.ino === stat.ino && cached.dev === stat.dev
-        && (index === detailCache.files.length - 1 && stat.size > cached.size
+        && (index === detailCache.files.length - 1 && !filePath.endsWith(".zst") && stat.size > cached.size
           || stat.size === cached.size && stat.mtimeMs === cached.mtimeMs && stat.ctimeMs === cached.ctimeMs);
     });
   if (reusable) {
@@ -986,15 +965,22 @@ async function readCliThreadUnqueued(files, includeTurns) {
       cache.delete(key);
     }
   }
+  // A fresh file can be observed halfway through its first session_meta.
+  // Keep the fragments above, but don't publish or write to an unidentified root.
+  if (state.identityCreatedAt == null && !state.turns.length) {
+    throw Object.assign(new Error("CLI session metadata is not ready"), { status: 409 });
+  }
   const createdAt = state.createdAt || fileStats[0].stat.birthtimeMs / 1000 || state.updatedAt;
   const recencyAt = Math.max(state.updatedAt || 0, updatedAt);
-  const activityTurns = state.isSubagent ? state.agentLastTurnId ? [state.turnMap.get(state.agentLastTurnId)] : [] : state.turns;
+  const isSubagent = !isInternalThread(state) && Boolean(state.isSubagent || indexedChild);
+  const activityTurns = isSubagent ? state.agentLastTurnId ? [state.turnMap.get(state.agentLastTurnId)] : [] : state.turns;
   const thread = {
     id: state.id,
     extra: null,
-    sessionId: state.sessionId || state.id,
+    sessionId: state.parentThreadId ? state.sessionId : indexedChild?.sessionId || state.sessionId || state.id,
     forkedFromId: null,
-    parentThreadId: state.parentThreadId || null,
+    parentThreadId: state.parentThreadId || indexedChild?.parentThreadId || null,
+    ...(state.attachedToThreadId ? { attachedToThreadId: state.attachedToThreadId } : {}),
     preview: includeTurns ? previewFromTurns(state.turns) : state.userPreview || state.agentPreview || "未命名对话",
     ephemeral: false,
     isPinned: false,
@@ -1010,12 +996,12 @@ async function readCliThreadUnqueued(files, includeTurns) {
     cwd: state.cwd || "未指定项目目录",
     cliVersion: state.cliVersion,
     source: state.source || "codex-cli",
-    canAcceptDirectInput: !state.isSubagent,
-    threadSource: state.threadSource || "cli-local",
-    agentNickname: state.agentNickname || null,
-    agentRole: state.agentRole || null,
-    agentPath: state.agentPath || null,
-    ...(state.isSubagent ? {
+    canAcceptDirectInput: !isSubagent,
+    threadSource: isSubagent ? "subagent" : state.threadSource || "cli-local",
+    agentNickname: state.agentNickname || indexedChild?.agentNickname || null,
+    agentRole: state.agentRole || indexedChild?.agentRole || null,
+    agentPath: state.agentPath || indexedChild?.agentPath || null,
+    ...(isSubagent ? {
       agentStatus: activityTurns.at(-1)?.status === "inProgress"
         ? statusFromTurns(activityTurns, recencyAt).type === "active" ? "active" : "unknown"
         : activityTurns.length ? agentStatus(activityTurns.at(-1).status) : "pending",
@@ -1072,18 +1058,95 @@ export async function archiveCliThread(threadId) {
   return operation;
 }
 
+async function latestUsage(file, size) {
+  const handle = await fs.open(file, "r");
+  try {
+    const tail = Buffer.allocUnsafe(Math.min(size, 128 * 1024));
+    const { bytesRead } = await handle.read(tail, 0, tail.length, size - tail.length);
+    for (const line of tail.toString("utf8", 0, bytesRead).split("\n").reverse()) {
+      if (!line.includes('"token_count"')) continue;
+      const record = safeJson(line);
+      if (record?.type === "event_msg" && record.payload?.type === "token_count" && record.payload.info) {
+        return usageFromPayload(record.payload, timestampSeconds(record.timestamp));
+      }
+    }
+  } finally { await handle.close(); }
+}
+
+function indexedRelationship(row) {
+  return threadRelationship({ ...row, source: safeJson(row.source) || row.source });
+}
+
+async function readProjectedThread(files, index, names, options) {
+  if (!index) return null;
+  const id = threadIdFromPath(files[0]);
+  const row = index.threads.get(id);
+  if (!row) return null;
+  files.sort(segmentOrder);
+  if (!files.some(file => file === row.rollout_path || file.replace(/\.zst$/, "") === row.rollout_path)) return null;
+  const segments = await Promise.all(files.map(async file => {
+    const key = segmentId(file);
+    const projected = index.latest.get(key);
+    if (!projected) return null;
+    const stat = await fs.stat(file);
+    const size = file.endsWith(".zst") ? null : stat.size;
+    if (size !== null && projected.next_rollout_byte_offset !== size) return null;
+    return { id: key, size, projected, stat };
+  }));
+  if (segments.some(segment => !segment)) return null;
+  const last = segments.at(-1);
+  const latest = last.projected;
+  if (!latest.status) return null;
+  const updatedAt = Math.max((row.updated_at_ms || 0) / 1000, latest.completed_at || latest.started_at || 0,
+    last.size !== null ? last.stat.mtimeMs / 1000 : 0);
+  const status = statusFromTurns([latest], updatedAt);
+  const { isSubagent, ...relationship } = indexedRelationship(row);
+  const thread = {
+    id, sessionId: row.session_id || id, ...relationship, historyMode: row.history_mode, modelProvider: row.model_provider,
+    model: row.model, reasoningEffort: row.reasoning_effort, cliVersion: row.cli_version,
+    name: row.name || names.get(id) || null, preview: row.preview || relationship.agentNickname || "未命名对话",
+    createdAt: row.created_at_ms / 1000, updatedAt, recencyAt: row.recency_at_ms / 1000 || updatedAt,
+    isPinned: Boolean(row.is_pinned), cwd: row.cwd || "未指定项目目录", path: files.at(-1), status,
+    syncRevision: segments.map(({ stat, projected }) => [stat.ino, stat.mtimeMs, stat.size, projected.items_revision].join(":")).join("|"),
+    canAcceptDirectInput: !isSubagent, _statusFromHistory: true,
+    usage: row.tokens_used > 0 ? { total: { totalTokens: row.tokens_used } } : null,
+    ...(isSubagent ? { agentStatus: latest.status === "inProgress"
+      ? status.type === "active" ? "active" : "unknown" : agentStatus(latest.status),
+      _agentStatusUpdatedAt: lifecycleTime(latest.completed_at || latest.started_at, row.updated_at_ms / 1000 || updatedAt) } : {}),
+  };
+  if (!options.includeTurns) return { thread, turns: [] };
+  const page = indexedTurns(segments, options, nativeItem);
+  if (!page) return null;
+  if (!options.messagesOnly && last.size) thread.usage = await latestUsage(thread.path, last.size).catch(() => null) || thread.usage;
+  return { thread, ...page };
+}
+
+async function readSessionGroup(files, index, names, options) {
+  const row = index?.threads.get(threadIdFromPath(files[0]));
+  if (row && isInternalThread(row)) return null;
+  const projected = await readProjectedThread(files, index, names, options);
+  if (projected) return projected;
+  // The item projection may lag while state_5 still knows the spawn source
+  // or parent edge. Apply it to the result, never to the cached JSONL state.
+  const relation = row && indexedRelationship(row);
+  const indexedChild = relation?.isSubagent ? { ...relation, sessionId: row.session_id } : undefined;
+  const detail = await readCliThread(files, { ...options, indexedChild });
+  if (isInternalThread(detail.thread)) return null;
+  return detail;
+}
+
 export async function listCliThreads({ archived = false, includeSubagents = config.includeSubagents, includeArchivedSubagents = false } = {}) {
   const archiveSet = await readArchiveSet();
   const files = await findSessionFiles();
-  for (const file of files) {
+  const groups = Map.groupBy(files, threadIdFromPath);
+  const index = indexedSessions();
+  const inArchive = file => {
     const relative = path.relative(ARCHIVED_SESSION_DIR, file);
-    if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) archiveSet.add(threadIdFromPath(file));
-  }
-  const groups = new Map();
-  for (const file of files) {
-    const id = threadIdFromPath(file);
-    if (!groups.has(id)) groups.set(id, []);
-    groups.get(id).push(file);
+    return relative && !relative.startsWith("..") && !path.isAbsolute(relative);
+  };
+  for (const [id, group] of groups) {
+    // An archived segment alone cannot hide an active continuation.
+    if (group.every(inArchive) || group.some(inArchive) && index?.threads.get(id)?.archived) archiveSet.add(id);
   }
   const presentFiles = new Set(files);
   for (const key of threadSummaryCache.keys()) if (!presentFiles.has(key)) threadSummaryCache.delete(key);
@@ -1091,29 +1154,53 @@ export async function listCliThreads({ archived = false, includeSubagents = conf
     .filter(([id]) => archived === null || includeArchivedSubagents || (archived ? archiveSet.has(id) : !archiveSet.has(id)))
     .map(([, group]) => group);
   const settled = [];
+  const names = await readSessionIndexNames();
   // Bound concurrent buffers when histories contain large inline images.
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(4, groupedFiles.length) }, async () => {
     while (next < groupedFiles.length) {
       const group = groupedFiles[next++];
-      const [result] = await Promise.allSettled([readCliThread(group, { includeTurns: false })]);
-      settled.push(result);
+      try {
+        const row = index?.threads.get(threadIdFromPath(group[0]));
+        const result = await readSessionGroup(group, index, names, { includeTurns: false });
+        if (!result) continue;
+        if (row && !row.thread_source && result.thread.canAcceptDirectInput && !result.thread.name && result.thread.preview === "未命名对话"
+            && result.thread.status.type !== "active") continue;
+        settled.push(result.thread);
+      } catch { /* A file may have rotated between the directory scan and stat. */ }
     }
   }));
-  return settled
-    .filter((item) => item.status === "fulfilled")
-    .map((item) => item.value.thread)
+  const visible = settled
     .filter((thread) => includeSubagents || !threadRelationship(thread).isSubagent)
     .filter((thread) => archived === null || includeArchivedSubagents && threadRelationship(thread).isSubagent || (archived ? archiveSet.has(thread.id) : !archiveSet.has(thread.id)))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  if (index && includeSubagents) addIndexedAgentStates(visible, id => groups.get(id).map(segmentId));
+  return visible;
 }
 
-export function watchCliSessions(onChange, { getObservedThreadIds = () => [] } = {}) {
+export function watchCliSessions(onChange, {
+  getObservedThreadIds = () => [...detailCaches.keys()].map(threadIdFromPath),
+  onMetadataChange,
+} = {}) {
   const watchers = new Map();
   const sessionDir = path.resolve(config.codexSessionsDir);
   let stopped = false;
+  let inventoryTimer;
   const changed = (event, candidate) => {
-    if (!candidate || event === "rename" || !sessionFileSnapshot?.files.has(candidate)) sessionInventoryVersion += 1;
+    if (!candidate || event === "rename" || !sessionFileSnapshot?.files.has(candidate)) {
+      sessionInventoryVersion += 1;
+      // macOS may coalesce a newly created directory and its first rollout
+      // into a single directory event. Reconcile once after the burst.
+      if (!inventoryTimer && !threadIdFromPath(candidate || "") && sessionFileSnapshot) {
+        const previous = sessionFileSnapshot.files;
+        inventoryTimer = setTimeout(async () => {
+          inventoryTimer = null;
+          const files = await findSessionFiles().catch(() => []);
+          if (!stopped) for (const file of files) if (!previous.has(file)) onChange(file);
+        }, 50);
+        inventoryTimer.unref();
+      }
+    }
     onChange(candidate);
   };
   function attach(directory, recursive, listener) {
@@ -1150,6 +1237,9 @@ export function watchCliSessions(onChange, { getObservedThreadIds = () => [] } =
         attachSessions();
         changed(event, candidate);
       } else if (candidate === SESSION_INDEX_FILE || candidate === ARCHIVE_FILE) onChange(candidate);
+      else if (path.dirname(candidate) === config.codexHome && /^state_\d+\.sqlite(?:-wal)?$/.test(path.basename(candidate))) {
+        onMetadataChange?.();
+      }
     };
     let parent = directory;
     // A missing sessions/state directory can appear after startup. Watching the
@@ -1167,8 +1257,7 @@ export function watchCliSessions(onChange, { getObservedThreadIds = () => [] } =
       const known = new Map();
       const candidates = new Set([SESSION_INDEX_FILE, ARCHIVE_FILE]);
       for (const id of observed) {
-        const files = [...(sessionFileSnapshot?.byId.get(id) || [])]
-          .sort((left, right) => path.basename(left).localeCompare(path.basename(right)) || left.localeCompare(right));
+        const files = [...(sessionFileSnapshot?.byId.get(id) || [])].sort(segmentOrder);
         const cached = detailCaches.get(files[0]) || threadSummaryCache.get(files[0]);
         for (const file of files) { candidates.add(file); candidates.add(path.dirname(file)); }
         for (const file of cached?.files || []) known.set(file.filePath, signature(file));
@@ -1208,7 +1297,20 @@ export function watchCliSessions(onChange, { getObservedThreadIds = () => [] } =
   return () => {
     stopped = true;
     clearInterval(pollTimer);
+    clearTimeout(inventoryTimer);
     for (const watcher of [...watchers.keys()]) close(watcher);
+  };
+}
+
+export async function cliMessageReader() {
+  const byId = Map.groupBy(await findSessionFiles(), threadIdFromPath);
+  const index = indexedSessions();
+  const names = await readSessionIndexNames();
+  return async id => {
+    const files = byId.get(id);
+    if (!files) return [];
+    const detail = await readSessionGroup(files, index, names, { includeTurns: true, messagesOnly: true });
+    return detail?.turns || [];
   };
 }
 
@@ -1220,5 +1322,8 @@ export async function readCliThreadById(threadId, options = {}) {
     error.status = 404;
     throw error;
   }
-  return readCliThread(matches, options);
+  const index = indexedSessions(threadId, matches.map(segmentId));
+  const result = await readSessionGroup(matches, index, await readSessionIndexNames(), { includeTurns: true, ...options });
+  if (!result) throw Object.assign(new Error("Internal Codex thread"), { status: 403 });
+  return result;
 }

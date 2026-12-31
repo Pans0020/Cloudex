@@ -115,16 +115,20 @@ struct RemoteFilePickerView: View {
 
     private func load() async {
         guard !currentPath.isEmpty else {
-            errorText = "请先选择一个项目"
+            errorText = cloudexLocalized("请先选择一个项目")
             return
         }
+        let requestedPath = currentPath
+        let scope = viewModel.client.cacheScope
         isLoading = true
         errorText = nil
         do {
-            let result = try await viewModel.listFiles(path: currentPath)
+            let result = try await viewModel.listFiles(path: requestedPath)
+            guard !Task.isCancelled, currentPath == requestedPath, viewModel.client.cacheScope == scope else { return }
             currentPath = result.path
             entries = result.entries
         } catch {
+            guard !Task.isCancelled, currentPath == requestedPath, viewModel.client.cacheScope == scope else { return }
             entries = []
             errorText = error.localizedDescription
         }

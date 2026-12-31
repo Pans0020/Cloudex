@@ -1,3 +1,8 @@
+export function isInternalThread(thread) {
+  return Boolean(thread.attachedToThreadId || thread.attached_thread_parent_id
+    || (thread.threadSource ?? thread.thread_source) === "guardian_review");
+}
+
 // SessionSource is a tagged object in both persisted rollouts and app-server.
 // Keep this normalization shared so API and local-history lists agree.
 export function threadRelationship(thread) {
@@ -26,6 +31,36 @@ export function agentStatus(value) {
     interrupted: "interrupted", shutdown: "closed", closed: "closed", waiting: "waiting", notFound: "unknown" })[type] || "unknown";
 }
 
+export function supersedesAgentState(next, previous) {
+  if (!next || next.status === "unknown") return false;
+  if (next.expiresAt != null && next.expiresAt < Math.floor(Date.now() / 1000)) return false;
+  if (!previous) return true;
+  if (next.updatedAt < previous.updatedAt) return false;
+  // A generic completion only clears an earlier failure after a known restart.
+  if (["failed", "interrupted", "closed"].includes(previous.status)) {
+    if (next.updatedAt === previous.updatedAt) return false;
+    if (next.status === "completed" && !(next.startedAt > previous.updatedAt)) return false;
+  }
+  return true;
+}
+
+export function nextAgentState(previous, value, updatedAt) {
+  const next = { status: agentStatus(value), updatedAt };
+  if (next.status === "completed") next.startedAt = previous?.status === "active" ? previous.updatedAt : previous?.startedAt;
+  return supersedesAgentState(next, previous) ? next : null;
+}
+
+export function recordAgentStates(states, item, updatedAt, activeStaleSeconds) {
+  if (!item) return;
+  const child = item.agent_thread_id || item.agentThreadId;
+  const entries = child ? [[child, { status: item.kind }]] : Object.entries(item.agents_states || item.agentsStates || {});
+  for (const [id, value] of entries) {
+    const next = nextAgentState(states[id], value?.status, updatedAt);
+    if (next?.status === "active") next.expiresAt = updatedAt + activeStaleSeconds;
+    if (next) states[id] = next;
+  }
+}
+
 export function threadAgentStatus(thread) {
   if (thread.status?.type === "active") {
     return thread.status.activeFlags?.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag)) ? "waiting" : "active";
@@ -41,7 +76,7 @@ export function threadsWithHierarchy(threads) {
   const pending = [...threads];
   while (pending.length) {
     const thread = pending.pop();
-    if (nodes.has(thread.id)) continue;
+    if (nodes.has(thread.id) || isInternalThread(thread)) continue;
     const relationship = threadRelationship(thread);
     const { turns: _turns, subagents = [], _subagentStates, ...summary } = thread;
     const node = { ...summary, ...relationship, subagents: [], _subagentStates,
@@ -62,10 +97,14 @@ export function threadsWithHierarchy(threads) {
     node.subagents.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id));
     for (const child of node.subagents) {
       const observed = node._subagentStates?.[child.id];
-      if (observed && (observed.updatedAt || 0) >= (child._agentStatusUpdatedAt || child.updatedAt || 0)
-          && !(child.status?.type === "active" && !child._statusFromHistory)
-          && !(observed.evidence === "activity" && observed.status === "completed" && ["failed", "interrupted", "closed"].includes(child.agentStatus))) {
+      if (observed && (child._statusFromHistory || !["active", "systemError"].includes(child.status?.type))
+          && supersedesAgentState(observed, { status: child.agentStatus, updatedAt: child._agentStatusUpdatedAt || child.updatedAt || 0 })) {
         child.agentStatus = agentStatus(observed.status);
+        // Rebuilding the project tree must not resurrect an earlier JSONL start.
+        if (child._statusFromHistory && child.status?.type === "active"
+            && ["completed", "failed", "interrupted", "closed"].includes(child.agentStatus)) {
+          child.status = { type: "idle" };
+        }
       }
       visiting.push(child);
     }

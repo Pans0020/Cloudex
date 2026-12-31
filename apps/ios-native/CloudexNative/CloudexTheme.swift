@@ -4,9 +4,12 @@ import UIKit
 // Shared semantic colours also drive UIKit's chat canvas. Scrolling rows use
 // translucent fills; live glass is reserved for the small, fixed controls.
 enum CloudexTheme {
-    static let canvasUI = adaptive(light: (0.955, 0.963, 0.959), dark: (0.067, 0.080, 0.086))
+    static let canvasUI = adaptive(light: (0.993, 0.995, 0.991), dark: (0.066, 0.077, 0.081))
     static let canvas = Color(canvasUI)
-    static let homeCanvas = Color(adaptive(light: (0.982, 0.984, 0.980), dark: (0.067, 0.080, 0.086)))
+    static let homeCanvas = Color(adaptive(light: (0.946, 0.957, 0.953), dark: (0.055, 0.067, 0.071)))
+    static let secondary = Color(adaptive(light: (0.34, 0.39, 0.40), dark: (0.66, 0.72, 0.72)))
+    static let attention = Color(adaptive(light: (0.63, 0.31, 0.02), dark: (1.0, 0.72, 0.34)))
+    static let failure = Color(adaptive(light: (0.72, 0.18, 0.15), dark: (1.0, 0.56, 0.50)))
     static let surface = Color(adaptive(light: (1, 1, 1), dark: (0.12, 0.14, 0.15)))
     static let accent = Color(adaptive(light: (0.08, 0.40, 0.37), dark: (0.49, 0.83, 0.77)))
     static let userBubble = Color(adaptive(light: (0.89, 0.95, 0.93), dark: (0.12, 0.23, 0.22)))
@@ -79,10 +82,10 @@ struct CloudexEmptyState: View {
                 .cloudexSurface(radius: 25)
                 .accessibilityHidden(true)
             VStack(spacing: 7) {
-                Text(cloudexLocalized(title)).font(.headline)
+                if !title.isEmpty { Text(cloudexLocalized(title)).font(.headline) }
                 Text(cloudexLocalized(detail))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(title.isEmpty ? .body : .subheadline)
+                    .foregroundStyle(CloudexTheme.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }

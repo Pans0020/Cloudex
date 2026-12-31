@@ -1,6 +1,6 @@
 import Foundation
 
-// swiftc -parse-as-library -target arm64-apple-macosx14.0 apps/ios-native/CloudexNative/MarkdownRendering.swift docs/bugfix/probes/markdown-rendering.swift -o /tmp/cloudex-markdown-check
+// swiftc -O -parse-as-library -target arm64-apple-macosx14.0 apps/ios-native/CloudexNative/MarkdownRendering.swift docs/bugfix/probes/markdown-rendering.swift -o /tmp/cloudex-markdown-check
 @main
 struct MarkdownRenderingCheck {
     static func main() async throws {
@@ -31,6 +31,28 @@ struct MarkdownRenderingCheck {
         let start = ContinuousClock.now
         let longDocument = try await MarkdownRenderer.shared.prepare(long)
         precondition(longDocument.blocks.count == 500)
-        print("Markdown correctness/cache checks passed; 500 mixed blocks: \(start.duration(to: .now))")
+        print("Markdown checks passed. Prepared 500 mixed blocks in \(start.duration(to: .now))")
+        guard CommandLine.arguments.contains("--measure") else { return }
+        // Warm the document once. Each measurement appends new input so a
+        // whole-document cache hit cannot hide the cost of streaming updates.
+        let samples = [
+            ("paragraphs", (0..<500).map { "第 \($0) 轮 **Markdown**，`inline code` 与 [链接](https://example.com)。" }.joined(separator: "\n\n")),
+            ("table", "| 名称 | 值 | 单位 |\n| --- | --- | --- |\n" + (0..<400).map { "| 任务\($0) | \($0) | 秒 |" }.joined(separator: "\n")),
+            ("list", (0..<1000).map { "- 项目 \($0) 包含一段文字 **和强调**" }.joined(separator: "\n")),
+            ("code", "```swift\n" + (0..<4000).map { "    let k\($0) = \($0)" }.joined(separator: "\n") + "\n```\n\n"),
+            ("single", String(repeating: "普通的中文文本没有换行", count: 2000)),
+        ]
+        for (name, prefix) in samples {
+            var text = prefix
+            _ = try await MarkdownRenderer.shared.prepare(text)
+            var timings: [Duration] = []
+            for i in 0..<11 {
+                text.append("添加 \(i)")
+                let begin = ContinuousClock.now
+                _ = try await MarkdownRenderer.shared.prepare(text)
+                timings.append(begin.duration(to: .now))
+            }
+            print("\(name) bytes=\(prefix.utf8.count) appendMedian=\(timings.sorted()[timings.count / 2])")
+        }
     }
 }

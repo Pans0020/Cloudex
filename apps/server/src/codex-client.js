@@ -58,6 +58,8 @@ export class CodexError extends Error {
   }
 }
 
+const MAX_MESSAGE_BYTES = 128 * 1024 * 1024;
+
 // `codex app-server proxy` is intentionally a byte proxy. The app-server
 // control socket speaks WebSocket, so this small transport performs the
 // standard client handshake/framing without adding a third-party dependency.
@@ -66,9 +68,11 @@ export class ProxyWebSocket extends EventEmitter {
     super();
     this.child = child;
     this.buffer = Buffer.alloc(0);
+    this.pendingFrame = null;
     this.handshakeDone = false;
     this.closed = false;
     this.fragments = [];
+    this.fragmentBytes = 0;
     this.timeoutMs = timeoutMs;
   }
 
@@ -84,7 +88,7 @@ export class ProxyWebSocket extends EventEmitter {
       this.once("open", () => { clearTimeout(timeout); resolve(); });
       this.once("close", (error) => { clearTimeout(timeout); reject(error || new CodexError("Control socket closed during upgrade")); });
       this.once("handshakeError", fail);
-      this.child.stdout.on("data", (chunk) => this.receive(Buffer.from(chunk)));
+      this.child.stdout.on("data", (chunk) => this.receive(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
       this.child.on("error", (error) => { fail(error); this.close(error); });
       this.child.on("exit", (code, signal) => {
         const error = new CodexError(`Codex proxy exited (${code ?? signal})`);
@@ -110,7 +114,17 @@ export class ProxyWebSocket extends EventEmitter {
 
   receive(chunk) {
     if (this.closed) return;
-    this.buffer = Buffer.concat([this.buffer, chunk]);
+    // A single tool result may span hundreds of pipe reads. Assemble the
+    // frame once instead of copying the entire prefix on every read.
+    if (this.pendingFrame) {
+      this.pendingFrame.parts.push(chunk);
+      this.pendingFrame.remaining -= chunk.length;
+      if (this.pendingFrame.remaining > 0) return;
+      this.buffer = Buffer.concat(this.pendingFrame.parts);
+      this.pendingFrame = null;
+    } else {
+      this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+    }
     if (!this.handshakeDone) {
       const headerEnd = this.buffer.indexOf("\r\n\r\n");
       if (headerEnd === -1) {
@@ -166,7 +180,12 @@ export class ProxyWebSocket extends EventEmitter {
         mask = this.buffer.subarray(offset, offset + 4);
         offset += 4;
       }
-      if (this.buffer.length < offset + length) return;
+      if (length > MAX_MESSAGE_BYTES) return this.close(new CodexError("Control socket frame is too large"));
+      if (this.buffer.length < offset + length) {
+        this.pendingFrame = { parts: [this.buffer], remaining: offset + length - this.buffer.length };
+        this.buffer = Buffer.alloc(0);
+        return;
+      }
       let payload = this.buffer.subarray(offset, offset + length);
       this.buffer = this.buffer.subarray(offset + length);
       if (masked) payload = Buffer.from(payload.map((value, index) => value ^ mask[index % 4]));
@@ -178,14 +197,22 @@ export class ProxyWebSocket extends EventEmitter {
         this.sendFrame(0xA, payload);
         continue;
       }
-      if (opcode === 0x0) this.fragments.push(payload);
-      else if (opcode === 0x1) this.fragments = [payload];
-      else continue;
-      if (final) {
-        this.emit("message", Buffer.concat(this.fragments).toString("utf8"));
+      if (opcode !== 0x0 && opcode !== 0x1) continue;
+      if (opcode === 0x1) {
         this.fragments = [];
+        this.fragmentBytes = 0;
+      }
+      this.fragmentBytes += payload.length;
+      if (this.fragmentBytes > MAX_MESSAGE_BYTES) return this.close(new CodexError("Control socket message is too large"));
+      this.fragments.push(payload);
+      if (final) {
+        const frame = this.fragments.length === 1 ? payload : Buffer.concat(this.fragments, this.fragmentBytes);
+        this.fragments = [];
+        this.fragmentBytes = 0;
+        this.emit("message", frame.toString("utf8"));
       }
     }
+    if (!this.buffer.length) this.buffer = Buffer.alloc(0);
   }
 
   send(text) {
@@ -217,6 +244,9 @@ export class ProxyWebSocket extends EventEmitter {
   close(error) {
     if (this.closed) return;
     this.closed = true;
+    this.pendingFrame = null;
+    this.fragments = [];
+    this.buffer = Buffer.alloc(0);
     try { this.child.stdin.end(); } catch {}
     if (!this.child.killed) this.child.kill("SIGTERM");
     this.emit("close", error);
@@ -323,7 +353,15 @@ export class CodexClient extends EventEmitter {
     if (message.method) {
       if (message.method === "serverRequest/resolved") {
         const requestId = message.params?.requestId;
-        if (requestId !== undefined) this.pendingServerRequests.delete(String(requestId));
+        if (requestId !== undefined) {
+          const key = String(requestId);
+          const current = this.pendingServerRequests.get(key)?.params;
+          // Some transports reuse a numeric RPC ID. A late resolution for
+          // another thread or turn must not dismiss the replacement prompt.
+          if (["threadId", "turnId"].some(field => current?.[field] && message.params[field]
+              && current[field] !== message.params[field])) return;
+          this.pendingServerRequests.delete(key);
+        }
       }
       this.trackNotification(message);
       this.emit("notification", message);
@@ -343,6 +381,7 @@ export class CodexClient extends EventEmitter {
       "turn/failed",
       "turn/interrupted",
       "turn/cancelled",
+      "turn/canceled",
     ].includes(message.method) && threadId) {
       const turnId = params.turn?.id || params.turnId;
       if (!turnId || this.activeTurns.get(threadId) === turnId) this.activeTurns.delete(threadId);

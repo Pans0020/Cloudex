@@ -4,6 +4,10 @@ import Foundation
 // swiftc -DDEBUG -parse-as-library apps/ios-native/CloudexNative/APIClient.swift apps/ios-native/CloudexNative/SSEClient.swift docs/bugfix/probes/ios-network-recovery.swift -o /tmp/cloudex-network-check
 struct SSEEvent { let id: String?; let name: String; let data: Data }
 struct RemoteFileEntry: Decodable { let name: String }
+struct EmptyResponse: Decodable {}
+func cloudexLocalized(_ key: String, _ arguments: CVarArg...) -> String {
+    String(format: key, arguments: arguments)
+}
 private struct ValueResponse: Decodable { let value: String }
 
 private final class ProbeState: @unchecked Sendable {
@@ -56,9 +60,18 @@ private struct NetworkRecoveryCheck {
         precondition(available.serverURL == "http://fast.invalid" && value.value == "fast")
         precondition(start.duration(to: .now) < .seconds(1), "A stalled LAN delayed the usable route")
         precondition(ProbeProtocol.state.lock.withLock { ProbeProtocol.state.cancellations > 0 }, "Losing reads were left running")
+        let failureStart = ContinuousClock.now
         let (_, fallback): (APIClient, ValueResponse) = try await APIClient.getFirstAvailable(
             "/read", servers: ["http://fail.invalid", "http://fast.invalid"], token: "")
         precondition(fallback.value == "fast", "The first route failure cancelled a usable fallback")
+        let failover = failureStart.duration(to: .now)
+        precondition(failover < .milliseconds(200), "A known failure should release the alternate route immediately")
+        let (_, preferred): (APIClient, ValueResponse) = try await APIClient.getFirstAvailable(
+            "/read", servers: ["http://fast.invalid", "http://unused.invalid"], token: "")
+        precondition(preferred.value == "fast")
+        precondition(!ProbeProtocol.state.lock.withLock { ProbeProtocol.state.requests.contains { $0.url?.host == "unused.invalid" } },
+                     "A healthy primary should not duplicate requests on the fallback route")
+        print("Simulated route failure through fallback response took \(failover)")
         do {
             let _: ValueResponse = try await APIClient(serverURL: "http://fail.invalid", token: "").post("/write")
             preconditionFailure("Expected the write failure")

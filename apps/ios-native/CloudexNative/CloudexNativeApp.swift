@@ -61,7 +61,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
 
     func configure() {
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--ui-fixture") { return }
+        if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--ui-") }) { return }
         #endif
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -69,8 +69,8 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
             UNNotificationCategory(
                 identifier: Self.approvalCategory,
                 actions: [
-                    UNNotificationAction(identifier: Self.allowAction, title: cloudexLocalized("允许"), options: []),
-                    UNNotificationAction(identifier: Self.sessionAction, title: cloudexLocalized("始终允许"), options: []),
+                    UNNotificationAction(identifier: Self.allowAction, title: cloudexLocalized("允许"), options: [.authenticationRequired]),
+                    UNNotificationAction(identifier: Self.sessionAction, title: cloudexLocalized("本会话允许"), options: [.authenticationRequired]),
                     UNNotificationAction(identifier: Self.denyAction, title: cloudexLocalized("禁止"), options: [.destructive])
                 ],
                 intentIdentifiers: [],
@@ -94,8 +94,10 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         content.title = cloudexLocalized("Cloudex 需要你的确认")
         content.body = approval.notificationSummary
         content.sound = .default
-        content.categoryIdentifier = Self.approvalCategory
-        content.userInfo = ["approvalID": approval.id]
+        if let requestKey = approval.requestKey, approval.decisions == [.accept, .acceptForSession, .decline] {
+            content.categoryIdentifier = Self.approvalCategory
+            content.userInfo = ["approvalID": approval.id, "requestKey": requestKey]
+        }
         let request = UNNotificationRequest(
             identifier: "approval-\(approval.id)",
             content: content,
@@ -151,7 +153,8 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         guard response.notification.request.content.categoryIdentifier == Self.approvalCategory,
-              let approvalID = response.notification.request.content.userInfo["approvalID"] as? String else {
+              let approvalID = response.notification.request.content.userInfo["approvalID"] as? String,
+              let requestKey = response.notification.request.content.userInfo["requestKey"] as? String else {
             completionHandler()
             return
         }
@@ -167,8 +170,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
             return
         }
         Task { @MainActor [weak self] in
-            await self?.viewModel?.respondToApproval(id: approvalID, decision: decision)
-            self?.removeApproval(approvalID)
+            await self?.viewModel?.respondToApproval(id: approvalID, requestKey: requestKey, decision: decision)
             completionHandler()
         }
     }

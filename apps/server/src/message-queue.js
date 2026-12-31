@@ -26,13 +26,13 @@ export class MessageQueue {
     })();
   }
   async mutate(threadId, change) {
-    if (typeof threadId !== "string" || !/^[a-zA-Z0-9_.:-]{1,200}$/.test(threadId) || ["__proto__", "constructor", "prototype"].includes(threadId)) throw fail("Invalid thread ID", 422);
+    if (typeof threadId !== "string" || !/^[a-zA-Z0-9_.:-]{1,200}$/.test(threadId) || threadId in Object.prototype || threadId === "prototype") throw fail("Invalid thread ID", 422);
     await this.load();
     const operation = this.serial.then(async () => {
-      const next = structuredClone(this.state);
-      const thread = next.threads[threadId] ||= { paused: false, items: [] };
+      const thread = structuredClone(this.state.threads[threadId] ?? { paused: false, items: [] });
       change(thread);
       thread.revision = (thread.revision || 0) + 1;
+      const next = { ...this.state, threads: { ...this.state.threads, [threadId]: thread } };
       await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
       const temporary = `${this.file}.tmp`;
       await fs.writeFile(temporary, JSON.stringify(next), { mode: 0o600 });
@@ -45,7 +45,9 @@ export class MessageQueue {
     this.serial = operation.catch(() => {});
     return operation;
   }
-  snapshot(threadId) { return structuredClone(this.state.threads[threadId] || { paused: false, items: [] }); }
+  snapshot(threadId) {
+    return Object.hasOwn(this.state.threads, threadId) ? structuredClone(this.state.threads[threadId]) : { paused: false, items: [] };
+  }
   async list(threadId) { await this.load(); await this.serial; return this.snapshot(threadId); }
   async add(threadId, data) {
     if (typeof data.id !== "string" || !/^[a-zA-Z0-9-]{8,80}$/.test(data.id)) throw fail("A stable message ID is required", 422);
@@ -96,21 +98,23 @@ export class MessageQueue {
   }
   async tick() {
     await this.load();
-    await Promise.all(Object.keys(this.state.threads).map(id => this.kick(id)));
+    const active = Object.entries(this.state.threads).filter(([, thread]) =>
+      thread.items.some(item => item.status === "running" || (!thread.paused && item.status === "pending")));
+    await Promise.all(active.map(([id]) => this.kick(id)));
   }
   async step(threadId) {
     let thread = await this.list(threadId);
     if (!thread.items.some(item => ["pending", "running"].includes(item.status))) return;
     const running = thread.items.find(item => item.status === "running");
     if (!running && (thread.paused || thread.items.some(item => ["dispatching", "unconfirmed", "blocked"].includes(item.status)))) return;
-    const detail = await this.inspect(threadId);
+    const detail = await this.inspect(threadId, running?.turnId);
     if (running) {
       const turn = detail.turns?.find(turn => turn.id === running.turnId);
       if (turn && terminal.has(turn.status)) await this.finish(threadId, turn.id, turn.status);
       return;
     }
     if (thread.paused || thread.items.some(item => ["dispatching", "unconfirmed", "blocked"].includes(item.status))) return;
-    if (detail.busy || detail.thread?.status?.type === "active" || detail.turns?.some(turn => turn.status === "inProgress")) return;
+    if (detail.busy || detail.thread?.status?.type === "active" || detail.turns?.at(-1)?.status === "inProgress") return;
     let claimed;
     await this.mutate(threadId, current => {
       if (current.paused || current.items.some(item => ["running", "dispatching", "unconfirmed", "blocked"].includes(item.status))) return;
@@ -132,7 +136,8 @@ export class MessageQueue {
       await this.mutate(threadId, current => {
         const item = current.items.find(item => item.id === claimed.id);
         // Transport errors can happen after Codex accepted the turn. Never retry them automatically.
-        item.status = (error.status >= 400 && error.status < 500) || /active writer/i.test(error.message) ? "blocked" : "unconfirmed";
+        item.status = error.sendUnconfirmed === false || error.error?.code != null
+          || (error.status >= 400 && error.status < 500) || /active writer/i.test(error.message) ? "blocked" : "unconfirmed";
         item.error = error.message; current.paused = true;
       });
     }

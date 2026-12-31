@@ -5,127 +5,79 @@ import UIKit
 struct SettingsView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Binding var isPresented: Bool
-    @State private var notifyApprovals: Bool
-    @State private var notifyTaskSuccess: Bool
-    @State private var notifyTaskFailure: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var editingProfile: ServerProfile?
     @State private var showingNewProfile = false
     @State private var showingQRCodeScanner = false
-    @State private var showingScannerError = false
-    @State private var scannerErrorMessage = ""
-
-    init(isPresented: Binding<Bool>, viewModel: AppViewModel? = nil) {
-        _isPresented = isPresented
-        _notifyApprovals = State(initialValue: viewModel?.notifyApprovals ?? true)
-        _notifyTaskSuccess = State(initialValue: viewModel?.notifyTaskSuccess ?? true)
-        _notifyTaskFailure = State(initialValue: viewModel?.notifyTaskFailure ?? true)
-    }
+    @State private var isConnecting = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Button {
-                        scannerErrorMessage = ""
-                        showingQRCodeScanner = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            settingsIcon("qrcode.viewfinder")
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("扫描服务器二维码").font(.subheadline.weight(.semibold))
-                                Text("将电脑连接到 Cloudex").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        showingNewProfile = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            settingsIcon("plus")
-                            Text("新建服务器").font(.subheadline.weight(.medium))
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    if viewModel.serverProfiles.isEmpty {
-                        Text("添加一个局域网或 Tailscale 服务器")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(viewModel.serverProfiles) { profile in
-                            Button {
-                                editingProfile = profile
-                            } label: {
-                                HStack(spacing: 10) {
-                                    settingsIcon("server.rack")
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(profile.name)
-                                            .fontWeight(.medium)
-                                        Text(profile.preferredURL.isEmpty ? "未配置地址" : profile.preferredURL)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        Text("\(profile.connectionMode.title) · Token \(profile.maskedToken)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    Spacer(minLength: 0)
-                                    if viewModel.selectedServerProfileID == profile.id {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(.tint)
-                                    }
-                                    Image(systemName: "pencil")
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                } header: {
-                    Text("连接与服务器")
+                connectionSection
+                if let error = viewModel.profileStorageError {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(CloudexTheme.failure)
                 }
-                .listRowBackground(CloudexTheme.surface.opacity(0.85))
-
                 Section {
-                    Toggle("显示历史过程入口", isOn: $viewModel.chatDetails.process)
-                    Toggle("显示思考摘要", isOn: $viewModel.chatDetails.thinking)
-                    Toggle("显示工具调用与文件改动", isOn: $viewModel.chatDetails.tools)
-                    Toggle("显示中间进展", isOn: $viewModel.chatDetails.progress)
-                    Toggle("显示时间与 Token 用量", isOn: $viewModel.chatDetails.statistics)
+                    Toggle("历史过程入口", isOn: $viewModel.chatDetails.process)
+                        .accessibilityLabel("显示历史过程入口")
+                    Toggle("思考摘要", isOn: $viewModel.chatDetails.thinking)
+                        .accessibilityLabel("显示思考摘要")
+                    Toggle("工具调用与文件改动", isOn: $viewModel.chatDetails.tools)
+                        .accessibilityLabel("显示工具调用与文件改动")
+                    Toggle("中间进展", isOn: $viewModel.chatDetails.progress)
+                        .accessibilityLabel("显示中间进展")
+                    Toggle("时间与 Token 用量", isOn: $viewModel.chatDetails.statistics)
+                        .accessibilityLabel("显示时间与 Token 用量")
                 } header: {
-                    Text("对话显示")
+                    Text("对话显示").foregroundStyle(CloudexTheme.secondary)
                 } footer: {
-                    Text("即时生效并保存在此设备。仅控制已有过程信息的显示，不改变模型回答。最终回答、图片文件、错误和确认请求始终保留。")
+                    Text("只影响本机。回复、附件、错误和确认请求始终可见。")
+                        .foregroundStyle(CloudexTheme.secondary)
                 }
+                .listRowInsets(toggleInsets)
+                .listRowBackground(CloudexTheme.surface)
 
-                Section("当前连接") {
-                    LabeledContent("App 构建", value: "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""))")
-                    LabeledContent("代码版本", value: Bundle.main.object(forInfoDictionaryKey: "CloudexSourceRevision") as? String ?? "development")
-                    LabeledContent("服务器", value: viewModel.serverProfileTitle)
-                    LabeledContent("地址", value: viewModel.serverURL)
-                    LabeledContent("状态", value: viewModel.status)
-                    Text("自动模式会优先尝试局域网，失败后切换到 Tailscale。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                Section {
+                    Toggle("需要确认", isOn: Binding(get: { viewModel.notifyApprovals }, set: {
+                        viewModel.updateNotificationSettings(approvals: $0, taskSuccess: viewModel.notifyTaskSuccess,
+                                                             taskFailure: viewModel.notifyTaskFailure)
+                    }))
+                    Toggle("任务成功", isOn: Binding(get: { viewModel.notifyTaskSuccess }, set: {
+                        viewModel.updateNotificationSettings(approvals: viewModel.notifyApprovals, taskSuccess: $0,
+                                                             taskFailure: viewModel.notifyTaskFailure)
+                    }))
+                    Toggle("任务失败", isOn: Binding(get: { viewModel.notifyTaskFailure }, set: {
+                        viewModel.updateNotificationSettings(approvals: viewModel.notifyApprovals,
+                                                             taskSuccess: viewModel.notifyTaskSuccess, taskFailure: $0)
+                    }))
+                } header: {
+                    Text("通知").foregroundStyle(CloudexTheme.secondary)
+                } footer: {
+                    Text("关闭通知后，仍可在应用内查看任务进展和确认请求。")
+                        .foregroundStyle(CloudexTheme.secondary)
                 }
+                .listRowInsets(toggleInsets)
+                .listRowBackground(CloudexTheme.surface)
 
-                Section("通知") {
-                    Toggle("需要确认", isOn: $notifyApprovals)
-                    Toggle("任务成功", isOn: $notifyTaskSuccess)
-                    Toggle("任务失败", isOn: $notifyTaskFailure)
-                    Text("关闭后不会显示对应的系统通知；应用内过程和审批卡片仍然保留。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                Section {
+                    DisclosureGroup {
+                        LabeledContent("服务器", value: viewModel.serverProfileTitle)
+                        LabeledContent("地址", value: viewModel.serverURL).textSelection(.enabled)
+                        LabeledContent("状态", value: viewModel.status)
+                        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+                        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+                        LabeledContent("App 构建", value: "\(version) (\(build))")
+                        LabeledContent("代码版本", value: Bundle.main.object(forInfoDictionaryKey: "CloudexSourceRevision") as? String ?? "development")
+                    } label: {
+                        Label("连接与版本信息", systemImage: "info.circle")
+                    }
                 }
-
+                .listRowBackground(CloudexTheme.surface)
             }
+            .listSectionSpacing(12)
             .scrollContentBackground(.hidden)
-            .background(CloudexTheme.canvas)
-            .listRowBackground(CloudexTheme.surface.opacity(0.85))
+            .background(CloudexTheme.homeCanvas)
             .tint(CloudexTheme.accent)
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -136,29 +88,184 @@ struct SettingsView: View {
                 }
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
+                        isConnecting = true
                         Task {
                             await viewModel.reconnect()
+                            isConnecting = false
                         }
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        if isConnecting {
+                            ProgressView()
+                        } else if !viewModel.isConnected && viewModel.activeServerProfile != nil {
+                            Text("重新连接")
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
+                    .disabled(isConnecting || (viewModel.activeServerProfile == nil && viewModel.profileStorageError == nil))
                     .accessibilityLabel("重新连接")
                 }
             }
-            .onAppear {
-                notifyApprovals = viewModel.notifyApprovals
-                notifyTaskSuccess = viewModel.notifyTaskSuccess
-                notifyTaskFailure = viewModel.notifyTaskFailure
-            }
-            .onChange(of: notifyApprovals) { _, _ in viewModel.updateNotificationSettings(approvals: notifyApprovals, taskSuccess: notifyTaskSuccess, taskFailure: notifyTaskFailure) }
-            .onChange(of: notifyTaskSuccess) { _, _ in viewModel.updateNotificationSettings(approvals: notifyApprovals, taskSuccess: notifyTaskSuccess, taskFailure: notifyTaskFailure) }
-            .onChange(of: notifyTaskFailure) { _, _ in viewModel.updateNotificationSettings(approvals: notifyApprovals, taskSuccess: notifyTaskSuccess, taskFailure: notifyTaskFailure) }
             .sheet(item: $editingProfile) { profile in
-                ServerProfileEditorView(profile: profile, isNew: false)
+                ServerProfileEditorView(profile: profile, isConnecting: $isConnecting)
                     .environmentObject(viewModel)
             }
+            .modifier(ServerPairingSheets(showingNewProfile: $showingNewProfile,
+                                          showingQRCodeScanner: $showingQRCodeScanner, isConnecting: $isConnecting))
+        }
+    }
+
+    private let toggleInsets = EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 14)
+
+    private var connectionSection: some View {
+        let others = viewModel.serverProfiles.filter { $0.id != viewModel.selectedServerProfileID }
+        let iconSize: CGFloat = 44
+        return Section {
+            Button {
+                showingQRCodeScanner = true
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(CloudexTheme.onAction)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .frame(width: iconSize, height: iconSize)
+                        .background(CloudexTheme.accent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("扫描服务器二维码").font(.headline)
+                        Text("在电脑终端运行 cloudex pair")
+                            .font(.footnote)
+                            .foregroundStyle(CloudexTheme.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isConnecting)
+            Button {
+                showingNewProfile = true
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "plus").dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .frame(width: iconSize).accessibilityHidden(true)
+                    Text("手动添加服务器")
+                }
+            }
+            .accessibilityLabel("新建服务器")
+            .disabled(isConnecting)
+            if !others.isEmpty {
+                DisclosureGroup {
+                    ForEach(others) { profile in
+                        Button {
+                            editingProfile = profile
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(profile.name).fontWeight(.medium)
+                                    Text(profile.preferredURL)
+                                        .font(.footnote)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "pencil").foregroundStyle(.secondary).accessibilityHidden(true)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isConnecting)
+                        .accessibilityHint("编辑服务器")
+                    }
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: "server.rack").dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .frame(width: iconSize).accessibilityHidden(true)
+                        Text("其他服务器")
+                    }
+                }
+            }
+        } header: {
+            if let profile = viewModel.activeServerProfile {
+                Button {
+                    editingProfile = profile
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(profile.name)
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                                .truncationMode(.middle)
+                            connectionStatus
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "square.and.pencil")
+                            .font(.title3)
+                            .foregroundStyle(CloudexTheme.accent)
+                            .accessibilityHidden(true)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .textCase(nil)
+                .disabled(isConnecting)
+                .accessibilityHint("编辑服务器")
+            } else {
+                let title = Text("连接与服务器").font(.headline).foregroundStyle(CloudexTheme.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        title.fixedSize()
+                        Spacer(minLength: 10)
+                        connectionStatus.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        title
+                        connectionStatus
+                    }
+                }
+                .textCase(nil)
+            }
+        }
+        .listRowBackground(CloudexTheme.surface)
+    }
+
+    private var connectionStatus: some View {
+        Group {
+            if isConnecting || (!viewModel.isConnected && viewModel.isRefreshing) {
+                Label("正在连接…", systemImage: "clock").foregroundStyle(CloudexTheme.secondary)
+            } else if viewModel.isConnected {
+                Label(cloudexLocalized("已连接 · %@", viewModel.activeConnectionTitle), systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(CloudexTheme.accent)
+            } else {
+                Label("未连接", systemImage: "exclamationmark.circle").foregroundStyle(CloudexTheme.attention)
+            }
+        }
+        .font(.subheadline.weight(.medium))
+    }
+}
+
+// First launch and Settings share the scanner, address validation and credential flow.
+private struct ServerPairingSheets: ViewModifier {
+    @EnvironmentObject private var viewModel: AppViewModel
+    @Binding var showingNewProfile: Bool
+    @Binding var showingQRCodeScanner: Bool
+    @Binding var isConnecting: Bool
+    @State private var showingScannerError = false
+    @State private var scannerErrorMessage = ""
+
+    func body(content: Content) -> some View {
+        content
             .sheet(isPresented: $showingNewProfile) {
-                ServerProfileEditorView(profile: nil, isNew: true)
+                ServerProfileEditorView(profile: nil, isConnecting: $isConnecting)
                     .environmentObject(viewModel)
             }
             .sheet(isPresented: $showingQRCodeScanner, onDismiss: {
@@ -166,10 +273,11 @@ struct SettingsView: View {
             }) {
                 NavigationStack {
                     QRCodeScannerView { code in
-                        connect(using: code)
+                        if showingQRCodeScanner { connect(using: code) }
                     } onFailure: { message in
+                        guard showingQRCodeScanner else { return }
                         showingQRCodeScanner = false
-                        scannerErrorMessage = message
+                        scannerErrorMessage = cloudexLocalized(message)
                     }
                     .ignoresSafeArea(edges: .bottom)
                     .navigationTitle("扫描连接二维码")
@@ -182,31 +290,23 @@ struct SettingsView: View {
                 }
             }
             .alert("无法扫描二维码", isPresented: $showingScannerError) {
-                Button("好", role: .cancel) {}
+                Button("好", role: .cancel) { scannerErrorMessage = "" }
             } message: {
                 Text(scannerErrorMessage)
             }
-        }
-    }
-
-    private func settingsIcon(_ name: String) -> some View {
-        Image(systemName: name)
-            .font(.system(size: 17, weight: .medium))
-            .foregroundStyle(CloudexTheme.accent)
-            .frame(width: 36, height: 36)
-            .background(CloudexTheme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 11))
-            .accessibilityHidden(true)
     }
 
     private func connect(using code: String) {
         guard let payload = CloudexConnectionPayload(code: code) else {
             showingQRCodeScanner = false
-            scannerErrorMessage = "这不是有效的 Cloudex 服务器连接二维码。"
+            scannerErrorMessage = cloudexLocalized("这不是有效的 Cloudex 服务器连接二维码。")
             return
         }
 
         showingQRCodeScanner = false
+        isConnecting = true
         Task {
+            defer { isConnecting = false }
             let mode = payload.preferredConnectionMode
             await viewModel.saveServerProfile(
                 id: nil,
@@ -220,54 +320,197 @@ struct SettingsView: View {
     }
 }
 
+struct FirstConnectionView: View {
+    @State private var showingNewProfile = false
+    @State private var showingQRCodeScanner = false
+    @State private var isConnecting = false
+    @State private var copiedCommand = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "laptopcomputer.and.iphone")
+                .font(.system(size: 55, weight: .light))
+                .foregroundStyle(CloudexTheme.accent)
+                .frame(height: 88)
+                .accessibilityHidden(true)
+
+            Text("连接电脑")
+                .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            Text("在电脑终端运行以下命令，然后扫描显示的二维码。")
+                .font(.body)
+                .foregroundStyle(CloudexTheme.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                UIPasteboard.general.string = "cloudex pair"
+                copiedCommand = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "chevron.right").font(.footnote.bold())
+                    Text(verbatim: "cloudex pair").font(.body.monospaced()).foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                    Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
+                }
+                .foregroundStyle(CloudexTheme.accent)
+                .padding(.horizontal, 16).padding(.vertical, 14)
+                .background(CloudexTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(cloudexLocalized(copiedCommand ? "已复制" : "复制命令"))
+            .accessibilityValue("cloudex pair")
+            .task(id: copiedCommand) {
+                guard copiedCommand else { return }
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled { copiedCommand = false }
+            }
+
+            VStack(spacing: 6) {
+                Button {
+                    showingQRCodeScanner = true
+                } label: {
+                    Label("扫描服务器二维码", systemImage: "qrcode.viewfinder")
+                        .font(.headline)
+                        .foregroundStyle(CloudexTheme.onAction)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity)
+                        .background(CloudexTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                Button { showingNewProfile = true } label: {
+                    Text("手动添加服务器").font(.body.weight(.medium)).frame(minHeight: 44)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.top, 12)
+            .disabled(isConnecting)
+        }
+        .frame(maxWidth: 350)
+        .padding(.vertical, 34)
+        .modifier(ServerPairingSheets(showingNewProfile: $showingNewProfile,
+                                      showingQRCodeScanner: $showingQRCodeScanner, isConnecting: $isConnecting))
+    }
+}
+
+private func isValidServerURL(_ address: String) -> Bool {
+    (try? APIClient(serverURL: address, token: "").makeURL(path: "/api/health")) != nil
+}
+
 private struct ServerProfileEditorView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @Environment(\.dismiss) private var dismiss
     let profile: ServerProfile?
-    let isNew: Bool
+    @Binding var isConnecting: Bool
     @State private var name = ""
     @State private var lanURL = ""
     @State private var tailscaleURL = ""
     @State private var token = ""
     @State private var mode: ConnectionMode = .automatic
     @State private var showingDeleteConfirmation = false
+    @State private var writeFailed = false
+
+    private var changesHost: Bool {
+        guard let profile else { return false }
+        let addresses = [lanURL, tailscaleURL].map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        return !profile.matchesHost(addresses: addresses, token: token.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var addressError: String? {
+        let lan = lanURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tailscale = tailscaleURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lan.isEmpty && !isValidServerURL(lan) { return cloudexLocalized("请检查局域网地址，需以 http:// 或 https:// 开头。") }
+        if !tailscale.isEmpty && !isValidServerURL(tailscale) { return cloudexLocalized("请检查 Tailscale 地址，需以 http:// 或 https:// 开头。") }
+        if mode == .lan && lan.isEmpty { return cloudexLocalized("请填写局域网地址。") }
+        if mode == .tailscale && tailscale.isEmpty { return cloudexLocalized("请填写 Tailscale 地址。") }
+        return nil
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("服务器") {
-                    TextField("主机名称", text: $name)
-                    Picker("默认连接方式", selection: $mode) {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("主机名称").font(.subheadline.weight(.medium)).accessibilityHidden(true)
+                        TextField("主机名称", text: $name, prompt: Text("留空时使用主机地址"))
+                            .autocorrectionDisabled()
+                    }
+                    .padding(.vertical, 3)
+                    Picker("连接方式", selection: $mode) {
                         ForEach(ConnectionMode.allCases) { Text($0.title).tag($0) }
                     }
                 }
-                Section("地址") {
-                    TextField("局域网地址", text: $lanURL)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    TextField("Tailscale 地址", text: $tailscaleURL)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                .listRowBackground(CloudexTheme.surface)
+
+                Section {
+                    addressField("局域网地址", value: $lanURL, example: "http://192.168.1.10:8890")
+                    addressField("Tailscale 地址", value: $tailscaleURL, example: "http://100.64.0.1:8890")
+                } header: {
+                    Text("服务器地址").foregroundStyle(CloudexTheme.secondary)
+                } footer: {
+                    if let addressError {
+                        Label(addressError, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                    } else if mode == .automatic {
+                        Text("至少填写一个地址。自动模式优先尝试局域网，也可通过 Tailscale 连接。")
+                            .foregroundStyle(CloudexTheme.secondary)
+                    }
                 }
-                Section("认证") {
+                .listRowBackground(CloudexTheme.surface)
+
+                Section {
                     SecureField("AUTH_TOKEN", text: $token)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .privacySensitive()
+                        .accessibilityLabel("访问令牌")
+                } header: {
+                    Text("访问令牌").foregroundStyle(CloudexTheme.secondary)
+                } footer: {
+                    if changesHost {
+                        Text("更换主机或令牌后，将重新读取对话。草稿与待发送消息保留在原连接中。")
+                            .foregroundStyle(CloudexTheme.attention)
+                    } else {
+                        Text("保存后会连接这台服务器。").foregroundStyle(CloudexTheme.secondary)
+                    }
                 }
-                if !isNew {
+                .listRowBackground(CloudexTheme.surface)
+
+                if profile != nil {
                     Section {
                         Button("删除服务器", role: .destructive) { showingDeleteConfirmation = true }
                     }
+                    .listRowBackground(CloudexTheme.surface)
                 }
             }
-            .navigationTitle(isNew ? "新建服务器" : "编辑服务器")
+            .listSectionSpacing(18)
+            .scrollDismissesKeyboard(.interactively)
+            .scrollContentBackground(.hidden)
+            .background(CloudexTheme.homeCanvas)
+            .tint(CloudexTheme.accent)
+            .navigationTitle(cloudexLocalized(profile == nil ? "新建服务器" : "编辑服务器"))
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        Task {
-                            await viewModel.saveServerProfile(id: profile?.id, name: name, lanURL: lanURL, tailscaleURL: tailscaleURL, connectionMode: mode, token: token)
-                            dismiss()
+                        isConnecting = true
+                        Task { [viewModel, name, lanURL, tailscaleURL, mode, token] in
+                            defer { isConnecting = false }
+                            let saved = await viewModel.saveServerProfile(id: profile?.id, name: name, lanURL: lanURL,
+                                tailscaleURL: tailscaleURL, connectionMode: mode, token: token)
+                            if saved { dismiss() } else { writeFailed = true }
                         }
                     }
-                    .disabled(lanURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && tailscaleURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .fontWeight(.semibold)
+                    .disabled(isConnecting || addressError != nil ||
+                              (lanURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                               tailscaleURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
             .onAppear {
@@ -280,11 +523,32 @@ private struct ServerProfileEditorView: View {
             }
             .confirmationDialog("删除这个服务器？", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
                 Button("删除", role: .destructive) {
-                    if let profile { viewModel.deleteServerProfile(profile) }
-                    dismiss()
+                    guard let profile else { return }
+                    isConnecting = true
+                    Task {
+                        defer { isConnecting = false }
+                        if await viewModel.deleteServerProfile(profile) { dismiss() } else { writeFailed = true }
+                    }
                 }
+            } message: {
+                Text(profile?.name ?? "")
+            }
+            .interactiveDismissDisabled(isConnecting)
+            .alert(viewModel.profileStorageError ?? cloudexLocalized("无法保存连接信息，请解锁设备后重试。"), isPresented: $writeFailed) {
+                Button("好", role: .cancel) {}
             }
         }
+    }
+
+    private func addressField(_ title: LocalizedStringKey, value: Binding<String>, example: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline.weight(.medium)).accessibilityHidden(true)
+            TextField(title, text: value, prompt: Text(verbatim: example))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+        }
+        .padding(.vertical, 3)
     }
 }
 
@@ -297,11 +561,10 @@ struct CloudexConnectionPayload {
               components.scheme?.lowercased() == "cloudex",
               components.host?.lowercased() == "connect",
               let serverURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
-              let parsedServerURL = URL(string: serverURL),
-              ["http", "https"].contains(parsedServerURL.scheme?.lowercased() ?? ""),
-              parsedServerURL.host != nil else { return nil }
+              isValidServerURL(serverURL) else { return nil }
 
-        self.serverURL = serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        self.serverURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         token = components.queryItems?.first(where: { $0.name == "token" })?.value ?? ""
     }
 
@@ -337,6 +600,7 @@ final class QRCodeScannerViewController: UIViewController, AVCaptureMetadataOutp
     var onFailure: ((String) -> Void)?
 
     private let captureSession = AVCaptureSession()
+    private let captureQueue = DispatchQueue(label: "cloudex.qr.capture", qos: .userInitiated)
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var isConfigured = false
     private var didFinish = false
@@ -368,7 +632,10 @@ final class QRCodeScannerViewController: UIViewController, AVCaptureMetadataOutp
     }
 
     func stopScanning() {
-        if captureSession.isRunning { captureSession.stopRunning() }
+        didFinish = true
+        captureQueue.async { [captureSession] in
+            if captureSession.isRunning { captureSession.stopRunning() }
+        }
     }
 
     private func requestAccessAndStart() {
@@ -393,6 +660,7 @@ final class QRCodeScannerViewController: UIViewController, AVCaptureMetadataOutp
     }
 
     private func configureAndStart() {
+        guard !didFinish else { return }
         if !isConfigured {
             guard let camera = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: camera),
@@ -420,31 +688,35 @@ final class QRCodeScannerViewController: UIViewController, AVCaptureMetadataOutp
         }
 
         updateVideoOrientation()
-        if !captureSession.isRunning { captureSession.startRunning() }
+        captureQueue.async { [captureSession] in
+            if !captureSession.isRunning { captureSession.startRunning() }
+        }
     }
 
     private func updateVideoOrientation() {
-        guard let interfaceOrientation = view.window?.windowScene?.interfaceOrientation else { return }
-        let videoOrientation: AVCaptureVideoOrientation
+        guard isConfigured, !didFinish, let interfaceOrientation = view.window?.windowScene?.interfaceOrientation else { return }
+        let angle: CGFloat
         switch interfaceOrientation {
         case .portrait:
-            videoOrientation = .portrait
+            angle = 90
         case .portraitUpsideDown:
-            videoOrientation = .portraitUpsideDown
+            angle = 270
         case .landscapeLeft:
-            videoOrientation = .landscapeLeft
+            angle = 180
         case .landscapeRight:
-            videoOrientation = .landscapeRight
+            angle = 0
         default:
             return
         }
 
         if let connection = previewLayer?.connection,
-           connection.isVideoOrientationSupported {
-            connection.videoOrientation = videoOrientation
+           connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
         }
-        for connection in captureSession.connections where connection.isVideoOrientationSupported {
-            connection.videoOrientation = videoOrientation
+        captureQueue.async { [captureSession] in
+            for connection in captureSession.connections where connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
         }
     }
 
@@ -462,7 +734,6 @@ final class QRCodeScannerViewController: UIViewController, AVCaptureMetadataOutp
         guard !didFinish,
               let object = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let value = object.stringValue else { return }
-        didFinish = true
         stopScanning()
         onScan?(value)
     }

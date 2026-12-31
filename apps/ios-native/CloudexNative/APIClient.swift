@@ -9,10 +9,11 @@ enum APIClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidServerURL:
-            return "服务器地址无效"
+            return cloudexLocalized("服务器地址无效")
         case .invalidResponse:
-            return "服务器返回了无法识别的响应"
+            return cloudexLocalized("服务器返回了无法识别的响应")
         case let .server(status, message):
+            if status == 401 { return cloudexLocalized("连接凭据无效，请在设置中检查访问令牌。") }
             return message.isEmpty ? "HTTP \(status)" : message
         case let .submission(message, _):
             return message
@@ -20,9 +21,39 @@ enum APIClientError: LocalizedError {
     }
 }
 
+// A redirect can forward a POST body even when URLSession strips Authorization.
+// Only follow read-only redirects within the exact origin the user configured.
+final class CloudexRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    static let shared = CloudexRedirectPolicy()
+
+    static func destination(for task: URLSessionTask, redirect: URLRequest) -> URLRequest? {
+        guard task.originalRequest?.httpMethod == "GET",
+              let origin = task.originalRequest?.url, let target = redirect.url,
+              target.user == nil, target.password == nil,
+              target.scheme?.lowercased() == origin.scheme?.lowercased(),
+              target.host?.lowercased() == origin.host?.lowercased(), target.port == origin.port else { return nil }
+        return redirect
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(Self.destination(for: task, redirect: request))
+    }
+}
+
 struct APIClient {
     let serverURL: String
     let token: String
+    let cacheScope: String
+    private let session: URLSession
+
+    init(serverURL: String, token: String, profileID: String? = nil, session: URLSession = .shared) {
+        self.serverURL = serverURL
+        self.token = token
+        // Never key cached files by a shared URL or include a credential in the key.
+        cacheScope = "profile:" + (profileID ?? UUID().uuidString)
+        self.session = session
+    }
 
     private var normalizedBaseURL: String {
         serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -30,9 +61,11 @@ struct APIClient {
     }
 
     func makeURL(path: String, queryItems: [URLQueryItem] = []) throws -> URL {
-        guard let base = URLComponents(string: normalizedBaseURL),
+        guard path.hasPrefix("/"), !path.hasPrefix("//"),
+              let base = URLComponents(string: normalizedBaseURL), base.user == nil, base.password == nil,
               ["http", "https"].contains(base.scheme?.lowercased() ?? ""),
               let host = base.host, !host.isEmpty, base.query == nil, base.fragment == nil,
+              base.port.map({ (1...65535).contains($0) }) ?? true,
               var components = URLComponents(string: normalizedBaseURL + path) else {
             throw APIClientError.invalidServerURL
         }
@@ -71,18 +104,24 @@ struct APIClient {
 
     // Reads can race routes safely; a dead LAN must not delay a working VPN.
     static func getFirstAvailable<T: Decodable>(_ path: String, servers: [String], token: String,
-                                                timeout: TimeInterval = 15) async throws -> (APIClient, T) {
+                                                queryItems: [URLQueryItem] = [],
+                                                timeout: TimeInterval = 15, session: URLSession = .shared) async throws -> (APIClient, T) {
         try await withThrowingTaskGroup(of: (APIClient, Result<T, Error>).self) { group in
+            // Stagger reads only while the preferred route is undecided.
+            let headStart = servers.count > 1 ? Task { try await Task.sleep(for: .milliseconds(250)) } : nil
+            defer { headStart?.cancel() }
             for (index, server) in servers.enumerated() {
                 group.addTask {
-                    let client = APIClient(serverURL: server, token: token)
+                    let client = APIClient(serverURL: server, token: token, session: session)
                     do {
-                        // Keep a healthy route stable; fall back promptly when it stalls.
-                        if index > 0 { try await Task.sleep(for: .milliseconds(250)) }
+                        if index > 0 { try? await headStart?.value }
                         try Task.checkCancellation()
-                        return (client, .success(try await client.get(path, timeout: timeout)))
+                        return (client, .success(try await client.get(path, queryItems: queryItems, timeout: timeout)))
                     }
-                    catch { return (client, .failure(error)) }
+                    catch {
+                        if index == 0 { headStart?.cancel() }
+                        return (client, .failure(error))
+                    }
                 }
             }
             var lastError: Error = APIClientError.invalidServerURL
@@ -98,8 +137,9 @@ struct APIClient {
         }
     }
 
-    func post<T: Decodable>(_ path: String, json: [String: Any] = [:]) async throws -> T {
-        var request = URLRequest(url: try makeURL(path: path))
+    func post<T: Decodable>(_ path: String, json: [String: Any] = [:],
+                            queryItems: [URLQueryItem] = []) async throws -> T {
+        var request = URLRequest(url: try makeURL(path: path, queryItems: queryItems))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: json)
@@ -109,11 +149,12 @@ struct APIClient {
     func download(_ path: String, queryItems: [URLQueryItem] = []) async throws -> Data {
         var request = URLRequest(url: try makeURL(path: path, queryItems: queryItems))
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 30
         if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: CloudexRedirectPolicy.shared)
         guard let http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -129,11 +170,11 @@ struct APIClient {
         request.timeoutInterval = 30
         request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
         if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (responseData, response) = try await URLSession.shared.upload(for: request, from: data)
+        let (responseData, response) = try await session.upload(for: request, from: data, delegate: CloudexRedirectPolicy.shared)
         guard let http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
         guard http.statusCode == 201 else {
             let object = (try? JSONSerialization.jsonObject(with: responseData)) as? [String: Any]
-            throw APIClientError.server(status: http.statusCode, message: object?["error"] as? String ?? "上传失败")
+            throw APIClientError.server(status: http.statusCode, message: object?["error"] as? String ?? cloudexLocalized("上传失败"))
         }
         return try JSONDecoder().decode(RemoteFileEntry.self, from: responseData)
     }
@@ -146,7 +187,7 @@ struct APIClient {
         if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: CloudexRedirectPolicy.shared)
         guard let http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -163,3 +204,42 @@ struct APIClient {
         }
     }
 }
+
+// A fresh identity for each viewing session. Automatic SSE reconnects keep it.
+struct ThreadStreamLease {
+    let threadID: String
+    private let id = UUID().uuidString
+    private var queryItem: URLQueryItem { URLQueryItem(name: "leaseId", value: id) }
+
+    func url(using client: APIClient) throws -> URL {
+        try client.makeURL(path: client.threadPath(threadID, action: "stream"),
+            queryItems: [URLQueryItem(name: "lease", value: "1"), queryItem, URLQueryItem(name: "view", value: "mobile")])
+    }
+
+    func renew(using client: APIClient) async {
+        let _: EmptyResponse? = try? await client.post(client.threadPath(threadID, action: "lease"), queryItems: [queryItem])
+    }
+}
+
+#if DEBUG
+// Local-only transport for the profile handoff test. No DNS or sockets.
+final class RouteHandoffFixture: URLProtocol {
+    static let events = AsyncStream.makeStream(of: URLRequest.self)
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.events.continuation.yield(request)
+        guard let url = request.url, url.host == "alternate.invalid" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        let reply = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+        let body = url.path == "/api/threads/route-thread"
+            ? #"{"thread":{"id":"route-thread"},"turns":[],"syncToken":"home"}"# : #"{"data":[]}"#
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+#endif

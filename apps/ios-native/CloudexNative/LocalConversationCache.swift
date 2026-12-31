@@ -1,6 +1,6 @@
 import Foundation
 
-struct CachedThreadDetail: Codable, Equatable {
+struct CachedThreadDetail: Codable, Equatable, Sendable {
     let threadID: String
     let detail: ThreadDetail
     let savedAt: Double
@@ -10,7 +10,7 @@ struct CachedThreadDetail: Codable, Equatable {
     var liveRunning: Bool? = nil
 }
 
-final class LocalConversationCache {
+final class LocalConversationCache: Sendable {
     static let shared = LocalConversationCache()
 
     private let rootURL: URL
@@ -40,11 +40,22 @@ final class LocalConversationCache {
     }
 
     func loadThread(threadID: String, profileID: String) -> CachedThreadDetail? {
-        queue.sync { read(CachedThreadDetail.self, from: threadFileURL(threadID, profileID: profileID)) }
+        queue.sync {
+            guard let snapshot = read(CachedThreadDetail.self, from: threadFileURL(threadID, profileID: profileID)),
+                  snapshot.threadID == threadID, snapshot.detail.thread.id == threadID else { return nil }
+            return snapshot
+        }
+    }
+
+    func invalidateThread(threadID: String, profileID: String) {
+        queue.async {
+            try? FileManager.default.removeItem(at: self.threadFileURL(threadID, profileID: profileID))
+        }
     }
 
     // Enqueue directly in presentation order; detached Tasks would reorder writes.
     func saveThread(_ snapshot: CachedThreadDetail, profileID: String) {
+        guard snapshot.threadID == snapshot.detail.thread.id else { return }
         queue.async {
             let compact = CachedThreadDetail(threadID: snapshot.threadID, detail: self.compactDetail(snapshot.detail),
                 savedAt: Date().timeIntervalSince1970, liveMessages: snapshot.liveMessages,
@@ -62,25 +73,10 @@ final class LocalConversationCache {
 
     private func compactDetail(_ detail: ThreadDetail) -> ThreadDetail {
         let turns = detail.turns.map { turn in
+            // The timeline has no expandable process row for active or unclassified turns.
+            guard let status = turn.status?.lowercased(),
+                  !["inprogress", "in_progress", "active", "running"].contains(status) else { return turn }
             let items = turn.items ?? []
-            // Running turns must remain lossless across app suspension or a
-            // cold relaunch. There is no final assistant item yet, so reducing
-            // them to a compact snapshot would retain only the latest bubble.
-            if ["inprogress", "in_progress", "active", "running"].contains(turn.status?.lowercased() ?? "") {
-                return CloudexTurn(
-                    id: turn.id,
-                    items: items,
-                    status: turn.status,
-                    error: turn.error,
-                    startedAt: turn.startedAt,
-                    completedAt: turn.completedAt,
-                    durationMs: turn.durationMs,
-                    compressed: turn.compressed,
-                    itemsView: "full",
-                    processItemCount: 0,
-                    detailsLoaded: true
-                )
-            }
             let finalAgentIndex = items.lastIndex { $0.type == "agentMessage" && $0.phase == "final_answer" || $0.type == "plan" }
                 ?? items.lastIndex { $0.type == "agentMessage" || $0.type == "plan" }
             let visibleItems = items.enumerated().compactMap { index, item in
@@ -98,7 +94,7 @@ final class LocalConversationCache {
                 compressed: turn.compressed,
                 itemsView: turn.itemsView,
                 processItemCount: processItemCount,
-                detailsLoaded: processItemCount == 0
+                detailsLoaded: processItemCount == 0 && turn.processDetailsAreLoaded
             )
         }
         return ThreadDetail(

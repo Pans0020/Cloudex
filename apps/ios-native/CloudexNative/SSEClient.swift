@@ -59,6 +59,7 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
     private var connectionGeneration = 0
     private var reconnectAttempt = 0
     private(set) var lastEventID: String?
+    private(set) var isOpen = false
 
     func resume(after eventID: String) { lastEventID = eventID }
 
@@ -79,6 +80,7 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
 
     func stop() {
         intentionallyStopped = true
+        isOpen = false
         connectionGeneration += 1
         reconnectScheduled = false
         task?.cancel()
@@ -110,6 +112,11 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         task.resume()
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(task === self.task ? CloudexRedirectPolicy.destination(for: task, redirect: request) : nil)
+    }
+
     func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
@@ -121,21 +128,24 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
             return
         }
         guard let http = response as? HTTPURLResponse else {
-            reportedStatusError = "实时连接响应无效"
+            reportedStatusError = cloudexLocalized("实时连接响应无效")
             completionHandler(.cancel)
             return
         }
         guard (200..<300).contains(http.statusCode) else {
-            reportedStatusError = "实时连接已关闭 (\(http.statusCode))"
+            reportedStatusError = http.statusCode == 401
+                ? cloudexLocalized("连接凭据无效，请在设置中检查访问令牌。")
+                : cloudexLocalized("实时连接已关闭 (%lld)", Int64(http.statusCode))
             completionHandler(.cancel)
             return
         }
         guard http.mimeType?.lowercased() == "text/event-stream" else {
-            reportedStatusError = "实时连接返回了非事件流响应"
+            reportedStatusError = cloudexLocalized("实时连接返回了非事件流响应")
             completionHandler(.cancel)
             return
         }
         reconnectAttempt = 0
+        isOpen = true
         onOpen?()
         completionHandler(.allow)
     }
@@ -149,6 +159,7 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self, dataTask === self.task, !self.intentionallyStopped else { return }
                 for event in events {
+                    guard dataTask === self.task, !self.intentionallyStopped else { return }
                     if let id = event.id { self.lastEventID = id }
                     self.onEvent?(event)
                 }
@@ -163,9 +174,16 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         // the healthy replacement stream.
         guard task === self.task else { return }
         guard !intentionallyStopped else { return }
-        let message = reportedStatusError ?? error?.localizedDescription ?? "实时连接已关闭"
-        onDisconnect?(message)
-        scheduleReconnect()
+        let message = reportedStatusError ?? error?.localizedDescription ?? cloudexLocalized("实时连接已关闭")
+        // Deliver the last parsed event (and its cursor) before reconnecting.
+        parsingQueue.async { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, task === self.task, !self.intentionallyStopped else { return }
+                self.isOpen = false
+                self.onDisconnect?(message)
+                if task === self.task { self.scheduleReconnect() }
+            }
+        }
     }
 
     private func scheduleReconnect() {
@@ -179,9 +197,18 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         }
     }
 
+    // HTTP recovered while this stream may still be backing off or waiting for a heartbeat.
+    func networkRecovered() {
+        guard !intentionallyStopped else { return }
+        connectionGeneration += 1
+        reconnectAttempt = 0
+        reconnect(ifCurrent: connectionGeneration)
+    }
+
     private func reconnect(ifCurrent generation: Int) {
         guard !intentionallyStopped, connectionGeneration == generation else { return }
         reconnectScheduled = false
+        isOpen = false
         session?.invalidateAndCancel()
         session = nil
         task = nil
@@ -190,14 +217,25 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
 
     #if DEBUG
     static func checkReconnectIsolation() {
-        let client = SSEClient()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RouteHandoffFixture.self]
+        let client = SSEClient(configuration: configuration)
         let oldGeneration = client.connectionGeneration
         client.stop()
         client.intentionallyStopped = false
-        client.endpoint = URL(string: "http://127.0.0.1:1")!
+        client.endpoint = URL(string: "https://alternate.invalid/live")!
         client.reconnect(ifCurrent: oldGeneration)
         precondition(client.task == nil, "A stale retry replaced a newer connection")
+        client.resume(after: "cursor:23")
+        let interrupted = client.connectionGeneration
+        client.networkRecovered()
+        let replacement = client.task
+        precondition(replacement?.originalRequest?.value(forHTTPHeaderField: "Last-Event-ID") == "cursor:23")
+        client.reconnect(ifCurrent: interrupted)
+        precondition(replacement === client.task, "An old backoff reset a recovered stream")
         client.stop()
+        client.networkRecovered()
+        precondition(client.task == nil, "A background stream reopened while stopped")
     }
     #endif
 

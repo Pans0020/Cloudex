@@ -27,43 +27,76 @@ final class PreparedMarkdown: Sendable, Equatable {
 
 actor MarkdownRenderer {
     static let shared = MarkdownRenderer()
+    private final class Inline {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+    // Streaming replaces the document, but most paragraphs, cells and list items are unchanged.
+    private let inlineCache: NSCache<NSString, Inline> = {
+        let cache = NSCache<NSString, Inline>()
+        cache.countLimit = 2_048
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
     private let cache: NSCache<NSString, PreparedMarkdown> = {
         let cache = NSCache<NSString, PreparedMarkdown>()
         cache.countLimit = 128
-        cache.totalCostLimit = 8 * 1024 * 1024
+        cache.totalCostLimit = 6 * 1024 * 1024
         return cache
     }()
+    private weak var lastKey: NSString?
     private let log = OSLog(subsystem: "com.cloudex.native", category: "Markdown")
     func prepare(_ text: String, markdown: Bool = true) throws -> PreparedMarkdown {
-        let key = "\(markdown ? "md" : "plain"):\(text)" as NSString
-        if let cached = cache.object(forKey: key) { return cached }
         try Task.checkCancellation()
+        var cost = text.utf8.count * 4
+        let key = cost <= cache.totalCostLimit ? "\(markdown ? "md" : "plain"):\(text)" as NSString : nil
+        if let key, let cached = cache.object(forKey: key) { return cached }
         let signpost = OSSignpostID(log: log)
         os_signpost(.begin, log: log, name: "MarkdownPrepare", signpostID: signpost)
         defer { os_signpost(.end, log: log, name: "MarkdownPrepare", signpostID: signpost) }
-        let result = try MarkdownParser.prepare(text, markdown: markdown)
-        cache.setObject(result, forKey: key, cost: text.utf8.count * 4)
+        let estimatedInlineOverhead = 512
+        let result = try MarkdownParser.prepare(text, markdown: markdown) { source in
+            cost += estimatedInlineOverhead
+            let inlineCost = estimatedInlineOverhead + source.utf8.count * 4
+            guard inlineCost <= inlineCache.totalCostLimit else { return MarkdownParser.inline(source) }
+            let inlineKey = source as NSString
+            if let cached = inlineCache.object(forKey: inlineKey) { return cached.value }
+            let value = MarkdownParser.inline(source)
+            inlineCache.setObject(Inline(value), forKey: inlineKey, cost: inlineCost)
+            return value
+        }
+        try Task.checkCancellation()
+        cost += result.blocks.count * MemoryLayout<PreparedMarkdown.Block>.stride
+        guard let key, cost <= cache.totalCostLimit else { return result }
+        if let lastKey, key.length > lastKey.length, key.hasPrefix(lastKey as String) {
+            cache.removeObject(forKey: lastKey)
+        }
+        cache.setObject(result, forKey: key, cost: cost)
+        lastKey = key
         return result
     }
 }
 
 enum MarkdownParser {
-    static func prepare(_ text: String, markdown: Bool = true) throws -> PreparedMarkdown {
+    private static let imagePattern = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\(<?([^\s<>]+|<[^>]+>)>?(?:\s+\"[^\"]*\")?\)"#)
+    private static let tableBreak = try! NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
+
+    static func prepare(_ text: String, markdown: Bool = true,
+                        inline: (String) -> AttributedString = MarkdownParser.inline) throws -> PreparedMarkdown {
         if !markdown {
             return PreparedMarkdown(blocks: [.init(id: 0, content: .paragraph(AttributedString(text)))])
         }
         var nextID = 0
         let prepared = try blocks(from: text).flatMap { block -> [PreparedMarkdown.Block] in
             try Task.checkCancellation()
-            if case let .paragraph(value) = block.content {
-                let pattern = #"!\[([^\]]*)\]\(<?([^\s<>]+|<[^>]+>)>?(?:\s+\"[^\"]*\")?\)"#
-                let regex = try NSRegularExpression(pattern: pattern)
+            if case let .paragraph(value) = block.content, value.contains("![") {
                 let ns = value as NSString
-                let matches = regex.matches(in: value, range: NSRange(location: 0, length: ns.length))
+                let matches = imagePattern.matches(in: value, range: NSRange(location: 0, length: ns.length))
                 if !matches.isEmpty {
                     var result: [PreparedMarkdown.Block] = []
                     var start = 0
                     for match in matches {
+                        try Task.checkCancellation()
                         if match.range.location > start {
                             result.append(.init(id: nextID, content: .paragraph(inline(ns.substring(with: NSRange(location: start, length: match.range.location - start)))))); nextID += 1
                         }
@@ -80,12 +113,20 @@ enum MarkdownParser {
             case let .paragraph(value): content = .paragraph(inline(value))
             case let .quote(value): content = .quote(inline(value))
             case let .list(items):
-                content = .list(items.map { .init(id: $0.id, marker: $0.marker, text: inline($0.text)) })
+                content = .list(try items.map {
+                    try Task.checkCancellation()
+                    return .init(id: $0.id, marker: $0.marker, text: inline($0.text))
+                })
             case let .code(value, language): content = .code(value, language)
             case let .table(rows):
-                content = .table(rows.map { row in row.map {
-                    inline($0.replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression))
-                } })
+                content = .table(try rows.map { row in
+                    try Task.checkCancellation()
+                    return row.map { cell in
+                        guard cell.contains("<") else { return inline(cell) }
+                        return inline(tableBreak.stringByReplacingMatches(in: cell,
+                            range: NSRange(location: 0, length: cell.utf16.count), withTemplate: "\n"))
+                    }
+                })
             }
             defer { nextID += 1 }
             return [.init(id: nextID, content: content)]
@@ -93,17 +134,16 @@ enum MarkdownParser {
         return PreparedMarkdown(blocks: prepared)
     }
 
-    private static func inline(_ text: String) -> AttributedString {
+    fileprivate static func inline(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .full)
         return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
 
-    private static func blocks(from source: String) -> [MarkdownBlock] {
-        let lines = source
+    private static func blocks(from source: String) throws -> [MarkdownBlock] {
+        let normalized = source.utf8.contains(UInt8(ascii: "\r")) ? source
             .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
+            .replacingOccurrences(of: "\r", with: "\n") : source
+        let lines = normalized.components(separatedBy: "\n")
         var blocks: [MarkdownBlock] = []
         var paragraph: [String] = []
         var index = 0
@@ -123,6 +163,7 @@ enum MarkdownParser {
         }
 
         while index < lines.count {
+            try Task.checkCancellation()
             let line = lines[index]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
@@ -131,6 +172,7 @@ enum MarkdownParser {
                 index += 1
                 var codeLines: [String] = []
                 while index < lines.count {
+                    try Task.checkCancellation()
                     let codeLine = lines[index]
                     if codeLine.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
                         index += 1
@@ -150,6 +192,7 @@ enum MarkdownParser {
                 var rows = [Self.tableRow(from: line)]
                 index += 2
                 while index < lines.count {
+                    try Task.checkCancellation()
                     let row = lines[index]
                     let rowTrimmed = row.trimmingCharacters(in: .whitespaces)
                     guard !rowTrimmed.isEmpty, rowTrimmed.contains("|") else { break }
@@ -167,6 +210,7 @@ enum MarkdownParser {
                 var items = [item]
                 index += 1
                 while index < lines.count {
+                    try Task.checkCancellation()
                     let nextLine = lines[index]
                     guard let nextItem = Self.listItem(from: nextLine, id: blockID + items.count) else { break }
                     items.append(nextItem)
@@ -180,6 +224,7 @@ enum MarkdownParser {
                 flushParagraph()
                 var quoteLines: [String] = []
                 while index < lines.count, Self.isQuoteLine(lines[index]) {
+                    try Task.checkCancellation()
                     quoteLines.append(Self.quoteText(from: lines[index]))
                     index += 1
                 }
@@ -191,6 +236,7 @@ enum MarkdownParser {
                 flushParagraph()
                 var codeLines: [String] = []
                 while index < lines.count {
+                    try Task.checkCancellation()
                     let codeLine = lines[index]
                     if codeLine.isEmpty {
                         codeLines.append("")

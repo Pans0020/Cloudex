@@ -3,17 +3,26 @@ set -euo pipefail
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'EOF'
-用法：curl -fsSL https://raw.githubusercontent.com/Pans0020/Cloudex/fix/codex-session-history/install-cloudex.sh | bash
+用法：curl -fsSL https://raw.githubusercontent.com/Pans0020/Cloudex/main/install-cloudex.sh | bash
 只检查：bash install-cloudex.sh --check
+更新已有安装：在任务结束、服务停止后运行 bash install-cloudex.sh --update
 
 需要 macOS/Linux、Git、Node.js >= 22、npm，以及已安装并登录的 Codex CLI。
-默认安装到 ~/.local/share/cloudex，FILE_ROOTS=/；优先使用 Tailscale，其次使用已有证书的公网 HTTPS 或局域网。
+读取压缩会话需要内置 Zstandard 支持，推荐 Node.js 24 LTS。
+默认安装到 ~/.local/share/cloudex，允许浏览安装目录和项目目录。优先使用 Tailscale，其次是已有证书的公网 HTTPS 或局域网。
 可设置 CLOUDEX_INSTALL_DIR、FILE_ROOTS、PORT；有自建 HTTPS 反向代理时可设置 CLOUDEX_PUBLIC_URL。
 EOF
   exit 0
 fi
 check_only=false
-if [[ "${1:-}" == "--check" ]]; then check_only=true; fi
+update=false
+case "${1:-}" in
+  --check) check_only=true ;;
+  --update) update=true ;;
+  "") ;;
+  *) echo "未知选项。请运行 bash install-cloudex.sh --help。" >&2; exit 64 ;;
+esac
+(( $# <= 1 )) || { echo "一次只能指定一个选项。" >&2; exit 64; }
 
 [[ "$(uname -s)" == "Darwin" || "$(uname -s)" == "Linux" ]] || {
   echo "此安装脚本仅支持 macOS/Linux；Windows 请使用 start-cloudex.ps1。" >&2
@@ -23,26 +32,31 @@ for command in git curl; do
   command -v "$command" >/dev/null 2>&1 || { echo "缺少 ${command}，请先安装。" >&2; exit 1; }
 done
 node_major() { "$1" -p 'Number(process.versions.node.split(".")[0])'; }
-if ! command -v node >/dev/null 2>&1 || (( $(node_major "$(command -v node)") < 22 )); then
+supports_zstd() { "$1" -e 'process.exit(typeof require("node:zlib").createZstdDecompress === "function" ? 0 : 1)'; }
+node_bin="$(command -v node || true)"
+if [[ -z "$node_bin" ]] || (( $(node_major "$node_bin") < 22 )) || ! supports_zstd "$node_bin"; then
   for candidate in "$HOME"/.nvm/versions/node/*/bin/node; do
-    if [[ -x "$candidate" ]] && (( $(node_major "$candidate") >= 22 )); then
-      export PATH="$(dirname "$candidate"):$PATH"
-      break
-    fi
+    [[ -x "$candidate" ]] || continue
+    (( $(node_major "$candidate") >= 22 )) || continue
+    node_bin="$candidate"
+    if supports_zstd "$node_bin"; then break; fi
   done
 fi
-command -v node >/dev/null 2>&1 && (( $(node_major "$(command -v node)") >= 22 )) || {
-  echo "需要 Node.js >= 22。" >&2
+if [[ -z "$node_bin" ]] || (( $(node_major "$node_bin") < 22 )); then
+  echo "需要 Node.js >= 22，推荐 Node.js 24 LTS。" >&2
   exit 1
-}
+fi
+export PATH="$(dirname "$node_bin"):$PATH"
+if ! supports_zstd "$node_bin"; then
+  echo "当前 Node.js 无法读取 .jsonl.zst 压缩会话，请升级到 Node.js 24 LTS。" >&2
+fi
 command -v npm >/dev/null 2>&1 || { echo "找不到 npm，请确认 Node.js 安装完整。" >&2; exit 1; }
 
-CODEX_BIN="${CODEX_BIN:-${CODEX_CLI_PATH:-}}"
+# Desktop exports its own binary to child shells. Prefer the installed CLI.
+CODEX_BIN="${CODEX_BIN:-$(command -v codex || true)}"
 if [[ -z "$CODEX_BIN" ]]; then
-  CODEX_BIN="$(command -v codex || true)"
-fi
-if [[ -z "$CODEX_BIN" ]]; then
-  CODEX_BIN="$HOME/.codex/packages/standalone/current/bin/codex"
+  standalone="${CODEX_HOME:-$HOME/.codex}/packages/standalone/current/bin/codex"
+  if [[ -x "$standalone" ]]; then CODEX_BIN="$standalone"; else CODEX_BIN="${CODEX_CLI_PATH:-}"; fi
 fi
 [[ -x "$CODEX_BIN" ]] && "$CODEX_BIN" --version >/dev/null || {
   echo "找不到可用的 Codex CLI；请先安装、登录，或通过 CODEX_BIN 指定路径。" >&2
@@ -121,9 +135,10 @@ install_dir="${CLOUDEX_INSTALL_DIR:-$HOME/.local/share/cloudex}"
 mkdir -p "$(dirname "$install_dir")"
 install_dir="$(cd "$(dirname "$install_dir")" && pwd)/$(basename "$install_dir")"
 repo_url="https://github.com/Pans0020/Cloudex.git"
-repo_ref="fix/codex-session-history"
+repo_ref="main"
 if [[ -e "$install_dir" ]]; then
-  [[ "$(git -C "$install_dir" remote get-url origin 2>/dev/null || true)" == "$repo_url" ]] || {
+  [[ "$(git -C "$install_dir" rev-parse --show-toplevel 2>/dev/null || true)" == "$(cd "$install_dir" && pwd -P)" ]] &&
+    [[ "$(git -C "$install_dir" config --get remote.origin.url 2>/dev/null || true)" == "$repo_url" ]] || {
     echo "安装目录已存在且不是 Cloudex 仓库：$install_dir" >&2
     exit 1
   }
@@ -179,14 +194,10 @@ fi
 valid_port "$PORT" || { echo "PORT 必须是 1 到 65535 的端口号。" >&2; exit 1; }
 export PORT
 
-file_roots="${FILE_ROOTS:-/}"
+file_roots="${FILE_ROOTS:-$install_dir}"
 cd "$install_dir"
 export FILE_ROOTS="$file_roots"
 export CLOUDEX_AGENT_PROVIDER="${CLOUDEX_AGENT_PROVIDER:-codex}"
-if [[ ! -d node_modules/qrcode-terminal ]]; then
-  npm ci --omit=dev --no-audit --no-fund
-fi
-
 auth_file="${CLOUDEX_AUTH_TOKEN_FILE:-$state_dir/auth-token}"
 auth_token() {
   if [[ -n "${AUTH_TOKEN:-}" ]]; then printf '%s' "$AUTH_TOKEN"
@@ -199,6 +210,42 @@ health() {
   [[ -n "$token" ]] && curl -fsS --noproxy '*' --connect-timeout 1 --max-time 2 \
     -H "Authorization: Bearer $token" "http://$HOST:$PORT/api/health"
 }
+
+if "$update"; then
+  # Never replace files under a running controller or update a development branch.
+  if health >/dev/null 2>&1 || node --input-type=module - "${CLOUDEX_PID_FILE:-$state_dir/server.pid}" <<'NODE'
+import fs from "node:fs";
+const file = process.argv[2];
+if (!fs.existsSync(file)) process.exit(1);
+try {
+  const { pid } = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (Number.isInteger(pid) && pid > 0) process.kill(pid, 0);
+} catch (err) { if (err.code === "ESRCH") process.exit(1); }
+NODE
+  then
+    echo "安装目录中已有服务或 PID 记录，请先确认任务结束并停止对应的 Cloudex 服务。" >&2
+    exit 1
+  fi
+  branch="$(git branch --show-current)"
+  changes="$(git status --porcelain)"
+  [[ "$branch" == "$repo_ref" || "$branch" == "fix/codex-session-history" ]] && [[ -z "$changes" ]] || {
+    echo "安装目录有本地改动或正在使用其他开发分支，已取消更新。" >&2
+    exit 1
+  }
+  git fetch --no-tags origin "$repo_ref"
+  git merge-base --is-ancestor HEAD FETCH_HEAD || {
+    echo "本地版本无法快进到 main，已保留原始文件。" >&2
+    exit 1
+  }
+  if [[ "$branch" == "$repo_ref" ]]; then
+    git merge --ff-only FETCH_HEAD
+  else
+    git switch -c "$repo_ref" FETCH_HEAD
+  fi
+fi
+if "$update" || [[ ! -d node_modules/qrcode-terminal ]]; then
+  npm ci --omit=dev --no-audit --no-fund
+fi
 
 if ! health >/dev/null 2>&1; then
   node apps/server/bin/cloudex.js serve

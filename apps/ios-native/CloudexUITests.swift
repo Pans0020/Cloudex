@@ -26,12 +26,15 @@ final class CloudexUITests: XCTestCase {
         app.buttons["sent-message-edit-send"].tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "修改后的回复：revised question")).firstMatch.waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "保留附件：0")).firstMatch.exists)
+        XCTAssertNotEqual(composer.value as? String, "unfinished parent draft")
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "attachment-thumbnail").firstMatch.exists)
         snapshot("sent-message-edited-branch")
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(app.buttons.containing(.staticText, identifier: "布局回归 CV").firstMatch.waitForExistence(timeout: 5))
         app.buttons.containing(.staticText, identifier: "布局回归 CV").firstMatch.tap()
         XCTAssertTrue(app.staticTexts["检查第 6 轮消息"].waitForExistence(timeout: 5))
         XCTAssertEqual(composer.value as? String, "unfinished parent draft")
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "attachment-thumbnail").firstMatch.exists)
     }
 
     func testSentMessageEditRejectionKeepsTextAndAttachments() {
@@ -82,6 +85,14 @@ final class CloudexUITests: XCTestCase {
         app.buttons["sent-message-edit-inspect-fork"].tap()
         XCTAssertTrue(app.staticTexts["修改后的分支"].waitForExistence(timeout: 5))
         XCTAssertFalse(editor.isHittable)
+        let review = app.buttons["review-interrupted-send"]
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["发送结果待确认"].exists)
+        review.tap()
+        app.buttons["恢复到输入框核对"].tap()
+        XCTAssertTrue(review.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(app.textViews["message-input"].value as? String, "check before retry")
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "attachment-thumbnail").firstMatch.exists)
     }
 
     private func sentMessageEditingApp(extraArguments: [String] = []) -> XCUIApplication {
@@ -190,9 +201,13 @@ final class CloudexUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["打开设置"].waitForExistence(timeout: 10))
         app.buttons["打开设置"].tap()
+        XCTAssertTrue(app.switches[labels[0]].waitForExistence(timeout: 5))
         for label in labels {
-            XCTAssertEqual(app.switches[label].value as? String, "0")
-            app.switches[label].coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+            let toggle = app.switches[label]
+            XCTAssertEqual(toggle.value as? String, "0")
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+            let switchedOn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '1'"), object: toggle)
+            wait(for: [switchedOn], timeout: 3)
         }
         snapshot("chat-details-full-settings")
         app.buttons["完成"].tap()
@@ -242,6 +257,54 @@ final class CloudexUITests: XCTestCase {
         wait(for: [finished], timeout: 7)
         return value
     }
+    func testLiveHistoryUpdatesChildAndParentFromDisk() {
+        continueAfterFailure = false
+        previewFixture(["history": "reset"])
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-live-history", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let parent = app.buttons.containing(.staticText, identifier: "优化离线地图").firstMatch
+        XCTAssertTrue(parent.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["断点续传"].exists)
+        parent.tap()
+        let summary = app.buttons["subagent-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        XCTAssertTrue(summary.label.contains("1 运行中") && summary.label.contains("2 已完成") && summary.label.contains("1 失败"))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "收藏的路线保存在本机")).firstMatch.waitForExistence(timeout: 5))
+        snapshot("live-parent")
+        summary.tap()
+        let id = "10000000-0000-4000-8000-000000000001"
+        let agent = app.buttons["subagent-row-" + id]
+        let status = app.staticTexts["subagent-status-" + id]
+        XCTAssertTrue(agent.waitForExistence(timeout: 5))
+        XCTAssertEqual(status.label, "运行中")
+        snapshot("live-directory")
+        agent.tap()
+        let progress = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "正在模拟网络中断")).firstMatch
+        XCTAssertTrue(progress.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.textViews["message-input"].isHittable)
+        snapshot("live-child")
+        previewFixture(["history": "complete"])
+        let result = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "只下载缺失的地图切片")).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 3), "The open child should update before the four-second polling fallback")
+        XCTAssertFalse(app.textViews["message-input"].isHittable)
+        snapshot("live-child-complete")
+        let close = app.buttons.matching(identifier: "subagents-close").allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(close)
+        close?.tap()
+        XCTAssertTrue(app.textViews["message-input"].waitForExistence(timeout: 5))
+        XCTAssertTrue(summary.label.contains("3 已完成") && !summary.label.contains("运行中"))
+        summary.tap()
+        XCTAssertTrue(agent.waitForExistence(timeout: 5))
+        XCTAssertEqual(status.label, "已完成")
+        previewFixture(["history": "restart"])
+        let running = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "运行中"), object: status)
+        wait(for: [running], timeout: 3)
+        agent.tap()
+        let latest = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "再测一次切换网络")).firstMatch
+        XCTAssertTrue(latest.waitForExistence(timeout: 5))
+    }
+
     func testLostQueueResponseCanRetryOrCancelWithoutDuplicateDelivery() {
         continueAfterFailure = false
         for cancel in [false, true] {
@@ -416,6 +479,130 @@ final class CloudexUITests: XCTestCase {
         XCTAssertTrue((app.textViews["message-input"].value as? String)?.contains("请按刚才确认的计划开始执行") == true)
         XCTAssertFalse(app.buttons["按此计划执行"].exists)
     }
+    func testFirstConnectionOffersPairingBeforeSearch() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-first-connection", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["扫描服务器二维码"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["手动添加服务器"].isHittable)
+        XCTAssertFalse(app.buttons["new-conversation-menu"].exists)
+        snapshot("first-connection")
+        app.buttons["复制命令"].tap()
+        XCTAssertTrue(app.buttons["已复制"].waitForExistence(timeout: 2))
+        app.buttons["手动添加服务器"].tap()
+        XCTAssertTrue(app.secureTextFields["访问令牌"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["保存"].isEnabled)
+        app.buttons["取消"].tap()
+        XCTAssertTrue(app.buttons["扫描服务器二维码"].waitForExistence(timeout: 5))
+    }
+
+    func testWorkspaceShortcutsAndServerForm() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-workspace-fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["展开Cloudex"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["待处理"].exists)
+        XCTAssertTrue(app.staticTexts["运行中"].exists)
+        XCTAssertTrue(app.buttons["new-conversation-menu"].isHittable)
+        snapshot("workspace-light")
+        app.buttons["打开设置"].tap()
+        app.buttons["新建服务器"].tap()
+        XCTAssertTrue(app.secureTextFields["访问令牌"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["保存"].isEnabled)
+        snapshot("workspace-new-server")
+        app.buttons["取消"].tap()
+        app.buttons["完成"].tap()
+        app.buttons.containing(.staticText, identifier: "断线后恢复对话").firstMatch.tap()
+        XCTAssertTrue(app.textViews["message-input"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "草稿会留在输入框")).firstMatch.waitForExistence(timeout: 5))
+        snapshot("workspace-chat-light")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let toggle = app.buttons["workspace-sidebar-toggle"]
+            XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+            toggle.tap()
+            XCTAssertTrue(app.buttons["展开Cloudex"].waitForNonExistence(timeout: 5))
+            XCTAssertTrue(app.textViews["message-input"].isHittable)
+            snapshot("workspace-ipad-focused")
+            toggle.tap()
+            XCTAssertTrue(app.buttons["展开Cloudex"].waitForExistence(timeout: 5))
+        }
+        app.terminate()
+        app.launchArguments.append("--ui-dark-fixture")
+        app.launch()
+        XCTAssertTrue(app.buttons["展开Cloudex"].waitForExistence(timeout: 10))
+        snapshot("workspace-dark")
+        app.buttons["展开Cloudex"].tap()
+        XCTAssertTrue(app.buttons["折叠Cloudex"].exists)
+        app.buttons.containing(.staticText, identifier: "优化长对话的滚动手感").firstMatch.tap()
+        XCTAssertTrue(app.textViews["message-input"].waitForExistence(timeout: 5))
+        snapshot("workspace-chat-dark")
+    }
+
+    func testWorkspacePendingSearchAndNewConversation() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-workspace-fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let atlas = app.buttons["展开City Atlas"]
+        XCTAssertTrue(atlas.waitForExistence(timeout: 10))
+        XCTAssertTrue((atlas.value as? String)?.contains("1 待处理") == true)
+        let pending = app.buttons.containing(.staticText, identifier: "更新离线地图资源").firstMatch
+        let active = app.buttons.containing(.staticText, identifier: "断线后恢复对话").firstMatch
+        XCTAssertLessThan(pending.frame.minY, active.frame.minY)
+        pending.tap()
+        XCTAssertTrue(app.staticTexts["需要下载最新路网，更新离线地图。"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["允许"].isHittable)
+        XCTAssertTrue(app.buttons["禁止"].isHittable)
+        XCTAssertFalse(app.staticTexts["正在回复"].exists)
+        snapshot("workspace-approval")
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            app.navigationBars.buttons.firstMatch.tap()
+        }
+        let all = app.buttons["recent-toggle"]
+        XCTAssertTrue(all.waitForExistence(timeout: 5))
+        all.tap()
+        XCTAssertTrue(app.staticTexts["优化长对话的滚动手感"].waitForExistence(timeout: 5))
+        all.tap()
+        XCTAssertTrue(atlas.waitForExistence(timeout: 5))
+        let search = app.textFields["搜索对话"]
+        search.tap()
+        search.typeText("GPX")
+        XCTAssertTrue(app.staticTexts["把步行路线导出为 GPX"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["折叠City Atlas"].exists)
+        snapshot("workspace-search")
+        app.buttons["退出搜索"].tap()
+        app.buttons["new-conversation-menu"].tap()
+        XCTAssertTrue(app.buttons["Notes"].waitForExistence(timeout: 5))
+        app.buttons["Notes"].tap()
+        XCTAssertTrue(app.textViews["message-input"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars.staticTexts["Notes"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["允许"].exists)
+        XCTAssertFalse(app.buttons["禁止"].exists)
+        XCTAssertFalse(app.staticTexts["npm run maps:update"].exists)
+        snapshot("workspace-new-conversation")
+    }
+
+    func testWorkspaceAccessibleEnglish() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-workspace-fixture", "-AppleLanguages", "(en)",
+                               "-AppleLocale", "en_US", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"]
+        app.launch()
+        XCTAssertTrue(app.buttons["recent-toggle"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["new-conversation-menu"].isHittable)
+        snapshot("workspace-accessible-en")
+        app.buttons.containing(.staticText, identifier: "断线后恢复对话").firstMatch.tap()
+        XCTAssertTrue(app.textViews["message-input"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textViews["message-input"].isHittable)
+        let question = app.descendants(matching: .any)["message-workspace-user"].firstMatch
+        XCTAssertTrue(question.waitForExistence(timeout: 5))
+        snapshot("workspace-chat-accessible-en")
+        XCTAssertGreaterThanOrEqual(question.frame.minY + 1, app.collectionViews["chat-history"].frame.minY,
+                                    "The short opening question should remain visible at larger text sizes")
+    }
+
     func testGlassAppearanceInLightAndDark() {
         continueAfterFailure = false
         for dark in [false, true] {
@@ -464,10 +651,13 @@ final class CloudexUITests: XCTestCase {
         let answer = app.descendants(matching: .any)["message-ui-answer-5"].firstMatch
         XCTAssertLessThan(process.frame.minY, answer.frame.minY)
         process.tap()
-        XCTAssertTrue(app.staticTexts["过程详情加载失败，点击重试"].waitForExistence(timeout: 5))
+        let retry = app.buttons["retry-process-details"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertEqual(retry.label, "过程详情加载失败，点击重试")
+        XCTAssertTrue(retry.isHittable)
         XCTAssertTrue(process.isHittable, "Failed load must not remove the header")
         let y = process.frame.minY
-        process.tap()
+        if empty { retry.tap() } else { process.tap() }
         XCTAssertTrue(app.staticTexts[empty ? "暂无过程详情" : "过程详情加载成功"].waitForExistence(timeout: 5))
         XCTAssertTrue(process.isHittable)
         XCTAssertEqual(process.frame.minY, y, accuracy: 10, "Loading details must not move the process header")
@@ -488,6 +678,42 @@ final class CloudexUITests: XCTestCase {
             XCTAssertTrue(app.navigationBars.firstMatch.isHittable)
             XCTAssertTrue(app.descendants(matching: .any)["message-input"].firstMatch.isHittable)
         }
+    }
+
+    func testInterruptedSendSurvivesNavigationWithoutAutomaticRetry() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-workspace-fixture", "--ui-interrupted-send",
+                               "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let input = app.textViews["message-input"]
+        let review = app.buttons["review-interrupted-send"]
+        func newConversation(in project: String) {
+            XCTAssertTrue(app.buttons["new-conversation-menu"].waitForExistence(timeout: 8))
+            app.buttons["new-conversation-menu"].tap()
+            XCTAssertTrue(app.buttons[project].waitForExistence(timeout: 5))
+            app.buttons[project].tap()
+            XCTAssertTrue(input.waitForExistence(timeout: 5))
+        }
+        newConversation(in: "Notes")
+        input.tap()
+        input.typeText("check delivery")
+        app.buttons["发送消息"].tap()
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+        newConversation(in: "City Atlas")
+        XCTAssertFalse(review.exists)
+        app.navigationBars.buttons.firstMatch.tap()
+        newConversation(in: "Notes")
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["发送结果待确认"].exists)
+        XCTAssertNotEqual(input.value as? String, "check delivery")
+        snapshot("send-unconfirmed")
+        review.tap()
+        app.buttons["恢复到输入框核对"].tap()
+        XCTAssertTrue(review.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(input.value as? String, "check delivery")
+        XCTAssertTrue(app.buttons["发送消息"].isEnabled)
     }
 
     func testConversationCacheSurvivesReopenAndStaleSnapshots() {
@@ -698,5 +924,35 @@ final class CloudexUITests: XCTestCase {
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+
+    func testAdvertisedModelEffortsAndTurnSpeed() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-model-fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["展开CV"].waitForExistence(timeout: 10))
+        app.buttons["展开CV"].tap()
+        app.buttons.containing(.staticText, identifier: "布局回归 CV").firstMatch.tap()
+        let menu = app.buttons["切换模型和推理强度"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        XCTAssertTrue((menu.value as? String)?.contains("跟随会话") == true)
+        menu.tap()
+        app.buttons["推理强度"].tap()
+        XCTAssertTrue(app.buttons["极限"].exists)
+        app.buttons["持续"].tap()
+        menu.tap()
+        app.buttons["响应速度"].tap()
+        XCTAssertTrue(app.buttons["标准"].exists && app.buttons["跟随会话"].exists)
+        snapshot("model-speed-choices")
+        app.buttons["优先加速（可能额外收费）"].tap()
+        XCTAssertTrue((menu.value as? String)?.contains("持续 · 优先加速") == true)
+        menu.tap()
+        app.buttons["模型"].tap()
+        app.buttons["GPT-6-Sol"].tap()
+        XCTAssertEqual(menu.value as? String, "6-Sol · 中")
+        menu.tap()
+        XCTAssertTrue(app.buttons["推理强度"].exists)
+        XCTAssertFalse(app.buttons["响应速度"].exists)
     }
 }

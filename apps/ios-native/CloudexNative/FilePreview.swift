@@ -262,10 +262,10 @@ struct MarkdownImage: View {
     var body: some View {
         if let url = URL(string: destination), let path = FilePreviewRequest.resolve(url, root: root) {
             Button { openURL(url) } label: {
-                AttachmentThumbnail(path: path, server: client.serverURL, client: client)
+                AttachmentThumbnail(path: path, client: client)
                     .frame(maxWidth: 300).frame(height: 170)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
-            }.buttonStyle(.plain).accessibilityLabel(label.isEmpty ? "查看图片" : label)
+            }.buttonStyle(.plain).accessibilityLabel(label.isEmpty ? cloudexLocalized("查看图片") : label)
         } else if let url = URL(string: destination), ["http", "https"].contains(url.scheme ?? "") {
             // External requests intentionally carry no Cloudex authorization header.
             Link(destination: url) {

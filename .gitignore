@@ -3,3 +3,7 @@ node_modules/
 .env
 .cloudex-state/
 *.tgz
+/.oil-ui/
+xcuserdata/
+*.xcresult/
+*.ipa

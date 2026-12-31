@@ -50,16 +50,20 @@ final class NativeCodePreviewView: UIView, UIScrollViewDelegate {
     private let verticalScrollView = UIScrollView()
     private let gutterView = UITextView()
     private let codeView = UITextView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private var renderTask: Task<Void, Never>?
     private var source = ""
     private var fileName = ""
     private var lastAppearance: UIUserInterfaceStyle = .unspecified
+    private var lastCategory: UIContentSizeCategory = .unspecified
     private var measuredLineCount = 1
     private var measuredLineWidth: CGFloat = 0
 
-    private let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-    private let lineHeight: CGFloat = 19
-    private let gutterWidth: CGFloat = 54
+    private var lineHeight: CGFloat = 19
+    private var gutterWidth: CGFloat = 54
     private let horizontalPadding: CGFloat = 14
+
+    deinit { renderTask?.cancel() }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -85,6 +89,7 @@ final class NativeCodePreviewView: UIView, UIScrollViewDelegate {
         gutterView.isEditable = false
         gutterView.isSelectable = false
         gutterView.isScrollEnabled = false
+        gutterView.accessibilityElementsHidden = true
         gutterView.textContainerInset = UIEdgeInsets(top: 12, left: 4, bottom: 18, right: 8)
         gutterView.textContainer.lineFragmentPadding = 0
         gutterView.textContainer.lineBreakMode = .byClipping
@@ -97,47 +102,70 @@ final class NativeCodePreviewView: UIView, UIScrollViewDelegate {
         codeView.textContainerInset = UIEdgeInsets(top: 12, left: horizontalPadding, bottom: 18, right: horizontalPadding)
         codeView.textContainer.lineFragmentPadding = 0
         codeView.textContainer.lineBreakMode = .byClipping
-        codeView.adjustsFontForContentSizeCategory = false
         verticalScrollView.addSubview(codeView)
         verticalScrollView.bringSubviewToFront(gutterView)
+        addSubview(spinner)
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self]) {
+            (view: NativeCodePreviewView, _) in
+            view.display(source: view.source, fileName: view.fileName)
+        }
     }
 
     func display(source: String, fileName: String) {
         let appearance = traitCollection.userInterfaceStyle
-        guard self.source != source || self.fileName != fileName || lastAppearance != appearance else { return }
+        let category = traitCollection.preferredContentSizeCategory
+        let changed = self.source != source || self.fileName != fileName
+        guard changed || lastAppearance != appearance || lastCategory != category else { return }
+        renderTask?.cancel()
+        if changed {
+            gutterView.attributedText = nil
+            codeView.attributedText = nil
+            spinner.startAnimating()
+        }
         self.source = source
         self.fileName = fileName
         lastAppearance = appearance
-        measuredLineCount = max(source.components(separatedBy: "\n").count, 1)
-        measuredLineWidth = widestLineWidth(in: source)
+        lastCategory = category
 
+        let metrics = UIFontMetrics(forTextStyle: .footnote)
+        let font = metrics.scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .regular), compatibleWith: traitCollection)
+        let lineHeight = ceil(max(font.lineHeight, metrics.scaledValue(for: 19, compatibleWith: traitCollection)))
         let palette = CodeHighlightPalette(dark: appearance == .dark)
+        renderTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let (count, width) = Self.measure(source, font: font, lineHeight: lineHeight)
+            guard !Task.isCancelled else { return }
+            let numbers = Self.makeLineNumbers(count: count, font: font, lineHeight: lineHeight, palette: palette)
+            let gutterWidth = max(54, ceil((String(count) as NSString).size(withAttributes: [.font: font]).width) + 12)
+            guard !Task.isCancelled else { return }
+            let code = CodeSyntaxHighlighter.highlight(source, fileName: fileName, font: font,
+                                                       lineHeight: lineHeight, palette: palette)
+            await self?.apply(code: code, numbers: numbers, palette: palette, count: count,
+                              width: width, gutterWidth: gutterWidth, lineHeight: lineHeight)
+        }
+    }
+
+    private func apply(code: sending NSAttributedString, numbers: sending NSAttributedString,
+                       palette: CodeHighlightPalette, count: Int, width: CGFloat, gutterWidth: CGFloat, lineHeight: CGFloat) {
+        guard !Task.isCancelled else { return }
+        measuredLineCount = count
+        measuredLineWidth = width
+        self.gutterWidth = gutterWidth
+        self.lineHeight = lineHeight
         backgroundColor = palette.background
         verticalScrollView.backgroundColor = palette.background
         gutterView.backgroundColor = palette.gutterBackground
-        gutterView.attributedText = makeLineNumbers(source: source, palette: palette)
-        codeView.attributedText = CodeSyntaxHighlighter.highlight(
-            source,
-            fileName: fileName,
-            font: font,
-            lineHeight: lineHeight,
-            palette: palette
-        )
+        gutterView.attributedText = numbers
+        codeView.attributedText = code
+        spinner.stopAnimating()
         setNeedsLayout()
-    }
-
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
-            lastAppearance = .unspecified
-            display(source: source, fileName: fileName)
-        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0 else { return }
         verticalScrollView.frame = bounds
+        spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
 
         let contentHeight = max(
             bounds.height + 1,
@@ -159,18 +187,23 @@ final class NativeCodePreviewView: UIView, UIScrollViewDelegate {
         gutterView.frame = frame
     }
 
-    private func widestLineWidth(in source: String) -> CGFloat {
+    private nonisolated static func measure(_ source: String, font: UIFont, lineHeight: CGFloat) -> (Int, CGFloat) {
+        var count = (source.last?.isNewline ?? true) ? 1 : 0
         var widest: CGFloat = 0
-        source.enumerateLines { line, _ in
-            widest = max(widest, (line as NSString).size(withAttributes: [.font: self.font]).width)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font, .paragraphStyle: CodeSyntaxHighlighter.paragraphStyle(font: font, lineHeight: lineHeight)
+        ]
+        source.enumerateLines { line, stop in
+            if Task.isCancelled { stop = true; return }
+            count += 1
+            widest = max(widest, (line as NSString).size(withAttributes: attributes).width)
         }
-        return ceil(widest)
+        return (max(1, count), ceil(widest))
     }
 
-    private func makeLineNumbers(source: String, palette: CodeHighlightPalette) -> NSAttributedString {
-        let count = max(source.components(separatedBy: "\n").count, 1)
-        let width = String(count).count
-        let numbers = (1...count).map { String(format: "%\(width)d", $0) }.joined(separator: "\n")
+    private nonisolated static func makeLineNumbers(count: Int, font: UIFont, lineHeight: CGFloat,
+                                                     palette: CodeHighlightPalette) -> NSAttributedString {
+        let numbers = (1...count).lazy.map(String.init).joined(separator: "\n")
         let style = NSMutableParagraphStyle()
         style.minimumLineHeight = lineHeight
         style.maximumLineHeight = lineHeight
@@ -239,6 +272,15 @@ enum CodeSyntaxHighlighter {
         "object", "short", "string", "undefined", "void"
     ]
 
+    static func paragraphStyle(font: UIFont, lineHeight: CGFloat) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.minimumLineHeight = lineHeight
+        style.maximumLineHeight = lineHeight
+        style.tabStops = []
+        style.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: font]).width
+        return style
+    }
+
     static func highlight(
         _ source: String,
         fileName: String,
@@ -246,18 +288,13 @@ enum CodeSyntaxHighlighter {
         lineHeight: CGFloat,
         palette: CodeHighlightPalette
     ) -> NSAttributedString {
-        let style = NSMutableParagraphStyle()
-        style.minimumLineHeight = lineHeight
-        style.maximumLineHeight = lineHeight
-        style.tabStops = []
-        style.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: font]).width
-
         let result = NSMutableAttributedString(string: source, attributes: [
             .font: font,
             .foregroundColor: palette.foreground,
-            .paragraphStyle: style
+            .paragraphStyle: paragraphStyle(font: font, lineHeight: lineHeight)
         ])
-        let fullRange = NSRange(location: 0, length: (source as NSString).length)
+        let nsSource = source as NSString
+        let fullRange = NSRange(location: 0, length: nsSource.length)
         let lowercased = fileName.lowercased()
         let hashComments = ["py", "pyi", "rb", "sh", "bash", "zsh", "fish", "yaml", "yml", "toml", "ini", "conf", "env"]
             .contains((lowercased as NSString).pathExtension)
@@ -274,10 +311,11 @@ enum CodeSyntaxHighlighter {
 
         var protectedRanges: [NSRange] = []
         if let regex = try? NSRegularExpression(pattern: tokenPattern) {
-            regex.enumerateMatches(in: source, range: fullRange) { match, _, _ in
+            regex.enumerateMatches(in: source, options: .reportProgress, range: fullRange) { match, _, stop in
+                if Task.isCancelled { stop.pointee = true; return }
                 guard let range = match?.range else { return }
                 protectedRanges.append(range)
-                let token = (source as NSString).substring(with: range)
+                let token = nsSource.substring(with: range)
                 let isComment = token.hasPrefix("//") || token.hasPrefix("/*") || token.hasPrefix("#") || token.hasPrefix("<!--")
                 result.addAttribute(.foregroundColor, value: isComment ? palette.comment : palette.string, range: range)
             }
@@ -303,11 +341,15 @@ enum CodeSyntaxHighlighter {
         source: String,
         excluding protectedRanges: [NSRange]
     ) {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
+        guard !Task.isCancelled, let regex = try? NSRegularExpression(pattern: pattern) else { return }
         let fullRange = NSRange(location: 0, length: (source as NSString).length)
-        regex.enumerateMatches(in: source, range: fullRange) { match, _, _ in
+        // Both regex passes emit sorted ranges. Visit each protected range at most once per pass.
+        var index = 0
+        regex.enumerateMatches(in: source, options: .reportProgress, range: fullRange) { match, _, stop in
+            if Task.isCancelled { stop.pointee = true; return }
             guard let range = match?.range(at: capture), range.location != NSNotFound else { return }
-            guard !protectedRanges.contains(where: { NSIntersectionRange($0, range).length > 0 }) else { return }
+            while index < protectedRanges.count, NSMaxRange(protectedRanges[index]) <= range.location { index += 1 }
+            if index < protectedRanges.count, protectedRanges[index].location < NSMaxRange(range) { return }
             result.addAttribute(.foregroundColor, value: color, range: range)
         }
     }

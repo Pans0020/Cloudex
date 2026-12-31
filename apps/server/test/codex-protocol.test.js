@@ -18,6 +18,22 @@ function proxyChild() {
   return child;
 }
 
+test("a stale resolution cannot dismiss a new request reusing the same RPC ID", () => {
+  const client = new CodexClient({});
+  const resolutions = [];
+  client.on("notification", event => resolutions.push(event.params.threadId));
+  const send = value => client.onMessage(JSON.stringify(value));
+  send({ id: 17, method: "item/tool/requestUserInput", params: { threadId: "new", turnId: "b" } });
+  for (const params of [{ threadId: "old" }, { threadId: "new", turnId: "a" }]) {
+    send({ method: "serverRequest/resolved", params: { requestId: 17, ...params } });
+  }
+  assert.equal(client.pendingServerRequests.get("17").params.turnId, "b");
+  assert.deepEqual(resolutions, []);
+  send({ method: "serverRequest/resolved", params: { requestId: 17, threadId: "new" } });
+  assert.deepEqual(resolutions, ["new"]);
+  assert.equal(client.pendingServerRequests.size, 0);
+});
+
 test("control socket validates the upgrade and handles fragmented UTF-8 frames", async () => {
   const child = proxyChild();
   const socket = new ProxyWebSocket(child, 100);
@@ -158,4 +174,30 @@ test("Codex home scopes config, history and control socket while explicit paths 
   const read = (overrides) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...env, ...overrides }, encoding: "utf8" }));
   assert.deepEqual(read({}), [home, path.join(home, "config.toml"), path.join(home, "sessions"), path.join(home, "app-server-control", "app-server-control.sock")]);
   assert.deepEqual(read({ CODEX_CONFIG_PATH: "/custom/config", CODEX_SESSIONS_DIR: "/custom/sessions", CODEX_CONTROL_SOCKET: "/custom/socket" }), [home, "/custom/config", "/custom/sessions", "/custom/socket"]);
+});
+
+test("large split proxy frames copy linearly and preserve a following frame", t => {
+  const socket = new ProxyWebSocket(proxyChild());
+  socket.handshakeDone = true;
+  const payload = Buffer.from("一🙂".repeat(240000));
+  const head = Buffer.alloc(10);
+  head[0] = 0x81;
+  head[1] = 127;
+  head.writeBigUInt64BE(BigInt(payload.length), 2);
+  const bytes = Buffer.concat([head, payload, Buffer.from([0x81, 1, 65])]);
+  const original = Buffer.concat;
+  let copied = 0;
+  t.mock.method(Buffer, "concat", (...args) => {
+    const result = original(...args);
+    copied += result.length;
+    return result;
+  });
+  const decoded = [];
+  socket.on("message", message => decoded.push(message));
+  for (let offset = 0; offset < bytes.length; offset += 2048) socket.receive(bytes.subarray(offset, offset + 2048));
+  assert.deepEqual(decoded, [payload.toString("utf8"), "A"]);
+  assert.ok(copied < bytes.length * 3);
+  head.writeBigUInt64BE(256n * 1024n * 1024n, 2);
+  socket.receive(head);
+  assert.ok(socket.closed);
 });
