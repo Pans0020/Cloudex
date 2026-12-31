@@ -188,14 +188,20 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             guard let view, view.bounds.height > 0, view.bounds.width > 0,
                   !applying, pendingUpdate == nil, !adjusting, parent.ready, !ordered.isEmpty,
                   !view.isDragging, !view.isDecelerating else { return }
+            if #available(iOS 17.4, *), view.isScrollAnimating { return }
             adjusting = true
             defer { adjusting = false }
             if let target = pendingTarget, let path = dataSource.indexPath(for: target) {
+                following = false
                 view.scrollToItem(at: path, at: .top, animated: false)
                 pendingTarget = nil
                 positioned = true
-                anchor = visibleAnchor()
-            } else if !positioned {
+                // The first layout still uses estimated heights. Anchor the
+                // requested row, even if another cell is temporarily on top.
+                anchor = (target, view.adjustedContentInset.top + 8)
+                view.layoutIfNeeded()
+            }
+            if !positioned {
                 view.scrollToItem(at: IndexPath(item: ordered.count - 1, section: 0), at: .bottom, animated: false)
                 positioned = true
                 anchor = nil
@@ -220,7 +226,12 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard positioned, !adjusting, scrollView.isDragging || scrollView.isDecelerating else { return }
+            guard positioned, !adjusting else { return }
+            if !scrollView.isDragging && !scrollView.isDecelerating {
+                // System paging (e.g. a hardware keyboard) need not start a pan.
+                guard #available(iOS 17.4, *), scrollView.isScrollAnimating else { return }
+                following = false
+            }
             anchor = nil
             reportLatestVisibility()
             if scrollView.contentOffset.y + scrollView.adjustedContentInset.top < 180,
@@ -234,12 +245,21 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             if !decelerate { finishGesture() }
         }
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { finishGesture() }
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) { finishGesture() }
+        func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+            following = false
+            anchor = nil
+            pendingTarget = nil
+            return true
+        }
+        func scrollViewDidScrollToTop(_ scrollView: UIScrollView) { finishGesture() }
 
         func finishGesture() {
             guard let view else { return }
-            following = view.nearBottom
-            anchor = following ? nil : visibleAnchor()
+            following = pendingTarget == nil && view.nearBottom
+            anchor = following || pendingTarget != nil ? nil : visibleAnchor()
             if let pendingUpdate { update(pendingUpdate) }
+            else if pendingTarget != nil { settlePosition() }
             reportLatestVisibility()
         }
 

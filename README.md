@@ -20,7 +20,8 @@ Cloudex connects your iPhone or iPad to the coding agents on your computer. Open
 
 ## What you can do
 
-- **Find work quickly.** Filter recent conversations by pending requests, activity or drafts. Search across projects and pin a thread. On supported hosts, rename, archive and restore main conversations. On iPad, keep the list alongside a conversation or hide it for reading.
+- **Find work quickly.** Filter recent conversations by pending requests, activity or drafts. Search across projects and keep separate pins for each host. On supported hosts, rename, archive and restore main conversations. On iPad, keep the list alongside a conversation or hide it for reading.
+- **Catch up on replies.** On compatible Codex hosts, open **See All → Unread** to jump to the first unread reply. Long-press a conversation to mark it as read or unread. Opening it leaves the marker in place.
 - **Return to a specific turn.** Search the conversation directory for a question or reply and jump to the matching text. Save bookmarks on your device. Tap the title for usage, goal status and budget, or copy a terminal resume command when available.
 - **Follow agents.** Open the subagent summary in a parent conversation for the current status of each child. Tap a child for its read-only history and its own children. Background tasks stay out of the main list.
 - **Send with context.** Choose from the host's models, reasoning levels, supported speeds and modes. Check the active task before steering or stopping it. Queue follow-ups while the agent works.

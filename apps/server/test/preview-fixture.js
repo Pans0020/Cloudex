@@ -19,7 +19,51 @@ process.env.CLOUDEX_HISTORY_SOURCE = "cli-local";
 // This test process never starts a controller connection or calls a model.
 const { CodexClient } = await import("../src/codex-client.js");
 let goalPeer, goal = null, goalReads = 0;
+let readPeer, readState, readConflict, readWrites = 0, stateQueries = 0;
+CodexClient.prototype.listModels = async function() {
+  readPeer = this;
+  this.socket = { closed: false };
+  return { data: [] };
+};
+async function updateReadFixture(action) {
+  if (action === "reset") {
+    await handle({ method: "GET", headers: {} }, { writeHead() {}, end() {} }, new URL("http://localhost/api/models"));
+    readConflict = false;
+    readWrites = stateQueries = 0;
+    readState = { revision: "one", firstUnread: { type: "turn", turnId: "release2" } };
+  } else if (action === "off") {
+    if (readPeer) readPeer.socket = null;
+    readState = readPeer = null;
+  } else if (action === "offline") {
+    publishReceipt(readState.firstUnread);
+  } else if (action === "conflict") {
+    readConflict = true;
+  } else if (action === "elsewhere") {
+    publishReceipt(null);
+  }
+}
+function publishReceipt(firstUnread) {
+  readState = { revision: readState.revision + "-", firstUnread };
+  readPeer.emit("notification", { method: "thread/readState/changed", params: { threadId: thread(5), readState } });
+}
 CodexClient.prototype.request = async function(method, params) {
+  if (readPeer && method === "thread/list" && params?.includedThreadIds?.includes(thread(5)) && params.currentAccountOnly) {
+    stateQueries++;
+    return { data: [{ id: thread(5), source: "cli", cwd: "/ui/City Atlas" }], readStates: { [thread(5)]: readState } };
+  }
+  if (readPeer && method === "thread/readState/update" && params.threadId === thread(5)) {
+    readWrites++;
+    if (readConflict) {
+      readConflict = false;
+      publishReceipt({ type: "turn", turnId: "release3" });
+    }
+    if (params.expectedRevision !== readState.revision) {
+      throw Object.assign(new Error("read state changed"), { error: { code: -32600,
+        data: { reason: "readStateConflict", readState } } });
+    }
+    publishReceipt(params.operation.type === "read" ? null : { type: "threadStart" });
+    return { readState };
+  }
   if (method === "thread/list" && params?.includedThreadIds?.[0] === thread(0) && params.currentAccountOnly) {
     return { data: [{ id: thread(0), source: "cli", cwd: "/ui/City Atlas" }] };
   }
@@ -188,11 +232,12 @@ const server = http.createServer(async (req, res) => {
       if (input.reset) { queue = makeQueue(); forbiddenRequests = 0; }
       if (input.history) await updateHistory(input.history);
       if (input.goal) updateGoal(input.goal);
+      if (input.readStates) await updateReadFixture(input.readStates);
       fault = input;
     }
     const snapshot = await queue.list("ui-CV");
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, healthReads, items: snapshot.items })); return;
+    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, healthReads, readWrites, stateQueries, items: snapshot.items })); return;
   }
   if (url.pathname === "/forbidden-network") { forbiddenRequests++; res.end("forbidden"); return; }
   if (req.method === "GET" && url.pathname === "/api/health") {
@@ -202,10 +247,14 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: "Health check unavailable" })); return;
     }
   }
+  if (req.method === "GET" && url.pathname === "/api/read-states" && fault.readStates === "offline") {
+    res.writeHead(503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "Read state temporarily unavailable" })); return;
+  }
   if (req.method === "GET" && url.pathname.endsWith("/message-index")) indexReads++;
-  if ((req.method === "GET" && (/^\/api\/(projects|events|approvals|inputs|health)$/.test(url.pathname)
+  if ((req.method === "GET" && (/^\/api\/(projects|events|approvals|inputs|health|read-states)$/.test(url.pathname)
       || /^\/api\/threads\/[\da-f-]+(?:\/stream|\/goal|\/message-index|\/turns\/\w+)?$/.test(url.pathname)))
-      || (req.method === "POST" && /^\/api\/threads\/[\da-f-]+\/lease$/.test(url.pathname))) {
+      || (req.method === "POST" && /^\/api\/threads\/[\da-f-]+\/(lease|read-state)$/.test(url.pathname))) {
     return handle(req, res, url).catch(error => errorResponse(res, error));
   }
   const match = url.pathname.match(/^\/api\/threads\/([^/]+)\/queue$/);

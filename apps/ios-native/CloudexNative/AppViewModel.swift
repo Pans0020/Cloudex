@@ -222,6 +222,7 @@ final class AppViewModel: ObservableObject {
     @Published var isServerReachable = false {
         didSet { if !isServerReachable { updateThreadCapabilities(nil) } }
     }
+    let readStates = DirectoryReadStates()
     @Published private(set) var supportsThreadRename = false
     @Published private(set) var supportsThreadUnarchive = false
     @Published private(set) var supportsCLIThreadUnarchive = false
@@ -264,6 +265,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func updateThreadCapabilities(_ health: HealthResponse?) {
+        readStates.setAvailable(health?.threadReadState == true && !isReadOnlyViewer)
         let rename = health?.threadRename == true && !isReadOnlyViewer
         let unarchive = health?.threadUnarchive == true && !isReadOnlyViewer
         let localRestore = health?.cliThreadUnarchive == true && !isReadOnlyViewer
@@ -2550,6 +2552,10 @@ final class AppViewModel: ObservableObject {
         model.appendLiveDelta(id: "just-started", turnID: "brand-new", delta: "first")
         model.acceptThreadPage(delayed, threadID: id)
         precondition(model.currentTurnID == "brand-new" && model.liveMessages.last?.text == "first")
+        model.beginLiveMessage(id: "new-final", turnID: "brand-new", text: "ready", phase: "final_answer")
+        model.rebuildRenderedMessages()
+        await model.renderPreparationTask?.value
+        precondition(model.displayedRowID(nil, turnID: "brand-new") == "new-final")
         model.clearLiveMessages()
         model.liveRunning = false
 
@@ -2624,6 +2630,27 @@ final class AppViewModel: ObservableObject {
         uiCachePage = latest
         let refreshed = await loadMessageFromIndex(messageID: "final-30", turnID: "compact-30")
         precondition(refreshed && detail == latest, "A cached turn with missing items prevented lookup by ID")
+
+        // Unread markers identify a turn. An explicit index target must
+        // never use the question fallback when its answer disappears.
+        detail = current
+        searchReturnDetail = nil
+        let target = "compact-30"
+        requestUnreadJump(threadID: current.thread.id, turnID: target)
+        let initial = pendingMessageJump
+        requestUnreadJump(threadID: current.thread.id, turnID: target)
+        precondition(initial != nil && pendingMessageJump != initial && pendingMessageJump?.messageID == nil)
+        let jumped = await loadMessageFromIndex(messageID: nil, turnID: target)
+        precondition(jumped && isViewingSearchWindow && displayedRowID(nil, turnID: target) == "final-30")
+        removedTurnsByItem["final-30"] = [target]
+        precondition(displayedRowID(nil, turnID: target) == "user-30" && displayedRowID("final-30", turnID: target) == nil)
+        removedTurnsByItem.removeValue(forKey: "final-30")
+        stale.turns[30].items?.append(try! JSONDecoder().decode(TurnItem.self, from: Data(
+            #"{"id":"progress","type":"agentMessage","phase":"commentary","text":"still working"}"#.utf8)))
+        precondition(unreadRowID(in: stale.turns[30]) == "user-30")
+        clearMessageJumpRequest()
+        await restoreLatestWindow()
+        precondition(!isViewingSearchWindow && detail == current)
 
         // Even a change outside the newest page must evict both windows,
         // any late disk snapshot, and an in-flight older page.
@@ -3685,7 +3712,8 @@ final class AppViewModel: ObservableObject {
             let goal = ProcessInfo.processInfo.arguments.contains("--ui-goal-fixture")
             updateThreadCapabilities(HealthResponse(ok: true, codexConnected: true,
                 pendingApprovalCount: 0, pendingInputCount: 0, threadRename: actions,
-                threadUnarchive: actions, historySource: "cli-local", threadGoal: goal))
+                threadUnarchive: actions, historySource: "cli-local", threadGoal: goal,
+                threadReadState: ProcessInfo.processInfo.arguments.contains("--ui-read-states")))
             pendingApprovals = [ApprovalRequest(id: "ui-approval", method: "item/commandExecution/requestApproval",
                 threadId: "workspace-1-0", turnId: "workspace-turn", itemId: "workspace-check",
                 reason: "需要下载最新路网，更新离线地图。", command: "npm run maps:update", cwd: "/ui/City Atlas",
@@ -3703,6 +3731,12 @@ final class AppViewModel: ObservableObject {
             let now = Date().timeIntervalSince1970
             let statusFilter = ProcessInfo.processInfo.arguments.contains("--ui-status-filter")
             if statusFilter, thread == nil { pinnedThreadIDs = ["workspace-2-1"] }
+            if readStates.available, fixtureReadStates.isEmpty {
+                for id in ["workspace-0-0", "workspace-0-1", "workspace-1-0", "workspace-2-1"] {
+                    fixtureReadStates[id] = ThreadReadState(revision: UUID().uuidString,
+                        firstUnread: id.hasSuffix("-1") ? .init(type: .threadStart, turnId: nil) : nil)
+                }
+            }
             let workspace = [
                 ("Cloudex", ["断线后恢复对话", "优化长对话的滚动手感", "调整附件预览", "同步桌面端的模型选择"]),
                 ("City Atlas", ["更新离线地图资源", "街区检索支持拼音", "把步行路线导出为 GPX"]),
@@ -4292,6 +4326,7 @@ final class AppViewModel: ObservableObject {
             let recovered = markServerReachable(available.serverURL)
             // A newer SSE snapshot can arrive while this request is in flight.
             if projectRevision == projectEventRevision { applyProjects(response.data) }
+            readStates.invalidate()
             status = cloudexLocalized("已连接 · %@ · %@", activeConnectionTitle,
                                       Date().formatted(date: .omitted, time: .standard))
             Task { [weak self] in await self?.refreshPendingRequests(using: available, generation: generation) }
@@ -5031,7 +5066,49 @@ final class AppViewModel: ObservableObject {
         return try await routedGet(client.threadPath(threadID), query: pageQuery + [URLQueryItem(name: "before", value: before)])
     }
 
-    func displayedRowID(_ messageID: String, turnID: String) -> String? {
+    // The folded timeline can promote the last commentary to a summary.
+    // Choose from the original items, then resolve the actual visible row ID.
+    private func unreadRowID(in turn: CloudexTurn, visible: [ChatMessage]? = nil) -> String? {
+        let items = turn.items ?? []
+        let final = turn.finalAnswerIndex
+        let running = isTurnInProgress(turn)
+        var question: String?
+        for (index, item) in items.enumerated() {
+            let answer = item.type == "agentMessage" && item.phase != "commentary"
+                && ((index == final && !running) || item.phase == "final_answer")
+            guard answer || (question == nil && item.type == "userMessage"),
+                  let row = timelineMessage(from: item, turnID: turn.id, fallbackIndex: index),
+                  row.role == (answer ? .assistant : .user), !wasRemoved(row.id, in: turn.id) else { continue }
+            let id: String
+            if let visible {
+                guard let match = visible.first(where: {
+                    $0.sourceTurnID == turn.id && $0.itemID == row.id && $0.role == row.role && $0.phase != "commentary"
+                }) else { continue }
+                id = match.id
+            } else { id = row.id }
+            if answer { return id }
+            question = id
+        }
+        return question
+    }
+
+    func displayedRowID(_ messageID: String?, turnID: String) -> String? {
+        guard let messageID else {
+            guard !isReadOnlyViewer, publishedRenderID == renderRequestID, let detail, detail.thread.id == selectedThreadID,
+                  !detail.thread.isSubagent else { return nil }
+            let visible = activityPreferences.visibleMessages(renderedMessages).filter { $0.sourceTurnID == turnID }
+            let indexed = detail.turns.first { $0.id == turnID }.flatMap { unreadRowID(in: $0, visible: visible) }
+            // A streamed final answer can precede even the first disk record for this turn.
+            guard !isViewingSearchWindow, !liveMessages.isEmpty else { return indexed }
+            for row in visible where row.role == .assistant {
+                if row.id == indexed { return row.id }
+                if row.phase == "final_answer", !row.text.isEmpty, !wasRemoved(row.itemID, in: turnID),
+                   liveMessages.contains(where: { $0.sourceTurnID == turnID && $0.id == row.itemID && $0.phase == "final_answer" }) {
+                    return row.id
+                }
+            }
+            return indexed
+        }
         guard !wasRemoved(messageID, in: turnID),
               let row = renderedMessages.first(where: { $0.itemID == messageID && $0.sourceTurnID == turnID }) else { return nil }
         // An older window can still be onscreen while Markdown is preparing.
@@ -5041,20 +5118,23 @@ final class AppViewModel: ObservableObject {
         return row.id
     }
 
-    private func isDisplayingMessage(_ messageID: String, turnID: String) -> Bool {
+    private func isDisplayingMessage(_ messageID: String?, turnID: String) -> Bool {
         displayedRowID(messageID, turnID: turnID) != nil
     }
 
-    func loadMessageFromIndex(messageID: String, turnID: String) async -> Bool {
+    func loadMessageFromIndex(messageID: String?, turnID: String) async -> Bool {
+        if messageID == nil, isReadOnlyViewer || selectedThread?.isSubagent == true { return false }
         if isDisplayingMessage(messageID, turnID: turnID) { return true }
         guard let threadID = selectedThreadID else { return false }
         let generation = threadOpenGeneration
         let history = historyGeneration
         let request = pendingMessageJump
         func containsTarget(_ turn: CloudexTurn) -> Bool {
-            turn.id == turnID && turn.directoryMessages.contains { $0.id == messageID }
+            guard turn.id == turnID else { return false }
+            guard let messageID else { return unreadRowID(in: turn) != nil }
+            return turn.directoryMessages.contains { $0.id == messageID }
         }
-        if renderPreparationTask != nil, detail?.turns.contains(where: containsTarget) == true {
+        if renderPreparationTask != nil, messageID == nil || detail?.turns.contains(where: containsTarget) == true {
             await renderPreparationTask?.value
             guard !Task.isCancelled, threadOpenGeneration == generation, historyGeneration == history,
                   pendingMessageJump == request else { return false }
@@ -5081,9 +5161,12 @@ final class AppViewModel: ObservableObject {
                 && pendingMessageJump == request && isDisplayingMessage(messageID, turnID: turnID)
         }
         do {
-            let page = try await aroundPage(threadID: threadID, turnID: turnID)
-            guard selectedThreadID == threadID, threadOpenGeneration == generation, pendingMessageJump == request,
-                  history == historyGeneration, page.thread.id == threadID, !wasRemoved(messageID, in: turnID) else { return false }
+            let response = try await aroundPage(threadID: threadID, turnID: turnID)
+            guard !Task.isCancelled, selectedThreadID == threadID, threadOpenGeneration == generation, pendingMessageJump == request,
+                  history == historyGeneration, response.thread.id == threadID else { return false }
+            if let messageID, wasRemoved(messageID, in: turnID) { return false }
+            if messageID == nil, response.thread.isSubagent { return false }
+            let page = filteringRemovedItems(response)
             guard page.thread.inheritedRevision == (searchReturnDetail ?? detail)?.thread.inheritedRevision else {
                 await loadThread(threadID, force: true)
                 return false
@@ -5098,7 +5181,7 @@ final class AppViewModel: ObservableObject {
                     hasMoreBefore: current.hasMoreBefore, nextBefore: current.nextBefore)
             }
             cachedOlderTurns = []
-            detail = filteringRemovedItems(page)
+            detail = page
             await renderPreparationTask?.value
             guard selectedThreadID == threadID, threadOpenGeneration == generation,
                   pendingMessageJump == request, history == historyGeneration else { return false }
@@ -5990,6 +6073,7 @@ final class AppViewModel: ObservableObject {
     }
 
     #if DEBUG
+    private var fixtureReadStates = [String: ThreadReadState]()
     private var uiArchivedThreads: [CloudexThread] = []
     private var usesDirectoryFixture: Bool {
         let args = ProcessInfo.processInfo.arguments
@@ -6034,6 +6118,42 @@ final class AppViewModel: ObservableObject {
         if usesDirectoryFixture { projects = updated; return }
         #endif
         applyProjects(updated)
+    }
+
+    func fetchReadStates(generation: Int) async throws -> [String: ThreadReadState] {
+        try checkDirectory(generation, provider: .codex)
+        guard readStates.available else { throw CancellationError() }
+        #if DEBUG
+        if Self.usingLocalFixtures, ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
+            return fixtureReadStates
+        }
+        #endif
+        struct Snapshot: Decodable { let data: [String: ThreadReadState] }
+        let snapshot: Snapshot = try await routedGet("/api/read-states")
+        try checkDirectory(generation, provider: .codex)
+        let roots = Set(allThreads.lazy.filter(\.isCodexMain).map(\.id))
+        return snapshot.data.filter { roots.contains($0.key) && $0.value.valid }
+    }
+
+    func markReadState(_ thread: CloudexThread, observed: ThreadReadState, generation: Int) async throws -> ThreadReadState {
+        let current = try directoryThread(thread, generation: generation)
+        guard current.isCodexMain, readStates.available, observed.valid else { throw CancellationError() }
+        #if DEBUG
+        if Self.usingLocalFixtures, ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
+            guard fixtureReadStates[current.id] == observed else { throw APIClientError.invalidResponse }
+            let updated = ThreadReadState(revision: UUID().uuidString,
+                firstUnread: observed.isUnread ? nil : .init(type: .threadStart, turnId: nil))
+            fixtureReadStates[current.id] = updated
+            return updated
+        }
+        #endif
+        struct Updated: Decodable { let threadId: String; let readState: ThreadReadState }
+        let body = ["operation": observed.isUnread ? "read" : "unread", "expectedRevision": observed.revision]
+        let reply: Updated = try await client.post(client.threadPath(current.id, action: "read-state"), json: body)
+        try checkDirectory(generation, provider: .codex)
+        guard reply.threadId == current.id, reply.readState.valid,
+              reply.readState.isUnread != observed.isUnread else { throw APIClientError.invalidResponse }
+        return reply.readState
     }
 
     func renameThread(_ thread: CloudexThread, to name: String, generation: Int) async throws {
@@ -6214,6 +6334,11 @@ final class AppViewModel: ObservableObject {
             turnID: turnID,
             query: query
         )
+    }
+
+    func requestUnreadJump(threadID: String, turnID: String) {
+        guard !isReadOnlyViewer, !threadID.isEmpty, !turnID.isEmpty else { return }
+        pendingMessageJump = PendingMessageJump(threadID: threadID, messageID: nil, turnID: turnID, query: "")
     }
 
     func clearMessageJumpRequest() {
@@ -6576,8 +6701,18 @@ final class AppViewModel: ObservableObject {
         let firstSnapshot = taskSyncTime == nil
         taskSyncTime = Date()
         scheduleTaskSnapshot()
-        if projects != value { projects = value }
-        else if !firstSnapshot { return }
+        if projects != value {
+            if readStates.monitoring {
+                // A separate desktop process can finish a turn through local
+                // history alone. Ignore token-sized updates to running roots.
+                let active = Set(projects.lazy.flatMap(\.threads).filter(\.isActive).map(\.id))
+                if projects.reduce(0, { $0 + $1.threads.count }) != value.reduce(0, { $0 + $1.threads.count })
+                    || value.lazy.flatMap(\.threads).contains(where: { !$0.isActive && active.contains($0.id) }) {
+                    readStates.invalidate()
+                }
+            }
+            projects = value
+        } else if !firstSnapshot { return }
         if !isReadOnlyViewer {
             conversationCache.saveProjects(value, profileID: selectedServerProfileID ?? "default")
         }
@@ -6642,6 +6777,7 @@ final class AppViewModel: ObservableObject {
                 Task { @MainActor in
                     guard self?.connectionGeneration == generation else { return }
                     self?.status = cloudexLocalized("已连接 · 实时同步")
+                    self?.readStates.invalidate()
                     if self?.isReadOnlyViewer != true { await self?.loadMessageQueue() }
                 }
             }
@@ -6710,6 +6846,11 @@ final class AppViewModel: ObservableObject {
     }
 
     private func handleGlobalEvent(_ event: SSEEvent) {
+        if event.name == "readStates/changed" {
+            let value = try? JSONSerialization.jsonObject(with: event.data) as? [String: Bool]
+            readStates.invalidate(reset: value?["reset"] == true)
+            return
+        }
         if isReadOnlyViewer && (event.name.hasPrefix("approval/") || event.name.hasPrefix("input/") || event.name == "queue/changed") { return }
         if event.name.hasPrefix("approval/") { approvalEventRevision += 1 }
         if event.name.hasPrefix("input/") { inputEventRevision += 1 }
@@ -7141,7 +7282,8 @@ final class AppViewModel: ObservableObject {
         liveMessages.removeAll { message in
             wasRemoved(message.id, in: message.sourceTurnID, imageArtifact: message.isLiveArtifact)
         }
-        if let jump = pendingMessageJump, jump.threadID == threadID, wasRemoved(jump.messageID, in: jump.turnID) {
+        if let jump = pendingMessageJump, jump.threadID == threadID, let messageID = jump.messageID,
+           wasRemoved(messageID, in: jump.turnID) {
             pendingMessageJump = nil
         }
         for index in cachedOlderTurns.indices { stripRemovedItems(&cachedOlderTurns[index]) }

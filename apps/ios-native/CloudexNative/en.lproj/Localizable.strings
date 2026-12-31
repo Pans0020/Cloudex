@@ -667,3 +667,12 @@
 "上传图片并加入草稿？" = "Upload this image and add it to the draft?";
 "上传图片" = "Upload Image";
 "消息太长，请缩短后再加入队列。" = "Shorten the message before adding it to the queue.";
+"未读" = "Unread";
+"标为已读" = "Mark as Read";
+"标为未读" = "Mark as Unread";
+"从首条未读打开" = "Open First Unread Reply";
+"没有未读对话" = "No unread conversations";
+"未读标记" = "Read status";
+"对话有新变化。请核对最新的未读标记，再决定是否更改。" = "This conversation changed. Check the latest read status before making another change.";
+"未能确认更改。请刷新列表核对未读标记。" = "Couldn’t confirm the change. Refresh the list to check the read status.";
+"未读标记可能已过期，点此刷新" = "Read status may be out of date. Tap to refresh.";

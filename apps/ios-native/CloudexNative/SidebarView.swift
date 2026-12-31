@@ -54,6 +54,7 @@ private final class HomeUpdates: ObservableObject {
     }
     init(_ model: AppViewModel) {
         subscription = Publishers.MergeMany([
+            model.readStates.objectWillChange.eraseToAnyPublisher(),
             model.$projects.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$selectedAgentProvider.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             model.$hostAgentProviders.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
@@ -82,7 +83,7 @@ private final class HomeUpdates: ObservableObject {
 }
 
 private enum ConversationFilter: String {
-    case all, pending, running, drafts
+    case all, pending, running, drafts, unread
 
     var label: String {
         switch self {
@@ -90,6 +91,7 @@ private enum ConversationFilter: String {
         case .pending: "待处理"
         case .running: "运行中"
         case .drafts: "有草稿"
+        case .unread: "未读"
         }
     }
 
@@ -99,6 +101,7 @@ private enum ConversationFilter: String {
         case .pending: "没有待处理的对话"
         case .running: "没有运行中的对话"
         case .drafts: "没有草稿"
+        case .unread: "没有未读对话"
         }
     }
 }
@@ -109,8 +112,10 @@ private struct DirectoryActivity {
     var pending = Set<String>()
     var running = Set<String>()
     var drafts = Set<String>()
+    var unread = Set<String>()
+    var hasReadStates = false
 
-    init(projects: [CloudexProject], requests: Set<String>, draftIDs: Set<String>?) {
+    init(projects: [CloudexProject], requests: Set<String>, draftIDs: Set<String>?, states: [String: ThreadReadState]) {
         for project in projects {
             for thread in project.threads {
                 switch thread.workStatus(requests: requests) {
@@ -119,6 +124,10 @@ private struct DirectoryActivity {
                 default: break
                 }
                 if draftIDs?.contains(thread.id) == true { drafts.insert(thread.id) }
+                if thread.isCodexMain, let state = states[thread.id] {
+                    hasReadStates = true
+                    if state.isUnread { unread.insert(thread.id) }
+                }
             }
         }
     }
@@ -129,6 +138,7 @@ private struct DirectoryActivity {
         case .pending: pending
         case .running: running
         case .drafts: drafts
+        case .unread: unread
         }
     }
 }
@@ -136,6 +146,7 @@ private struct DirectoryActivity {
 struct CloudexRootView: View {
     let viewModel: AppViewModel
     @StateObject private var homeUpdates: HomeUpdates
+    @Environment(\.scenePhase) private var scenePhase
 
     init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -340,7 +351,10 @@ struct CloudexRootView: View {
                                                                     query: query, matches: matchIDs)
         let pinned = expanded ? [] : pinnedConversations(in: allProjects, query: query, matches: matchIDs)
         let requests = Set(viewModel.pendingApprovals.compactMap(\.threadId) + viewModel.pendingInputs.compactMap(\.threadId))
-        let activity = DirectoryActivity(projects: allProjects, requests: requests, draftIDs: homeUpdates.draftIDs)
+        let activity = DirectoryActivity(projects: allProjects, requests: requests, draftIDs: homeUpdates.draftIDs,
+                                         states: viewModel.readStates.rows)
+        let readScope = viewModel.readStates.available && viewModel.isConnected && viewModel.selectedAgentProvider == .codex
+            && scenePhase == .active && !allProjects.isEmpty ? viewModel.directoryGeneration : nil
         let recent = searching ? [] : recentConversations(in: projects, activity: activity, expanded: expanded)
         let filter = selection ?? .all
         let visible = activity.ids(for: filter).map { ids in recent.filter { ids.contains($0.id) } } ?? recent
@@ -369,6 +383,16 @@ struct CloudexRootView: View {
                             .listRowInsets(EdgeInsets())
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
+                        if viewModel.readStates.isStale {
+                            Button { viewModel.readStates.invalidate(immediate: true) } label: {
+                                Label("未读标记可能已过期，点此刷新", systemImage: "arrow.clockwise")
+                                    .font(.footnote)
+                                    .frame(minHeight: 44)
+                            }
+                            .foregroundStyle(CloudexTheme.attention)
+                            .accessibilityIdentifier("refresh-read-states")
+                            .listRowBackground(Color.clear)
+                        }
                     } header: {
                         recentHeading("全部对话", expanded: true)
                     }
@@ -455,6 +479,18 @@ struct CloudexRootView: View {
         .scrollContentBackground(.hidden)
         .background(CloudexTheme.homeCanvas)
         .refreshable { await viewModel.refresh() }
+        .task(id: readScope) {
+            if let readScope { await viewModel.readStates.monitor(viewModel, generation: readScope) }
+        }
+        .onChange(of: activity.hasReadStates) { _, available in
+            if !available, conversationFilter == .unread { conversationFilter = .all }
+        }
+        .alert(cloudexLocalized("未读标记"), isPresented: Binding(
+            get: { viewModel.readStates.notice != nil },
+            set: { if !$0 { viewModel.readStates.notice = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: { Text(viewModel.readStates.notice ?? "") }
         .scrollDismissesKeyboard(.interactively)
         .toolbar(.hidden, for: .navigationBar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -564,16 +600,25 @@ struct CloudexRootView: View {
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
                 choice(.all)
+                if activity.hasReadStates { choice(.unread) }
                 choice(.pending)
                 choice(.running)
                 choice(.drafts)
             }
+            if activity.hasReadStates {
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) { choice(.all); choice(.unread); choice(.drafts) }
+                    HStack(spacing: 6) { choice(.pending); choice(.running) }
+                }
+            }
             VStack(spacing: 6) {
                 HStack(spacing: 6) { choice(.all); choice(.pending) }
                 HStack(spacing: 6) { choice(.running); choice(.drafts) }
+                if activity.hasReadStates { choice(.unread) }
             }
             VStack(spacing: 6) {
                 choice(.all)
+                if activity.hasReadStates { choice(.unread) }
                 choice(.pending)
                 choice(.running)
                 choice(.drafts)
@@ -1093,17 +1138,30 @@ struct CloudexRootView: View {
         let local = viewModel.archivesLocally
         let needsAction = activity.pending.contains(thread.id)
         let running = activity.running.contains(thread.id)
-        return Button {
-            viewModel.clearMessageJumpRequest()
+        let state = thread.isCodexMain ? viewModel.readStates.rows[thread.id] : nil
+        let menu = viewModel.readStates.menuGeneration
+        func open(firstUnread: Bool) {
+            guard host == viewModel.directoryGeneration, thread.agentProvider == viewModel.selectedAgentProvider else { return }
+            if firstUnread, !viewModel.readStates.isStale, menu == viewModel.readStates.menuGeneration,
+               let turnID = state?.firstTurnID, state == viewModel.readStates.rows[thread.id] {
+                viewModel.requestUnreadJump(threadID: thread.id, turnID: turnID)
+            } else {
+                viewModel.clearMessageJumpRequest()
+            }
             lastOpenedThreadID = thread.id
             // Push immediately so the navigation bar switches to the child
             // page while the thread data is loading.
             showConversation(thread.id)
             Task {
+                guard host == viewModel.directoryGeneration, thread.agentProvider == viewModel.selectedAgentProvider else { return }
                 await viewModel.openThread(thread, projectCWD: projectCWD)
             }
+        }
+        return Button {
+            open(firstUnread: conversationFilter == .unread)
         } label: {
-            ThreadRow(thread: thread, projectTitle: projectTitle, waiting: needsAction, running: running)
+            ThreadRow(thread: thread, projectTitle: projectTitle, waiting: needsAction, running: running,
+                      unread: state?.isUnread == true)
                 .equatable()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -1112,10 +1170,20 @@ struct CloudexRootView: View {
         .swipeActions(allowsFullSwipe: false) {
             threadActions(thread, host: host, local: local, needsAction: needsAction)
         }
+        .accessibilityValue(state?.isUnread == true ? cloudexLocalized("未读") : "")
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             pinButton(thread)
+            if let state { readButton(thread, observed: state, host: host, menu: menu) }
         }
         .contextMenu {
+            if let state {
+                if state.firstTurnID != nil, !viewModel.readStates.isStale {
+                    Button { open(firstUnread: true) } label: {
+                        Label("从首条未读打开", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                }
+                readButton(thread, observed: state, host: host, menu: menu)
+            }
             pinButton(thread)
             threadActions(thread, host: host, local: local, needsAction: needsAction)
         }
@@ -1156,6 +1224,17 @@ struct CloudexRootView: View {
                 .tint(CloudexTheme.attention)
             }
         }
+    }
+
+    private func readButton(_ thread: CloudexThread, observed: ThreadReadState, host: Int, menu: Int) -> some View {
+        Button {
+            Task { await viewModel.readStates.toggle(thread, observed: observed, on: viewModel, generation: host, menuGeneration: menu) }
+        } label: {
+            Label(cloudexLocalized(observed.isUnread ? "标为已读" : "标为未读"),
+                  systemImage: observed.isUnread ? "envelope.open" : "envelope.badge")
+        }
+        .disabled(viewModel.readStates.isStale || viewModel.readStates.saving.contains(thread.id))
+        .tint(CloudexTheme.accent)
     }
 
     private func pinButton(_ thread: CloudexThread) -> some View {
@@ -1905,15 +1984,20 @@ private struct ThreadRow: View, Equatable {
     var projectTitle: String?
     let waiting: Bool
     let running: Bool
+    let unread: Bool
+
+    @ViewBuilder private func status(tint: Color) -> some View {
+        if waiting || running {
+            Text(cloudexLocalized(waiting ? "待处理" : "运行中"))
+                .fontWeight(.semibold)
+                .foregroundStyle(tint)
+                .layoutPriority(1)
+        }
+    }
 
     private func metadata(updated: String, tint: Color, project: String?) -> some View {
         HStack(spacing: 6) {
-            if waiting || running {
-                Text(cloudexLocalized(waiting ? "待处理" : "运行中"))
-                    .fontWeight(.semibold)
-                    .foregroundStyle(tint)
-                    .layoutPriority(1)
-            }
+            status(tint: tint)
             if let project { Text(project).lineLimit(1) }
             Spacer(minLength: 0)
             if !updated.isEmpty {
@@ -1932,6 +2016,14 @@ private struct ThreadRow: View, Equatable {
                 .foregroundStyle(waiting || running ? tint : CloudexTheme.secondary)
                 .frame(width: prominent ? 36 : 24, height: 36)
                 .background(prominent ? (waiting || running ? tint : CloudexTheme.secondary).opacity(0.10) : .clear, in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if unread {
+                        Circle().fill(CloudexTheme.accent)
+                            .frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(CloudexTheme.surface, lineWidth: 1.5))
+                            .offset(x: 2, y: prominent ? 0 : 4)
+                    }
+                }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(thread.title)
@@ -1942,9 +2034,15 @@ private struct ThreadRow: View, Equatable {
                 if prominent || waiting || running || !updated.isEmpty {
                     ViewThatFits(in: .horizontal) {
                         metadata(updated: updated, tint: tint, project: projectTitle)
-                        if let projectTitle {
-                            VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ViewThatFits(in: .horizontal) {
                                 metadata(updated: updated, tint: tint, project: nil)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    status(tint: tint)
+                                    if !updated.isEmpty { Text(updated).monospacedDigit() }
+                                }
+                            }
+                            if let projectTitle {
                                 Text(projectTitle).lineLimit(2).multilineTextAlignment(.leading)
                             }
                         }

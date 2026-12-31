@@ -10,6 +10,7 @@
 		A60000000000000000000001 /* ConversationInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000001 /* ConversationInfo.swift */; };
 		A60000000000000000000002 /* TaskNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000002 /* TaskNavigation.swift */; };
 		A60000000000000000000003 /* CloudexPhoto.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000003 /* CloudexPhoto.swift */; };
+		A60000000000000000000005 /* ThreadReadStates.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000005 /* ThreadReadStates.swift */; };
 		A60000000000000000000004 /* CloudexPhoto.swift in Share Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000003 /* CloudexPhoto.swift */; };
 		A50000000000000000000001 = {isa = PBXBuildFile; fileRef = B50000000000000000000001; };
 		A40000000000000000000001 = {isa = PBXBuildFile; fileRef = B40000000000000000000001; };
@@ -59,6 +60,7 @@
 		B60000000000000000000001 /* ConversationInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationInfo.swift; sourceTree = "<group>"; };
 		B60000000000000000000002 /* TaskNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskNavigation.swift; sourceTree = "<group>"; };
 		B60000000000000000000003 /* CloudexPhoto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudexPhoto.swift; sourceTree = "<group>"; };
+		B60000000000000000000005 /* ThreadReadStates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadReadStates.swift; sourceTree = "<group>"; };
 		B50000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilePreview.swift; sourceTree = "<group>"; };
 		B40000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudexTheme.swift; sourceTree = "<group>"; };
 		B30000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChatList.swift; sourceTree = "<group>"; };
@@ -163,6 +165,7 @@
 				B60000000000000000000001 /* ConversationInfo.swift */,
 				B60000000000000000000002 /* TaskNavigation.swift */,
 				B60000000000000000000003 /* CloudexPhoto.swift */,
+				B60000000000000000000005 /* ThreadReadStates.swift */,
 				B00000000000000000000007 /* SidebarView.swift */,
 				B00000000000000000000008 /* SettingsView.swift */,
 				B00000000000000000000009 /* RemoteFilePickerView.swift */,
@@ -321,6 +324,7 @@
 				A60000000000000000000001 /* ConversationInfo.swift in Sources */,
 				A60000000000000000000002 /* TaskNavigation.swift in Sources */,
 				A60000000000000000000003 /* CloudexPhoto.swift in Sources */,
+				A60000000000000000000005 /* ThreadReadStates.swift in Sources */,
 				A00000000000000000000007 /* SidebarView.swift in Sources */,
 				A00000000000000000000008 /* SettingsView.swift in Sources */,
 				A00000000000000000000009 /* RemoteFilePickerView.swift in Sources */,

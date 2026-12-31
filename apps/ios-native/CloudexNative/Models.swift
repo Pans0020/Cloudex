@@ -210,6 +210,7 @@ struct HealthResponse: Codable {
     var cliThreadUnarchive: Bool? = nil
     var historySource: String? = nil
     var threadGoal: Bool? = nil
+    var threadReadState: Bool? = nil
     var compressedHistory: Bool? = nil
     var agentProvider: String? = nil
 
@@ -846,8 +847,9 @@ struct ConversationSearchMatch: Codable, Identifiable, Equatable {
 }
 
 struct PendingMessageJump: Equatable {
+    let id = UUID()
     let threadID: String
-    let messageID: String
+    let messageID: String? // A nil ID targets the first unread turn, not a specific indexed item.
     let turnID: String
     let query: String
 }

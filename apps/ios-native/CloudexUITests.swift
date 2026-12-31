@@ -951,7 +951,7 @@ final class CloudexUITests: XCTestCase {
     func testWorkspaceFiltersAccessibleEnglish() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-fixture", "--ui-workspace-fixture", "--ui-status-filter",
+        app.launchArguments = ["--ui-fixture", "--ui-workspace-fixture", "--ui-status-filter", "--ui-read-states",
                                "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
                                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"]
         app.launch()
@@ -960,8 +960,11 @@ final class CloudexUITests: XCTestCase {
         toggle.tap()
         let drafts = app.buttons["recent-filter-drafts"]
         XCTAssertTrue(drafts.waitForExistence(timeout: 5))
+        let unread = app.buttons["recent-filter-unread"]
+        XCTAssertTrue(unread.waitForExistence(timeout: 5))
+        XCTAssertEqual(unread.value as? String, "2")
         snapshot("workspace-filters-accessible-en")
-        for key in ["all", "pending", "running", "drafts"] {
+        for key in ["all", "unread", "pending", "running", "drafts"] {
             let button = app.buttons["recent-filter-" + key]
             XCTAssertGreaterThanOrEqual(button.frame.height, 43.5)
             XCTAssertGreaterThanOrEqual(button.frame.minX, app.frame.minX)
@@ -1254,6 +1257,76 @@ final class CloudexUITests: XCTestCase {
         snapshot("live-directory-steer")
         steer.tap()
         XCTAssertTrue(app.staticTexts["还要检查省电模式下的下载。"].waitForExistence(timeout: 5))
+    }
+
+    func testUnreadInboxFindsTheFirstReplyWithoutOverwritingAnotherDevice() {
+        continueAfterFailure = false
+        previewFixture(["history": "reset"])
+        previewFixture(["history": "directory", "readStates": "reset"])
+        defer { previewFixture(["history": "reset", "readStates": "off"]) }
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-live-history", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let parent = conversationRow("地图发布记录", in: app)
+        let unread = app.buttons["recent-filter-unread"]
+        func expectCount(_ count: String) {
+            let condition = NSPredicate(format: "value == %@", count)
+            wait(for: [XCTNSPredicateExpectation(predicate: condition, object: unread)], timeout: 5)
+        }
+        func choose(_ label: String) {
+            XCTAssertTrue(parent.waitForExistence(timeout: 5))
+            parent.press(forDuration: 0.9)
+            let item = app.buttons[label].firstMatch
+            XCTAssertTrue(item.waitForExistence(timeout: 5))
+            if label == "标为已读", app.buttons["从首条未读打开"].exists { snapshot("live-unread-menu") }
+            item.tap()
+        }
+        XCTAssertTrue(parent.waitForExistence(timeout: 10))
+        app.buttons["recent-toggle"].tap()
+        XCTAssertTrue(unread.waitForExistence(timeout: 5))
+        expectCount("1")
+        unread.tap()
+        XCTAssertFalse(conversationRow("优化离线地图", in: app).exists)
+        snapshot("live-unread")
+        parent.tap()
+        let earliest = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "隧道恢复成功")).firstMatch
+        XCTAssertTrue(earliest.waitForExistence(timeout: 8))
+        XCTAssertTrue(earliest.isHittable)
+        let list = app.collectionViews["chat-history"].firstMatch
+        XCTAssertGreaterThanOrEqual(earliest.frame.minY, list.frame.minY - 1, "The first line must be visible after self-sizing")
+        XCTAssertEqual(previewFixture()["readWrites"] as? Int, 0)
+        snapshot("live-unread-first")
+        app.buttons["滚动到最新消息"].tap()
+        XCTAssertTrue(app.staticTexts["第 16 轮检查通过。"].waitForExistence(timeout: 8))
+        returnToConversationList(in: app)
+        expectCount("1")
+        previewFixture(["readStates": "offline"])
+        let retry = app.buttons["refresh-read-states"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        XCTAssertTrue(parent.exists)
+        XCTAssertFalse(conversationRow("优化离线地图", in: app).exists)
+        expectCount("1")
+        snapshot("live-unread-stale")
+        previewFixture(["readStates": "resume"])
+        if retry.exists { retry.tap() }
+        XCTAssertTrue(retry.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(previewFixture()["readWrites"] as? Int, 0)
+        previewFixture(["readStates": "conflict"])
+        choose("标为已读")
+        XCTAssertTrue(app.alerts["未读标记"].waitForExistence(timeout: 5))
+        XCTAssertEqual(previewFixture()["readWrites"] as? Int, 1)
+        app.alerts.buttons["好"].tap()
+        expectCount("1")
+        choose("标为已读")
+        expectCount("0")
+        XCTAssertTrue(app.staticTexts["没有未读对话"].waitForExistence(timeout: 5))
+        app.buttons["显示全部对话"].tap()
+        choose("标为未读")
+        expectCount("1")
+        XCTAssertEqual(previewFixture()["readWrites"] as? Int, 3)
+        previewFixture(["readStates": "elsewhere"])
+        expectCount("0")
+        XCTAssertEqual(previewFixture()["readWrites"] as? Int, 3)
     }
 
     func testDirectoryFindsAndJumpsToReplyBeyondLoadedHistory() {

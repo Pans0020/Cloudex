@@ -470,7 +470,7 @@ struct ContentView: View {
         .onChange(of: viewModel.isOpeningThread) { _, opening in
             if !opening { fulfillPendingMessageJumpIfPossible() }
         }
-        .onChange(of: viewModel.pendingMessageJump) { _, _ in fulfillPendingMessageJumpIfPossible() }
+        .onChange(of: viewModel.pendingMessageJump, initial: true) { _, _ in fulfillPendingMessageJumpIfPossible() }
         .onReceive(viewModel.$threadNavigationRequest) { request in
             if let request, request.showLatest, request.threadID == expectedThreadID,
                request.threadID == viewModel.selectedThreadID { showLatestChatContent() }
@@ -1175,9 +1175,13 @@ struct ContentView: View {
 
     private func showLatestChatContent() {
         let thread = viewModel.selectedThreadID
+        let generation = viewModel.conversationGeneration
+        viewModel.clearMessageJumpRequest()
         Task {
+            guard viewModel.conversationGeneration == generation, viewModel.pendingMessageJump == nil else { return }
             await viewModel.restoreLatestWindow()
-            guard viewModel.selectedThreadID == thread else { return }
+            guard viewModel.selectedThreadID == thread, viewModel.conversationGeneration == generation,
+                  viewModel.pendingMessageJump == nil else { return }
             latestVisible = true
             messageTextHighlight = nil
             chatListActions.showLatest()
@@ -1190,15 +1194,17 @@ struct ContentView: View {
     }
 
     private func fulfillPendingMessageJumpIfPossible() {
-        guard !viewModel.isOpeningThread,
+        guard isExpectedChatReady, !viewModel.isOpeningThread,
               let request = viewModel.pendingMessageJump,
               request.threadID == viewModel.selectedThreadID else { return }
         guard let rowID = viewModel.displayedRowID(request.messageID, turnID: request.turnID) else {
+            let generation = viewModel.conversationGeneration
             guard loadingJump != request else { return }
             loadingJump = request
             Task {
+                guard viewModel.pendingMessageJump == request, viewModel.conversationGeneration == generation else { return }
                 let loaded = await viewModel.loadMessageFromIndex(messageID: request.messageID, turnID: request.turnID)
-                guard loadingJump == request else { return }
+                guard loadingJump == request, viewModel.conversationGeneration == generation else { return }
                 loadingJump = nil
                 guard viewModel.pendingMessageJump == request else { return }
                 viewModel.clearMessageJumpRequest()
@@ -3913,8 +3919,9 @@ private struct MessageJumpListView: View {
             // parent conversation before starting its explicit positioning.
             DispatchQueue.main.async {
                 let request = selection.request
-                guard request.threadID == viewModel.selectedThreadID, selection.generation == viewModel.conversationGeneration else { return }
-                onSelect(request.messageID, request.turnID, request.query)
+                guard let messageID = request.messageID, request.threadID == viewModel.selectedThreadID,
+                      selection.generation == viewModel.conversationGeneration else { return }
+                onSelect(messageID, request.turnID, request.query)
             }
         }
     }
