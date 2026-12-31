@@ -240,6 +240,78 @@ test("a millisecond spawn receipt cannot put a completed same-second child back 
   assert.equal(await state(), "failed", "a restart in the same second invalidates the cached terminal state");
 });
 
+test("a remote child that restarts between polls in one second gets one shared boundary recheck", async t => {
+  const second = Math.floor(Date.now() / 1000);
+  let now = second * 1000 + 800, peer, reads = 0;
+  const worker = { ...child("between", { type: "idle" }), updatedAt: second };
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    if (method === "thread/list") return { data: params.archived ? [] : [main, worker] };
+    assert.equal(method, "thread/turns/list");
+    return { data: [{ id: "turn-" + (++reads), status: reads === 1 ? "completed" : "failed", completedAt: second }] };
+  });
+  t.after(() => peer?.emit("disconnected"));
+  const state = async () => (await get("/api/projects")).data[0].threads[0].subagents[0].agentStatus;
+  assert.equal(await state(), "completed");
+  now += 199;
+  assert.equal(await state(), "completed");
+  assert.equal(reads, 1);
+  // Another client ran a short turn without sending this phone an active event.
+  now++;
+  assert.deepEqual(await Promise.all([state(), state()]), ["failed", "failed"]);
+  now += 60000;
+  assert.equal(await state(), "failed");
+  assert.equal(reads, 2);
+});
+
+test("an earlier parent failure cannot return after an observed restart and a same-second success", async t => {
+  const second = Math.floor(Date.now() / 1000);
+  const worker = { ...child("retry", { type: "active" }), updatedAt: second };
+  let peer, final = "completed";
+  t.mock.method(CodexClient.prototype, "request", async function(method, params) {
+    peer = this;
+    if (method === "thread/list") return { data: params.archived ? [] : [main, worker] };
+    assert.equal(method, "thread/turns/list");
+    return { data: [{ id: "retry-turn", status: final }] };
+  });
+  t.after(() => peer?.emit("disconnected"));
+  const state = async () => (await get("/api/projects")).data[0].threads[0].subagents[0].agentStatus;
+  const notify = (kind, ms) => peer.emit("notification", { method: "item/completed", params: {
+    threadId: main.id, completedAtMs: second * 1000 + ms,
+    item: { type: "collabAgentToolCall", agentsStates: { retry: { status: kind } } },
+  } });
+  assert.equal(await state(), "active");
+  notify("errored", 100);
+  peer.emit("notification", { method: "turn/started", params: { threadId: worker.id, turn: { id: "retry-turn" } } });
+  assert.equal(await state(), "active");
+  worker.status = { type: "idle" };
+  assert.equal(await state(), "completed");
+  notify("errored", 100);
+  assert.equal(await state(), "completed", "a delayed duplicate is no newer than the child's own result");
+  notify("running", 1050);
+  assert.equal(await state(), "active", "a newer parent start must still surface");
+  worker.updatedAt = second + 1.2;
+  assert.equal(await state(), "completed");
+  notify("running", 1300);
+  assert.equal(await state(), "active", "retain subsecond precision when it is available");
+
+  // A stale failure must not reappear while the restarted turn is persisting.
+  worker.updatedAt = second + 2;
+  worker.status = { type: "active" };
+  notify("errored", 2100);
+  assert.equal(await state(), "active");
+  final = "inProgress";
+  worker.status = { type: "idle" };
+  assert.equal(await state(), "unknown");
+  // Conversely, a delayed active snapshot cannot discard a newer outcome.
+  worker.status = { type: "active" };
+  notify("errored", 3100);
+  assert.equal(await state(), "active");
+  worker.status = { type: "idle" };
+  assert.equal(await state(), "failed");
+});
+
 test("an idle child with an inconclusive last turn is checked again without a timestamp change", async t => {
   let now = Date.now(), peer, reads = 0;
   t.mock.method(Date, "now", () => now);

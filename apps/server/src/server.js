@@ -1478,12 +1478,13 @@ function mergeSubagentActivity(threads) {
       if (!parent || !child || threadRelationship(child).parentThreadId !== parentId) continue;
       const current = { status: threadAgentStatus(child), updatedAt: child._statusFromHistory
         ? child._agentStatusUpdatedAt || child.updatedAt || 0 : Math.max(child._agentStatusUpdatedAt || 0, child.updatedAt || 0) };
-      // App-server rounds thread timestamps to seconds. A spawn receipt
-      // (milliseconds) from that second must not rewind a fast child.
-      const observedStart = !child._statusFromHistory && ["pending", "active"].includes(state.status)
-        && (child.status?.type === "active" || Math.floor(state.updatedAt) <= current.updatedAt
-          && ["completed", "failed", "interrupted", "closed"].includes(current.status));
-      if (observedStart || !supersedesAgentState(state, current) || !supersedesAgentState(state, parent._subagentStates?.[id])) {
+      // Compare at the peer's precision. A live or terminal child wins a tie,
+      // but an older active snapshot must not discard a newer outcome.
+      const receiptAt = Number.isInteger(current.updatedAt) ? Math.floor(state.updatedAt) : state.updatedAt;
+      const observedChild = !child._statusFromHistory && (
+        child.status?.type === "active" && ["pending", "active"].includes(state.status)
+        || receiptAt === current.updatedAt && !["unknown", "pending"].includes(current.status));
+      if (observedChild || !supersedesAgentState(state, current) || !supersedesAgentState(state, parent._subagentStates?.[id])) {
         states.delete(id);
         continue;
       }
@@ -1594,14 +1595,18 @@ async function listCodexThreads(archived, fresh) {
       const summary = needsLifecycle[next++];
       const thread = merged.get(summary.id);
       const revision = `${thread.updatedAt || 0}:${thread.status?.type || ""}`;
+      const now = Date.now();
       let cached = apiAgentStatusCache.get(thread.id);
-      if (!cached || cached.revision !== revision || Date.now() >= cached.retryAt) {
+      if (!cached || cached.revision !== revision || now >= cached.retryAt) {
         cached = { revision, retryAt: Infinity };
         cached.reading = client.request("thread/turns/list", { threadId: thread.id, limit: 1, sortDirection: "desc", itemsView: "notLoaded" })
           .then(result => {
             const status = threadAgentStatus({ turns: result.data || [] });
             // The idle notification can precede persistence of the final turn.
             if (status === "unknown") cached.retryAt = Date.now() + (result.data?.length ? 1000 : 5000);
+            // A complete restart can fit between two idle snapshots in this
+            // second. Recheck once after it ends, even if this RPC ran long.
+            else if (thread.updatedAt === Math.floor(now / 1000)) cached.retryAt = (thread.updatedAt + 1) * 1000;
             return status;
           })
           .catch(() => { cached.retryAt = Date.now() + 30_000; return "unknown"; });
