@@ -445,7 +445,9 @@ final class AppViewModel: ObservableObject {
     private enum HistoryNotice { case directory, history }
     private var pendingHistoryNotice: HistoryNotice?
     private var terminalReloadTask: Task<Void, Never>?
-    private var lastTerminalTurnID: String?
+    // Several turns can finish while the latest page still shows the first running.
+    // Forget these IDs whenever we leave or reset this conversation.
+    private var finishedTurnIDs = Set<String>()
     // Older controllers omit the turn ID. A nil entry covers the entire thread.
     private var removedTurnsByItem: [String: Set<String?>] = [:]
     private var historyGeneration = 0
@@ -685,7 +687,7 @@ final class AppViewModel: ObservableObject {
     var active: Bool {
         if liveRunning { return true }
         let latest = searchReturnDetail ?? detail
-        if let lastTerminalTurnID, latest?.turns.last?.id == lastTerminalTurnID { return false }
+        if let id = latest?.turns.last?.id, finishedTurnIDs.contains(id) { return false }
         return latest?.thread.isActive == true
     }
     var awaitingAction: Bool {
@@ -769,12 +771,12 @@ final class AppViewModel: ObservableObject {
         guard active, let selectedThreadID else { return nil }
         if liveRunning, let current = activeTurnNotificationKeys[selectedThreadID] { return current }
         if let turn = (searchReturnDetail ?? detail)?.turns.last,
-           turn.id != lastTerminalTurnID, isTurnInProgress(turn) { return turn.id }
+           !finishedTurnIDs.contains(turn.id), isTurnInProgress(turn) { return turn.id }
         return nil
     }
 
     private func recordRunningTurn(_ id: String?, for threadID: String) {
-        guard let id, !id.isEmpty, id != lastTerminalTurnID, selectedThreadID == threadID else { return }
+        guard let id, !id.isEmpty, !finishedTurnIDs.contains(id), selectedThreadID == threadID else { return }
         if activeTurnNotificationKeys[threadID] != id {
             // The new turn may finish before the old terminal timer wakes.
             terminalReloadTask?.cancel()
@@ -787,17 +789,19 @@ final class AppViewModel: ObservableObject {
 
     private func reconcileExecution(with page: ThreadDetail, threadID: String) {
         let last = page.turns.last
+        let alreadyFinished = last.map { finishedTurnIDs.contains($0.id) } ?? false
         if let current = activeTurnNotificationKeys[threadID], last?.id != current,
-           !page.turns.contains(where: { $0.id == current }),
-           !page.thread.isActive {
+           !page.turns.contains(where: { $0.id == current }) {
             // The controller can acknowledge a turn before Desktop persists it.
-            // Ignore that older snapshot until the first item or a terminal event.
-            if pendingOutgoing?.sourceTurnID == current || liveMessages.contains(where: { $0.sourceTurnID == current }) { return }
+            // The previous turn may still be marked active in the directory.
+            if alreadyFinished { return }
+            if !page.thread.isActive,
+               pendingOutgoing?.sourceTurnID == current || liveMessages.contains(where: { $0.sourceTurnID == current }) { return }
         }
-        if page.thread.isActive, let last, isTurnInProgress(last), last.id != lastTerminalTurnID {
+        let running = page.thread.isActive && !alreadyFinished
+        if running, let last, isTurnInProgress(last) {
             recordRunningTurn(last.id, for: threadID)
         } else {
-            let running = page.thread.isActive && (lastTerminalTurnID == nil || lastTerminalTurnID != last?.id)
             if liveRunning != running { liveRunning = running }
             if !running {
                 activeTurnNotificationKeys.removeValue(forKey: threadID)
@@ -1797,7 +1801,7 @@ final class AppViewModel: ObservableObject {
 
     private func clearLiveMessages(keepingRemovals: Bool = false) {
         activeTurnNotificationKeys.removeAll()
-        lastTerminalTurnID = nil
+        finishedTurnIDs.removeAll()
         if !keepingRemovals { removedTurnsByItem.removeAll() }
         liveUsage = nil
         nextLiveRefresh = .now
@@ -3532,8 +3536,9 @@ final class AppViewModel: ObservableObject {
         outbox.queueSteerDraft()
         precondition(!outbox.draft.isEmpty && outbox.localError != nil, "Queue before thread creation must keep draft and explain")
         func page(_ text: String, revision: Int = 1, state: String = "completed", turnID: String = "t1",
-                  syncRevision: String? = nil) -> ThreadDetail {
+                  syncRevision: String? = nil, active: Bool = false) -> ThreadDetail {
             var threadFields: [String: Any] = ["id": "cache-test", "name": "缓存回归", "updatedAt": revision]
+            if active { threadFields["status"] = ["type": "active"] }
             if let syncRevision { threadFields["syncRevision"] = syncRevision }
             let object: [String: Any] = [
                 "thread": threadFields,
@@ -3906,13 +3911,17 @@ final class AppViewModel: ObservableObject {
         precondition(cold.uiPageReads == 2 && cold.selectedThread?.syncRevision == "updated",
                      "An in-flight read must not schedule two follow-ups for one change")
 
+        func signal(_ method: String, _ id: String) {
+            let data = try! JSONSerialization.data(withJSONObject: ["method": method, "params": ["turn": ["id": id]]])
+            cold.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: data), expectedThreadID: old.thread.id)
+        }
+
         // The previous turn's terminal retry must never swallow the next turn.
         cold.uiPageReads = 0
         cold.uiPageDelay = .zero
-        cold.lastTerminalTurnID = "t2"
-        cold.reloadAfterTerminalEvent(old.thread.id)
+        signal("turn/completed", "t2")
         await Task.yield()
-        cold.recordRunningTurn("t3", for: old.thread.id)
+        signal("turn/started", "t3")
         cold.uiCachePage = page("新一轮已写入", revision: 10, turnID: "t3", syncRevision: "new-turn")
         cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
         await cold.eventReloadTask?.value
@@ -3921,8 +3930,7 @@ final class AppViewModel: ObservableObject {
 
         cold.uiPageReads = 0
         cold.nextEventRead = nil
-        cold.lastTerminalTurnID = "t3"
-        cold.reloadAfterTerminalEvent(old.thread.id)
+        signal("turn/completed", "t3")
         cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
         await cold.eventReloadTask?.value
         await cold.terminalReloadTask?.value
@@ -3932,8 +3940,7 @@ final class AppViewModel: ObservableObject {
         cold.nextEventRead = nil
         cold.uiPageDelay = .milliseconds(200)
         cold.uiCachePage = page("新一轮已完成", revision: 11, turnID: "t4", syncRevision: "confirmed")
-        cold.lastTerminalTurnID = "t4"
-        cold.reloadAfterTerminalEvent(old.thread.id)
+        signal("turn/completed", "t4")
         cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
         await cold.eventReloadTask?.value
         await cold.terminalReloadTask?.value
@@ -3945,12 +3952,47 @@ final class AppViewModel: ObservableObject {
         let beforeCompletion = Task { await cold.loadThread(old.thread.id, force: true) }
         while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
         cold.uiCachePage = page("结束后补读", revision: 12, turnID: "t5", syncRevision: "after-completion")
-        cold.lastTerminalTurnID = "t5"
-        cold.reloadAfterTerminalEvent(old.thread.id)
+        signal("turn/completed", "t5")
         await beforeCompletion.value
         await cold.terminalReloadTask?.value
         precondition(cold.uiPageReads == 2 && cold.selectedThread?.syncRevision == "after-completion",
                      "A snapshot requested before completion still needs a follow-up")
+
+        // A terminal read can also be servicing a pending history notice.
+        cold.uiPageReads = 0
+        cold.uiCachePage = page("上一轮最终正文", revision: 13, turnID: "t6", syncRevision: "final-six")
+        cold.nextEventRead = .now.advanced(by: .milliseconds(160))
+        signal("turn/started", "t6")
+        signal("turn/completed", "t6")
+        let saving = cold.terminalReloadTask
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        signal("turn/started", "t7")
+        await saving?.value
+        await cold.eventReloadTask?.value
+        precondition(cold.uiPageReads == 1 && cold.selectedThread?.syncRevision == "final-six" &&
+                     cold.active && cold.currentTurnID == "t7",
+                     "Starting the next turn must not discard an in-flight final page or lose the new running state")
+
+        cold.reconcileExecution(with: cold.uiCachePage!, threadID: old.thread.id)
+        precondition(cold.currentTurnID == "t7", "A repeated terminal page cleared the next turn before its first item")
+
+        // The server can finish two turns before the first has reached disk.
+        let busy = page("仍显示上一轮", revision: 14, state: "inProgress", turnID: "t7", syncRevision: "busy", active: true)
+        cold.acceptThreadPage(busy, threadID: old.thread.id)
+        cold.uiPageReads = 0
+        cold.uiPageDelay = .zero
+        cold.uiCachePage = page("连续完成", revision: 15, turnID: "t8", syncRevision: "final-eight")
+        signal("turn/completed", "t7")
+        signal("turn/started", "t8")
+        signal("turn/completed", "t8")
+        await cold.terminalReloadTask?.value
+        signal("turn/started", "t7")
+        let lateItem = Data(#"{"method":"item/started","params":{"turnId":"t7","item":{"id":"late","type":"agentMessage"}}}"#.utf8)
+        cold.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: lateItem), expectedThreadID: old.thread.id)
+        precondition(cold.uiPageReads == 1 && cold.selectedThread?.syncRevision == "final-eight" &&
+                     !cold.active && cold.currentTurnID == nil,
+                     "A stale running page or late turn start must not revive a finished turn")
 
         cold.uiPageDelay = .milliseconds(150)
         let staleRead = Task { await cold.loadThread(old.thread.id, force: true) }
@@ -5283,7 +5325,9 @@ final class AppViewModel: ObservableObject {
         defer { finishDetailRead(requestID, threadID: threadID) }
         do {
             let result = try await read.value
-            guard !Task.isCancelled, detailRequestInFlight == requestID, selectedThreadID == threadID, generation == detailLoadGeneration,
+            // Multiple signals can share this read. Cancelling a retry timer
+            // must not discard the page that also consumed a history notice.
+            guard !read.isCancelled, detailRequestInFlight == requestID, selectedThreadID == threadID, generation == detailLoadGeneration,
                   connection == connectionGeneration else { return }
             let wasActive = active
             acceptThreadPage(result, threadID: threadID, updateExecutionState: threadEventRevision == eventRevision)
@@ -7722,8 +7766,11 @@ final class AppViewModel: ObservableObject {
             return
         }
         if terminal, let incomingTurn, let current = currentTurnID, incomingTurn != current { return }
-        if let incomingTurn, incomingTurn == lastTerminalTurnID,
-           terminal || method == "turn/started" || method.hasSuffix("/delta") { return }
+        // Delayed final items and corrections still belong in the transcript.
+        // A delayed start or partial update must not resurrect their turn.
+        if let incomingTurn, finishedTurnIDs.contains(incomingTurn),
+           terminal || method == "turn/started" || method == "item/started" || method.hasSuffix("/delta") ||
+           method == "item/reasoning/summaryTextDelta" || method == "item/mcpToolCall/progress" { return }
         if method == "item/removed" {
             // The server sends a synthetic image notice for legacy clients,
             // followed by the source removal. Only the latter can hide text.
@@ -7797,10 +7844,6 @@ final class AppViewModel: ObservableObject {
             return
         }
         if !threadStreamReplaying { threadEventRevision += 1 }
-        if terminal {
-            lastTerminalTurnID = incomingTurn ?? currentTurnID
-            activeTurnNotificationKeys.removeValue(forKey: expectedThreadID)
-        }
 
         if ["item/started", "item/completed", "item/updated"].contains(method),
            let item = params["item"] as? [String: Any], let raw = item["attachments"],
@@ -7892,6 +7935,9 @@ final class AppViewModel: ObservableObject {
         } else if method.lowercased().contains("compact") || method.lowercased().contains("compress") {
             recordLiveCompaction(turnID: liveTurnID(from: params, threadID: expectedThreadID))
         } else if terminal {
+            let turnID = incomingTurn ?? currentTurnID
+            if let turnID { finishedTurnIDs.insert(turnID) }
+            activeTurnNotificationKeys.removeValue(forKey: expectedThreadID)
             liveRunning = false
             let turn = params["turn"] as? [String: Any]
             let result = method == "turn/completed" ? turn?["status"] as? String : String(method.dropFirst("turn/".count))
@@ -7907,7 +7953,7 @@ final class AppViewModel: ObservableObject {
                 localError = nil
                 notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: true)
             }
-            reloadAfterTerminalEvent(expectedThreadID)
+            reloadAfterTerminalEvent(expectedThreadID, turnID: turnID)
         }
     }
 
@@ -7991,7 +8037,8 @@ final class AppViewModel: ObservableObject {
         let openGeneration = threadOpenGeneration
         let connection = connectionGeneration
         let now = ContinuousClock.now
-        let batch = max(Duration.milliseconds(20), now.duration(to: nextEventRead ?? now))
+        // Coalesce near-simultaneous notices, then limit sustained bursts to ten reads per second.
+        let batch = max(Duration.milliseconds(2), now.duration(to: nextEventRead ?? now))
         eventReloadTask = Task { [weak self] in
             try? await Task.sleep(for: batch)
             guard let self, !Task.isCancelled, self.selectedThreadID == threadID,
@@ -8005,12 +8052,11 @@ final class AppViewModel: ObservableObject {
 
     // Terminal persistence can lag by seconds. Its backoff must never hold
     // the regular event stream or swallow a write from the following turn.
-    private func reloadAfterTerminalEvent(_ threadID: String) {
+    private func reloadAfterTerminalEvent(_ threadID: String, turnID terminalTurnID: String?) {
         checkpointConversation()
         terminalReloadTask?.cancel()
         let openGeneration = threadOpenGeneration
         let connection = connectionGeneration
-        let terminalTurnID = lastTerminalTurnID
         let previousRead = detailLoadGeneration
         terminalReloadTask = Task { [weak self] in
             guard let self else { return }
