@@ -4639,11 +4639,18 @@ final class AppViewModel: ObservableObject {
         status = cloudexLocalized("未连接")
     }
 
+    // The standalone iPhone build has no shared container or embedded extensions.
+    #if CLOUDEX_STANDALONE
+    private static let includesExtensions = false
+    #else
+    private static let includesExtensions = true
+    #endif
+
     private func selectProfile(_ profile: ServerProfile?) {
         resetProfileSession()
         bindProfile(profile)
         resetConversationControls()
-        if !isReadOnlyViewer && !Self.usingLocalFixtures {
+        if Self.includesExtensions && !isReadOnlyViewer && !Self.usingLocalFixtures {
             widgetLinks.clear()
             UserDefaults(suiteName: CloudexShared.groupID)?.removeObject(forKey: "currentTask")
             WidgetCenter.shared.reloadTimelines(ofKind: "CloudexCurrentTask")
@@ -4743,7 +4750,7 @@ final class AppViewModel: ObservableObject {
         #if DEBUG
         if Self.usingLocalFixtures { return fixtureInboxURL }
         #endif
-        return CloudexShared.inboxURL
+        return Self.includesExtensions ? CloudexShared.inboxURL : nil
     }
 
     func loadSharedInbox() {
@@ -7385,7 +7392,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func scheduleTaskSnapshot() {
-        guard taskSyncTime != nil, !taskSnapshotScheduled, !isReadOnlyViewer, !Self.usingLocalFixtures else { return }
+        guard Self.includesExtensions, taskSyncTime != nil, !taskSnapshotScheduled, !isReadOnlyViewer, !Self.usingLocalFixtures else { return }
         taskSnapshotScheduled = true
         Task { [weak self] in
             guard let self else { return }
