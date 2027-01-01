@@ -105,7 +105,7 @@ test("the shell launcher delegates to foreground serve without separately bootst
 });
 
 async function request(route, body, expected = 200) {
-  const req = Readable.from(body === undefined ? [] : [JSON.stringify(body)]);
+  const req = body instanceof Readable ? body : Readable.from(body === undefined ? [] : [JSON.stringify(body)]);
   req.method = body === undefined ? "GET" : "POST";
   req.headers = { authorization: "Bearer provider-only" };
   const res = {
@@ -352,6 +352,237 @@ test("a new ownership conflict retires only the affected phone stream and discar
   imported = false;
   assert.deepEqual((await request("/api/threads")).data.map(t => t.id), ["unrelated"]);
   await request(`/api/threads/${id}/message`, { message: "stale" }, 409);
+});
+
+test("global search drops an earlier match that became ambiguous during another read", async t => {
+  config.providers = ["qwen", "claude"];
+  const rows = ["early-hit", "later-hit"].map(id => ({ id, cwd: "/fixture" }));
+  const paused = Promise.withResolvers(), release = Promise.withResolvers();
+  let imported = false;
+  t.mock.method(QwenProvider.prototype, "listThreads", async () => rows);
+  t.mock.method(ClaudeProvider.prototype, "listThreads", async () => imported ? [rows[0]] : []);
+  t.mock.method(QwenProvider.prototype, "readThread", async id => {
+    if (id === rows[1].id) {
+      paused.resolve();
+      await release.promise;
+    }
+    return { thread: { id, cwd: "/fixture" }, turns: [{ id: "t", status: "completed",
+      items: [{ type: "agentMessage", id: "reply", text: "word in " + id }] }] };
+  });
+  const result = request("/api/search/messages?q=word");
+  await paused.promise;
+  await new Promise(setImmediate);
+  imported = true;
+  await request("/api/threads");
+  release.resolve();
+  assert.deepEqual((await result).data.map(item => item.threadId), ["later-hit"]);
+});
+
+test("a newly imported owner invalidates a directory that is still being compressed", async t => {
+  config.providers = ["qwen", "claude"];
+  const row = { id: "compressed-import", cwd: "/fixture", preview: "private".repeat(800) };
+  let imported = false;
+  t.mock.method(QwenProvider.prototype, "listThreads", async () => [row]);
+  t.mock.method(ClaudeProvider.prototype, "listThreads", async () => imported ? [row] : []);
+  const req = { method: "GET", headers: { authorization: "Bearer provider-only", "accept-encoding": "gzip" } };
+  const done = Promise.withResolvers();
+  const res = { req, writeHead(status) { this.status = status; }, end(payload) { done.resolve(payload); } };
+  await handle(req, res, new URL("http://localhost/api/threads"));
+  assert.equal(res.status, undefined, "compression should still be in flight");
+  imported = true;
+  assert.deepEqual((await request("/api/threads")).data, []);
+  const result = await done.promise;
+  assert.equal(res.status, 409);
+  assert.equal(JSON.parse(result).data, undefined);
+});
+
+test("a newly created conversation that collides with another provider cannot be opened or sent twice", async t => {
+  config.providers = ["qwen", "claude"];
+  const row = { id: "created-over-import", cwd: "/fixture" };
+  t.mock.method(QwenProvider.prototype, "listThreads", async () => [row]);
+  t.mock.method(ClaudeProvider.prototype, "listThreads", async () => []);
+  const create = t.mock.method(ClaudeProvider.prototype, "startThread", async () => ({ thread: row }));
+  await request("/api/threads");
+  const data = { provider: "claude", prompt: "once", clientUserMessageId: "creation-with-collision" };
+  for (let i = 0; i < 2; i++) {
+    const reply = await request("/api/threads", data, 409);
+    assert.equal(reply.sendUnconfirmed, true);
+    assert.equal(reply.thread, undefined);
+  }
+  assert.equal(create.mock.callCount(), 1);
+});
+
+test("an import during the archive read cannot pause or archive a local conversation", async t => {
+  config.providers = ["qwen", "claude"];
+  const row = { id: "archive-conflict", cwd: "/fixture" };
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let imported = false;
+  t.mock.method(QwenProvider.prototype, "listThreads", async () => [row]);
+  t.mock.method(ClaudeProvider.prototype, "listThreads", async () => imported ? [row] : []);
+  t.mock.method(QwenProvider.prototype, "readThread", async () => {
+    started.resolve();
+    await release.promise;
+    return { thread: row };
+  });
+  const archive = t.mock.method(QwenProvider.prototype, "archiveThread", async () => ({}));
+  await request("/api/threads");
+  const pending = request("/api/threads/archive-conflict/archive", {}, 409);
+  await started.promise;
+  imported = true;
+  await request("/api/threads");
+  release.resolve();
+  await pending;
+  assert.equal(archive.mock.callCount(), 0);
+  await request("/api/threads/archive-conflict/queue", undefined, 409);
+});
+
+// Discover a second owner on demand without opening a socket or touching the user's CLI.
+async function mixedDirectory(t, rows, rpc) {
+  config.providers = ["codex", "claude"];
+  let peer, imported;
+  t.mock.method(CodexClient.prototype, "ensureConnected", async () => {});
+  t.mock.method(CodexClient.prototype, "request", async function(method, params, check) {
+    peer = this;
+    if (method === "thread/list" && !params.includedThreadIds) return { data: params.archived ? [] : rows };
+    if (method === "thread/unsubscribe") return {};
+    return rpc(method, params, check);
+  });
+  t.mock.method(ClaudeProvider.prototype, "listThreads", async ({ archived }) =>
+    imported?.archived === archived ? [{ id: imported.id, cwd: "/fixture" }] : []);
+  await request("/api/threads");
+  peer.socket = { closed: false };
+  t.after(() => { peer.socket = null; peer.emit("disconnected"); });
+  return { peer, async conflict(id, archived = false) {
+    imported = { id, archived };
+    await request("/api/threads?archived=" + archived);
+  } };
+}
+
+for (const [index, step] of ["read-state", "thread/readState/update", "thread/resume", "turn/start", "queue"].entries()) {
+  test(`an import before dispatch blocks ${step} without a write`, { timeout: 3000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const id = "0195ff83-9555-7882-b490-824c7db650" + (10 + index);
+    const row = { id, cwd: "/fixture", status: { type: "idle" } };
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const sent = [];
+    const { conflict } = await mixedDirectory(t, [row], async (method, params, check) => {
+      if (method === step || (step === "read-state" && method === "thread/list")
+          || (step === "queue" && method === "thread/read")) {
+        started.resolve();
+        await release.promise;
+      }
+      check?.();
+      if (method === "thread/list") return { data: [row], readStates: { [id]: { revision: "r1", firstUnread: null } } };
+      if (method === "thread/read") return { thread: row };
+      if (method !== "thread/resume" || step === method) sent.push(method);
+      if (method === "thread/resume") return { thread: row };
+      if (method === "thread/readState/update") return { readState: { revision: "r2", firstUnread: null } };
+      return { turn: { id: "t", status: "completed" } };
+    });
+    const action = step === "thread/readState/update" ? "read-state"
+      : step === "read-state" || step === "queue" ? step : "message";
+    const payload = action === "read-state" ? { operation: "read", expectedRevision: "r1" }
+      : action === "queue" ? { action: "pause" } : { message: "never send" };
+    const pending = request(`/api/threads/${id}/${action}`, payload, 409);
+    await started.promise;
+    await conflict(id);
+    release.resolve();
+    await pending;
+    assert.deepEqual(sent, []);
+    await request(`/api/threads/${id}/queue`, undefined, 409);
+  });
+}
+
+test("a late import after dispatch hides the reply and cannot release the message ID", async t => {
+  const row = { id: "import-after-send", cwd: "/fixture" };
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let writes = 0;
+  const { peer, conflict } = await mixedDirectory(t, [row], async method => {
+    if (method === "thread/read" || method === "thread/resume") return { thread: row };
+    assert.equal(method, "turn/start");
+    writes++;
+    started.resolve();
+    await release.promise;
+    return { turn: { id: "hidden-receipt", status: "completed" } };
+  });
+  const route = "/api/threads/" + row.id + "/message";
+  const data = { message: "send once", clientUserMessageId: "once-after-import" };
+  const pending = request(route, data, 409);
+  await started.promise;
+  await conflict(row.id);
+  release.resolve();
+  const result = await pending;
+  assert.equal(result.sendUnconfirmed, true);
+  assert.doesNotMatch(JSON.stringify(result), /hidden-receipt/);
+  peer.emit("notification", { method: "account/updated", params: {} });
+  assert.equal((await request(route, data, 409)).sendUnconfirmed, true);
+  assert.equal(writes, 1);
+});
+
+async function mobileEvents(t) {
+  const stream = new PassThrough();
+  stream.writeHead = () => {};
+  const events = [];
+  stream.on("data", chunk => {
+    const match = chunk.toString().match(/event: (.+)\ndata: (.+)\n/);
+    if (match) events.push([match[1], JSON.parse(match[2])]);
+  });
+  t.after(() => stream.emit("close"));
+  await handle({ method: "GET", headers: { authorization: "Bearer provider-only" } }, stream,
+    new URL("http://localhost/api/events?view=mobile"));
+  return events;
+}
+
+test("an archived import hides only the conflicting subtree and withdraws its phone prompts", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const row = (id, parentThreadId) => ({ id, parentThreadId, cwd: "/fixture", status: { type: "active" } });
+  const parent = row("parent");
+  const { peer, conflict } = await mixedDirectory(t, [parent, row("worker", "parent"), row("nested", "worker"),
+    row("hidden", "nested"), row("safe", "worker")], async method => {
+    assert.equal(method, "thread/read");
+    return { thread: { ...parent, turns: [] } };
+  });
+  const replies = [];
+  peer.socket.send = value => replies.push(JSON.parse(value));
+  const events = await mobileEvents(t);
+  const prompt = (id, threadId, method = "tool/requestUserInput") =>
+    peer.onMessage(JSON.stringify({ id, method, params: { threadId, questions: [], command: "fixture" } }));
+  prompt(801, "nested");
+  prompt(802, "nested", "item/commandExecution/requestApproval");
+  prompt(803, "safe");
+  const [input, safe] = (await request("/api/inputs")).data;
+  const [approval] = (await request("/api/approvals")).data;
+  const upload = Readable.from((async function* () {
+    yield '{"answers":{},';
+    await conflict("nested", true);
+    yield `"requestKey":"${input.requestKey}"}`;
+  })());
+  await request("/api/inputs/801/respond", upload, 409);
+  const { thread } = await request("/api/threads/parent");
+  assert.deepEqual(thread.subagents[0].subagents.map(child => child.id), ["safe"]);
+  for (const [kind, pending] of [["input", input], ["approval", approval]]) {
+    const withdrawn = events.filter(([name]) => name === kind + "/resolved");
+    assert.deepEqual(withdrawn, [[kind + "/resolved", { id: pending.id, requestKey: pending.requestKey }]]);
+    await request(`/api/${kind}s/${pending.id}/respond`, {
+      requestKey: pending.requestKey, answers: {}, decision: "accept",
+    }, 409);
+    assert.ok(peer.pendingServerRequests.has(pending.id), "the desktop can still answer");
+  }
+  assert.deepEqual(replies, []);
+  events.length = 0;
+  prompt(804, "nested");
+  prompt(805, "nested", "item/commandExecution/requestApproval");
+  assert.deepEqual((await request("/api/inputs")).data, [safe]);
+  assert.deepEqual((await request("/api/approvals")).data, []);
+  const health = await request("/api/health");
+  assert.equal(health.pendingApprovalCount, 0);
+  assert.equal(health.pendingInputCount, 1);
+  const replay = await mobileEvents(t);
+  assert.deepEqual(replay.filter(([name]) => name.endsWith("/requested")), [["input/requested", safe]]);
+  peer.onMessage(JSON.stringify({ method: "serverRequest/resolved", params: { requestId: 802, threadId: "nested" } }));
+  assert.deepEqual(events, []);
+  await request("/api/inputs/803/respond", { requestKey: safe.requestKey, answers: {} });
+  assert.deepEqual(replies, [{ id: 803, result: { answers: {} } }]);
 });
 
 test("Qwen and Claude guard creation and continuation, including accepted, rejected and uncertain writes", async t => {

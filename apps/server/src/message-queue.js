@@ -16,9 +16,10 @@ export class MessageQueue {
   static retainReceipt(error, turnId) {
     if (typeof turnId === "string" && turnId.trim() && turnId.length <= 200) lateReceipts.set(error, turnId);
   }
-  constructor({ file, send, inspect, changed = () => {}, scope = () => undefined }) {
+  constructor({ file, send, inspect, changed = () => {}, scope = () => undefined, checkDestination = () => {} }) {
     this.file = file; this.send = send; this.inspect = inspect; this.changed = changed;
     this.scope = scope;
+    this.checkDestination = checkDestination;
     this.state = { threads: {} }; this.serial = Promise.resolve(); this.workers = new Map();
     this.loaded = null;
   }
@@ -89,9 +90,12 @@ export class MessageQueue {
     if (scope !== this.scope()) throw fail(directoryChanged);
     const snapshot = await this.mutate(threadId, thread => {
       if (scope !== this.scope()) throw fail(directoryChanged);
+      // Ownership may have changed while another queue write held the journal.
+      this.checkDestination(threadId);
       change(thread);
     });
     if (scope !== this.scope()) throw fail(directoryChanged);
+    this.checkDestination(threadId);
     this.kick(threadId);
     return snapshot;
   }
@@ -199,10 +203,10 @@ export class MessageQueue {
       await this.mutate(threadId, current => {
         const item = current.items.find(item => item.id === claimed.id);
         if (current.scope !== scope) return false;
-        if (item?.status === "unconfirmed" && lateReceipts.has(error)) {
+        if (["dispatching", "unconfirmed"].includes(item?.status) && lateReceipts.has(error)) {
           item.turnId = lateReceipts.get(error);
           item.privateTurnId = true;
-          return;
+          if (item.status === "unconfirmed") return;
         }
         if (item?.status !== "dispatching") return false;
         // Transport errors can happen after Codex accepted the turn. Never retry them automatically.

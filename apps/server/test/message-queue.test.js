@@ -251,6 +251,24 @@ test("old requests cannot mutate a queue even when a directory changes inside th
   assert.equal(f.calls.length, 0);
 });
 
+test("a conflict during the serial wait blocks only the affected queue", async t => {
+  let conflict;
+  const f = await fixture(t, null, { checkDestination(id) {
+    if (id === conflict) throw Object.assign(new Error("Ambiguous destination"), { status: 409 });
+  } });
+  await f.queue.load();
+  const gate = Promise.withResolvers();
+  f.queue.serial = gate.promise;
+  const pending = f.queue.add("a", queued);
+  const other = f.queue.add("b", queued);
+  await Promise.resolve();
+  conflict = "a";
+  gate.resolve();
+  await assert.rejects(pending, { status: 409 });
+  assert.deepEqual((await f.queue.list("a")).items, []);
+  assert.equal((await other).items[0].id, queued.id);
+});
+
 test("switching during inspection or after claiming prevents dispatch", async t => {
   let scope = "A";
   const started = Promise.withResolvers(), inspection = Promise.withResolvers();
@@ -348,6 +366,25 @@ test("an explicitly uncertain send outranks a 409 writer conflict", async t => {
   await f.queue.tick();
   assert.equal((await f.queue.list("a")).items[0].status, "unconfirmed");
   await assert.rejects(f.queue.update("a", { action: "resume" }), /核对/);
+});
+
+test("a queued receipt after a provider conflict stays private even in the same directory", async t => {
+  const f = await fixture(t, () => {
+    const error = Object.assign(new Error("Ambiguous destination"), { status: 409, sendUnconfirmed: true });
+    MessageQueue.retainReceipt(error, "accepted-once");
+    throw error;
+  });
+  f.idle();
+  await f.queue.add("a", queued);
+  await f.queue.kick("a");
+  const stored = JSON.parse(await fs.readFile(f.options.file, "utf8")).threads.a.items[0];
+  assert.equal(stored.status, "unconfirmed");
+  assert.equal(stored.turnId, "accepted-once");
+  const restarted = new MessageQueue(f.options);
+  await restarted.tick();
+  assert.equal((await restarted.list("a")).items[0].turnId, null);
+  await assert.rejects(restarted.update("a", { action: "resume" }), /核对/);
+  assert.equal(f.calls.length, 1);
 });
 
 test("private turn receipts survive restart but never reach snapshots, errors or a rebound queue", async t => {

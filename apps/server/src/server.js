@@ -66,6 +66,7 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const messageQueue = new MessageQueue({
   file: path.join(config.stateDir, "message-queue.json"),
   scope: directoryScope,
+  checkDestination: assertUniqueProvider,
   send: (threadId, data, scope) => sendThreadMessage(threadId, data, scope, true),
   inspect: async (threadId, turnId) => ({
     ...await readThreadDetail(threadId, { messagesOnly: true, limit: 1, around: turnId }),
@@ -103,7 +104,10 @@ function checkDirectoryScope(scope, sendUnconfirmed = false) {
 }
 
 async function scopedWrite(method, params, scope) {
-  const check = () => checkDirectoryScope(scope);
+  const check = () => {
+    checkDirectoryScope(scope);
+    assertUniqueProvider(params.threadId);
+  };
   check();
   const reply = await client.request(method, params, check);
   try { checkDirectoryScope(scope, true); }
@@ -289,6 +293,7 @@ function usesWindowsCliFallback() {
 
 const cliProviders = { qwen: qwenProvider, claude: claudeProvider };
 const threadProviders = new Map();
+let providerConflictRevision = 0;
 
 function hasCodexProvider() {
   return config.providers.includes("codex");
@@ -299,10 +304,15 @@ function supportsThreadMethod(method) {
 }
 
 async function requestThreadMethod(method, params, revision) {
+  const check = () => {
+    if (accountRevision !== revision) throw Object.assign(new Error("Account changed"), { status: 409 });
+    assertUniqueProvider(params.threadId);
+  };
+  check();
   try {
-    return await client.request(method, params, () => {
-      if (accountRevision !== revision) throw Object.assign(new Error("Account changed"), { status: 409 });
-    });
+    const result = await client.request(method, params, check);
+    assertUniqueProvider(params.threadId, method !== "thread/goal/get");
+    return result;
   } catch (error) {
     if (error.error?.code === -32601 && revision === accountRevision) {
       unsupportedThreadMethods.add(method);
@@ -318,17 +328,34 @@ function rememberProvider(threadId, provider) {
   if (previous === undefined) threadProviders.set(threadId, provider);
   else if (previous !== null && previous !== provider) {
     threadProviders.set(threadId, null);
+    providerConflictRevision++;
     eventHistory.delete(threadId);
     for (const stream of subscribers.get(threadId) || []) stream.cloudexExpire();
+    // Withdraw the phone UI without answering or discarding the upstream request.
+    for (const [kind, pending] of [["input", pendingInputs], ["approval", pendingApprovals]]) {
+      for (const [id, entry] of pending) {
+        const request = entry[kind];
+        if (request.threadId === threadId) broadcastGlobal(kind + "/resolved", { id, requestKey: request.requestKey });
+      }
+    }
     latestProjectSnapshot = null;
     scheduleThreadSync("provider-conflict");
   }
 }
 
-function assertUniqueProvider(threadId) {
-  if (threadProviders.get(threadId) === null) {
-    throw Object.assign(new Error("Thread ID belongs to multiple providers"), { status: 409 });
+function hasProviderConflict(threadId) {
+  return threadProviders.get(threadId) === null;
+}
+
+function assertUniqueProvider(threadId, dispatched = false) {
+  if (hasProviderConflict(threadId)) {
+    throw Object.assign(new Error("Thread ID belongs to multiple providers"), { status: 409,
+      ...(dispatched ? { sendUnconfirmed: true } : {}) });
   }
+}
+
+function visibleRequests(pending, kind) {
+  return [...pending.values()].map(entry => entry[kind]).filter(request => !hasProviderConflict(request.threadId));
 }
 
 async function providerForThread(threadId, verifyLocal = false) {
@@ -414,11 +441,14 @@ function json(res, status, body, { accountBound = false } = {}) {
   if (payload.length >= 2048 && res.req?.method === "GET"
       && encodings.split(",").some(value => /^\s*gzip\s*(?:;\s*q=(?:1(?:\.0+)?|0?\.\d*[1-9]\d*))?\s*$/i.test(value))) {
     // Compression yields to the event loop after the route's last check.
-    // Remote pages and read markers must not outlive the upstream account.
+    // Mixed directories can lose a previously unique owner even on the same account.
     const revision = accountBound || directoryScope() ? accountRevision : null;
+    const owners = providerConflictRevision;
     return gzip(payload, { level: 1 }, (error, compressed) => {
       if (res.destroyed) return;
-      if (revision !== null && revision !== accountRevision) return json(res, 409, { error: "Directory changed" });
+      if (owners !== providerConflictRevision || (revision !== null && revision !== accountRevision)) {
+        return json(res, 409, { error: "Directory changed" });
+      }
       if (!error) headers["content-encoding"] = "gzip";
       res.writeHead(status, headers);
       res.end(error ? payload : compressed);
@@ -515,9 +545,14 @@ async function submitWrite(threadId, clientId, write) {
   if (threadId) assertUniqueProvider(threadId);
   if (key) pendingWrites.add(key);
   let retain = true;
+  let result;
   try {
-    return await write();
+    result = await write();
+    // A collision discovered after dispatch must not release the idempotency key.
+    assertUniqueProvider(threadId, true);
+    return result;
   } catch (error) {
+    if (result) MessageQueue.retainReceipt(error, (result.turn ?? result).id);
     retain = writeResultUnconfirmed(error);
     error.sendUnconfirmed = retain;
     throw error;
@@ -629,6 +664,7 @@ function writeSse(res, event, data, id = null) {
 }
 
 function broadcastGlobal(event, data) {
+  if (hasProviderConflict(data.threadId)) return;
   for (const res of globalSubscribers) {
     if (event !== "notification" || !res.cloudexMobile) writeSse(res, event, data);
   }
@@ -1014,6 +1050,7 @@ client.on("notification", publish);
 client.on("serverRequest", (message) => {
   // The peer can reuse an RPC ID after reconnecting, including for a different method.
   resolveServerRequest(String(message.id));
+  if (message.params?.threadId) rememberProvider(message.params.threadId, "codex");
   if (["item/tool/requestUserInput", "tool/requestUserInput", "mcpServer/elicitation/request"].includes(message.method)) {
     const params = message.params || {};
     const fields = Object.entries(params.requestedSchema?.properties || {}).map(([key, value]) => {
@@ -1456,12 +1493,12 @@ async function listAllThreads(archived = false, { fresh = false } = {}) {
     if (config.providers.length > 1) {
       for (const row of rows) rememberProvider(row.id, row.provider);
       // Keep known conflicts hidden even when a tool is temporarily offline.
-      rows = rows.filter(row => threadProviders.get(row.id) !== null);
+      rows = rows.filter(row => !hasProviderConflict(row.id));
     }
     const threads = threadsWithHierarchy(rows).filter(thread => projectCwdForThread(thread) !== null);
     if (archived) {
       for (const thread of threads) {
-        if (!metadataThreadId.test(thread.id) || (config.providers.length > 1 && threadProviders.get(thread.id) === null)) {
+        if (!metadataThreadId.test(thread.id)) {
           delete thread.archiveScope;
           continue;
         }
@@ -1701,6 +1738,13 @@ function visibleTurns(threadId, turns, sources = forkSources.get(threadId)) {
     !wasRemoved(threadId, turn.id, item.id, item.type, sources)) }));
 }
 
+// An archived import can invalidate a branch before the next live directory refresh.
+function visibleSubagents(children) {
+  if (!children?.length || config.providers.length === 1) return children || [];
+  return children.filter(child => !hasProviderConflict(child.id)).map(child =>
+    child.subagents?.length ? { ...child, subagents: visibleSubagents(child.subagents) } : child);
+}
+
 async function readThreadDetail(threadId, options = {}) {
   const account = historyAccount;
   const checkCurrent = () => {
@@ -1739,7 +1783,7 @@ async function readThreadDetail(threadId, options = {}) {
     remoteForkParents.set(threadId, parent);
     if (removedItems.size || subscribers.has(threadId)) await completeRemoteLineage(parent, checkCurrent);
   }
-  const merged = await mergeApprovalHistory(threadId, turns);
+  const merged = provider === "codex" ? await mergeApprovalHistory(threadId, turns) : turns;
   const known = listedThread(threadId);
   const localHierarchy = known || provider !== "codex" || config.historySource !== "cli-local" ? []
     : threadsWithHierarchy(await listCliThreads({ archived: null, includeSubagents: true }).catch(() => []));
@@ -1779,7 +1823,7 @@ async function readThreadDetail(threadId, options = {}) {
   return {
     thread: { ...thread, ...relationship,
       ...(isSubagent ? { canAcceptDirectInput: false, agentStatus: useKnownAgentStatus ? summary.agentStatus : ownStatus } : {}),
-      subagents: summary?.subagents || [],
+      subagents: visibleSubagents(summary?.subagents),
     },
     turns: page,
     hasMoreBefore,
@@ -1925,8 +1969,9 @@ async function searchConversationMessages(query, res) {
     }
   }));
   options.checkCurrent();
-  // Later disk reads may have overlapped a removal in an earlier match.
-  return results.flat().filter(item => !wasRemoved(item.threadId, item.turnId, item.messageId, undefined, sources.get(item.threadId))).slice(0, 500);
+  // Later reads may have overlapped a removal or import affecting an earlier match.
+  return results.flat().filter(item => !hasProviderConflict(item.threadId)
+    && !wasRemoved(item.threadId, item.turnId, item.messageId, undefined, sources.get(item.threadId))).slice(0, 500);
 }
 
 // Keep revisions opaque even for short, guessable commands. A controller
@@ -2394,7 +2439,7 @@ async function directoryReadStates(revision, { target, visibility = archiveRevis
     ? await listAllThreads(false) : latestThreadHierarchy;
   checkReadStatePeer(revision, visibility);
   const ids = roots.filter(thread => (!target || thread.id === target) && indexedThreadID.test(thread.id)
-    && (thread.provider || config.providers[0]) === "codex" && threadProviders.get(thread.id) !== null
+    && (thread.provider || config.providers[0]) === "codex" && !hasProviderConflict(thread.id)
     && thread.canAcceptDirectInput !== false).map(thread => thread.id);
   if (target && !ids.length) throw Object.assign(new Error("A visible Codex conversation is required"), { status: 403 });
   const data = {};
@@ -2419,6 +2464,7 @@ async function directoryReadStates(revision, { target, visibility = archiveRevis
     }
   }
   checkReadStatePeer(revision, visibility);
+  for (const id of Object.keys(data)) if (hasProviderConflict(id)) delete data[id];
   return data;
 }
 
@@ -2481,6 +2527,7 @@ async function readThreadGoal(threadId, revision) {
 
 function assertCanArchive(threads, queue, revision) {
   if (revision !== accountRevision) throw Object.assign(new Error("Thread identity changed"), { status: 409 });
+  assertUniqueProvider(threads[0].id);
   const ids = new Set(threads.map(thread => thread.id));
   if (threads.some(thread => thread.status?.type === "active" || ["active", "waiting", "pending"].includes(thread.agentStatus)
       || ownedRunningThreads.has(thread.id) || client.getActiveTurn(thread.id))
@@ -2525,6 +2572,10 @@ async function createCodexThread(method, params, clientId, scope) {
   // Both operations automatically subscribe this controller to the new thread.
   rememberProvider(thread.id, "codex");
   client.markThreadSubscribed(thread.id);
+  if (hasProviderConflict(thread.id)) {
+    scheduleThreadUnsubscribe(thread.id);
+    assertUniqueProvider(thread.id, true);
+  }
   return thread;
 }
 
@@ -2538,6 +2589,7 @@ async function startCodexTurn(threadId, input, settings, scope, resume = false) 
   try {
     const checkResume = thread => {
       checkDirectoryScope(scope);
+      assertUniqueProvider(threadId);
       if (owned.archived || archivingThreads.has(threadId)) throw Object.assign(new Error("会话已归档或正在归档"), { status: 409 });
       if (thread !== undefined) assertWritableThread(thread, threadId);
     };
@@ -2736,8 +2788,8 @@ export async function handle(req, res, url) {
       threadUnarchive: hasCodexProvider() && (config.historySource === "cli-local" || supportsThreadMethod("thread/unarchive")),
       cliThreadUnarchive: config.providers.some(name => Object.hasOwn(cliProviders, name)),
       ownedRunningThreadCount: ownedRunningThreads.size,
-      pendingApprovalCount: pendingApprovals.size,
-      pendingInputCount: pendingInputs.size,
+      pendingApprovalCount: visibleRequests(pendingApprovals, "approval").length,
+      pendingInputCount: visibleRequests(pendingInputs, "input").length,
     });
   }
   if (req.method === "GET" && url.pathname === "/api/models") {
@@ -2750,7 +2802,9 @@ export async function handle(req, res, url) {
     // A detached rollout can still answer thread/read. Before disclosing
     // an old journal or letting it resume, verify current list membership.
     if (messageQueue.requiresReview(threadId)) await verifyQueueDestination(threadId, requestScope);
+    else if (req.method === "GET" && queue.items.length && config.providers.length > 1) await providerForThread(threadId);
     checkDirectoryScope(requestScope);
+    assertUniqueProvider(threadId);
     if (req.method === "GET") return json(res, 200, queue);
     if (req.method === "POST") {
       const data = await body(req);
@@ -2808,8 +2862,8 @@ export async function handle(req, res, url) {
     const cleanup = subscribeGlobal(res);
     writeSse(res, "ready", { mode: "api-only", directoryScope: directoryScope() });
     if (latestProjectSnapshot) writeSse(res, "threads/changed", { reason: "replay", ...latestProjectSnapshot });
-    for (const { approval } of pendingApprovals.values()) writeSse(res, "approval/requested", approval);
-    for (const { input } of pendingInputs.values()) writeSse(res, "input/requested", input);
+    for (const approval of visibleRequests(pendingApprovals, "approval")) writeSse(res, "approval/requested", approval);
+    for (const input of visibleRequests(pendingInputs, "input")) writeSse(res, "input/requested", input);
     scheduleThreadSync("client-connected", 0);
     const keepAlive = setInterval(() => res.write(": keep-alive\n\n"), 15000);
     res.on("close", () => { clearInterval(keepAlive); cleanup(); });
@@ -2831,10 +2885,10 @@ export async function handle(req, res, url) {
     return sendFilePreview(res, url.searchParams.get("path"), url.searchParams.get("previewRoot"));
   }
   if (req.method === "GET" && url.pathname === "/api/approvals") {
-    return json(res, 200, { data: [...pendingApprovals.values()].map(({ approval }) => approval) });
+    return json(res, 200, { data: visibleRequests(pendingApprovals, "approval") });
   }
   if (req.method === "GET" && url.pathname === "/api/inputs") {
-    return json(res, 200, { data: [...pendingInputs.values()].map(({ input }) => input) });
+    return json(res, 200, { data: visibleRequests(pendingInputs, "input") });
   }
   const inputMatch = url.pathname.match(/^\/api\/inputs\/([^/]+)\/respond$/);
   if (req.method === "POST" && inputMatch) {
@@ -2843,6 +2897,7 @@ export async function handle(req, res, url) {
     if (!pending) return json(res, 409, { error: "Input request is no longer pending" });
     const { input, rpcId } = pending;
     const response = await body(req);
+    assertUniqueProvider(input.threadId);
     if (pendingInputs.get(id) !== pending || response.requestKey !== input.requestKey) {
       return json(res, 409, { error: "Input request has changed" });
     }
@@ -2883,6 +2938,7 @@ export async function handle(req, res, url) {
     }
     const data = await body(req);
     const decision = String(data.decision || "");
+    assertUniqueProvider(pendingApproval.approval.threadId);
     if (pendingApprovals.get(id) !== pendingApproval || data.requestKey !== pendingApproval.approval.requestKey) {
       return json(res, 409, { error: "Approval request has changed" });
     }
@@ -3046,12 +3102,14 @@ export async function handle(req, res, url) {
         catch (error) {
           checkDirectoryScope(requestScope, true);
           scheduleThreadSync("thread-created", 100);
+          assertUniqueProvider(thread.id, true);
           if (!data.clientUserMessageId) throw error;
           return json(res, 201, { thread, turn: null, sendError: error.message, sendUnconfirmed: error.sendUnconfirmed === true });
         }
       } else scheduleThreadUnsubscribe(thread.id, 2000);
     }
     rememberProvider(thread.id, provider);
+    assertUniqueProvider(thread.id, true);
     scheduleThreadSync("thread-created", 100);
     return json(res, 201, { thread, turn });
   }
@@ -3219,6 +3277,7 @@ export async function handle(req, res, url) {
           sendUnconfirmed = error.sendUnconfirmed === true;
         }
       } else scheduleThreadUnsubscribe(forkedThread.id, 2000);
+      assertUniqueProvider(forkedThread.id, true);
       scheduleThreadSync("thread-forked", 100);
       return json(res, 201, { thread: forkedThread, turn, ...(sendError ? { sendError, sendUnconfirmed } : {}) });
     }
@@ -3294,7 +3353,7 @@ export async function handle(req, res, url) {
         tree = [source, ...flattenThreads([root])];
       } else {
         const { thread } = await cliProviders[provider].readThread(threadId);
-        assertWritableThread(thread);
+        assertWritableThread(thread, threadId);
         if (archiveScope && thread.archiveScope) throw Object.assign(new Error("Thread is already archived"), { status: 409 });
         tree = [thread];
       }
