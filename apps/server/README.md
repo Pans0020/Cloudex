@@ -30,6 +30,7 @@ npm run cli -- stop
 | `qwen-claude` | Qwen Code、Claude Code |
 | `all` | 全部三种 |
 
+- 多种工具的历史同时可见时，子任务只挂在同一工具的父会话下。手机请求使用会话 ID。如果两个工具导入了相同 ID，服务在本次目录范围内隐藏冲突项，关闭该 ID 的订阅，并对相关会话的详情和消息请求返回 409。只有冲突 ID 的单会话订阅会关闭。手机上的相关审批和提问入口也会撤下，电脑端请求保留。若正在压缩 GET 响应时发现新冲突，该次读取可能返回 409，请重新读取。若请求已派发，先核对实际执行结果，避免重复发送。需要访问冲突记录时，可以在只启用相应工具的主机上查看。
 - 使用 `CODEX_BIN`、`QWEN_BIN`、`CLAUDE_BIN` 可覆盖自动检测的命令。Codex 优先使用独立 CLI，再考虑桌面程序导出的路径。
 - Qwen Code 导入 `~/.qwen/projects`，默认使用 `--output-format stream-json --prompt` 和 `-r {sessionId}`。可用 `QWEN_MODELS`、`QWEN_DEFAULT_MODEL`、`QWEN_COMMAND_ARGS`、`QWEN_RESUME_ARGS` 和 `QWEN_APPROVAL_MODE` 覆盖。
 - Claude Code 导入 `~/.claude/projects`，默认使用 `--print --output-format stream-json --verbose` 和 `--resume {sessionId}`。可用 `CLAUDE_MODELS`、`CLAUDE_DEFAULT_MODEL`、`CLAUDE_COMMAND_ARGS` 和 `CLAUDE_RESUME_ARGS` 覆盖。各工具支持的分支、审批、计划与引导功能有差异。
@@ -79,9 +80,13 @@ unset token
 | `POST /threads/:id/fork` | 按回合创建分支。编辑重发使用 `position=before` 保留源会话 |
 | `POST /threads/:id/rename` | 提交 `{"name":"新标题"}`，去掉两端空白后限单行、1 至 200 个 Unicode 标量。成功返回 `threadId` 和 `name` |
 | `POST /threads/:id/archive`、`unarchive` | Codex 归档时可传 `archiveScope` 核对范围，恢复时必传。恢复成功返回 `threadId` 和 `archived: false` |
-| `GET` 或 `POST /threads/:id/queue` | 读取、追加、编辑和控制排队消息。按客户端生成的稳定 ID 核对是否入队 |
+| `GET` 或 `POST /threads/:id/queue` | 读取、追加、编辑和控制排队消息。按客户端生成的稳定 ID 核对是否入队。编辑可带原文摘要，防止覆盖另一设备的修改 |
 | `GET /approvals`、`GET /inputs` | 读取挂起请求。在对应的 `/:id/respond` 请求中回传匹配的 `requestKey`。审批仅使用服务允许的选项 |
 | `GET /files`、`GET /file`、`GET /review`、`POST /uploads/image` | 目录、预览、Git 变更与图片上传。浏览范围包含项目目录、已配置的额外文件根和托管附件 |
+
+### 审阅文件
+
+`GET /review` 为允许读取且不超过预览上限的普通文本工作文件返回 `newLineCount` 和可选的 `newContentSHA256`。后者是读取工作文件时原始字节的 SHA-256 小写十六进制值。客户端展开省略行时先核对下载的原始数据，再检查行数和差异中的新版行，避免将两次读取之间发生变化的内容拼在一起。旧版主机可能只提供行数。Git 差异和工作文件分开读取，不能保证两者在文件持续写入时来自同一时刻。
 
 ### 会话目录、分支和翻页
 
@@ -117,17 +122,23 @@ Codex 主会话的重命名和恢复分别由 `threadRename` 和 `threadUnarchiv
 
 `cli-local` 模式下，手机归档使用 `archiveScope=cloudex`，只在本机隐藏会话。`api-only` 模式下，手机归档使用 `archiveScope=codex`。两种模式都可能列出 Codex 原生归档，恢复这类会话会同步更改 Codex 的归档状态。归档前服务会检查可见的主会话和子任务。若任务仍在运行或等待启动、存在待审批或待输入请求、队列正在发送消息或送达尚未确认，服务会返回 409。归档会暂停队列，恢复后需手动继续。服务在收到外部归档通知时也会暂停对应队列，在继续和实际发送前重新核对目标会话，避免旧页面继续发送。
 
+排队消息的 `action=edit` 支持 `expectedMessageSHA256`，值为打开编辑器时原文字节的 SHA-256 摘要。使用 UTF-8 和 64 位小写十六进制，保留首尾空白及原有换行。服务写入前只比较该条消息。移动其他消息不影响编辑。若当前原文已变，服务返回 412，客户端应重新读取，保留本机草稿，待用户核对后再决定是否替换。队列已是期望值时可以确认已保存。旧客户端不带摘要时仍能写入，旧主机不会核对摘要。
+
 参数无效时返回 422。范围或会话状态已变化时返回 409，请刷新列表后再次确认。对端明确不支持操作时返回 501。若写入后未收到回执，请先刷新并核对结果，避免重复提交。归档错误中若有 `queuePaused: true`，说明服务已暂停队列，即使归档失败也需手动继续。
 
 ### 审批
 
-控制通道在初始化时声明支持 `requiredHumanApproval`。旧版对端明确返回参数不兼容时，使用原能力列表重试初始化。只有收到本人明确操作后才发送审批决定。`kind=humanCommand` 要求匹配本次 `requestKey`，仅可选择对端提供的单次允许、禁止或取消，不能整场会话放行。`kind=writeStdin` 表示向已有终端输入。
+控制通道在初始化时声明支持 `requiredHumanApproval`。旧版对端明确返回参数不兼容时，使用原能力列表重试初始化。只有收到本人明确操作后才发送审批决定。`kind=humanCommand` 仅可选择对端提供的单次允许、拒绝本次或取消任务，不能整场会话放行。`kind=writeStdin` 表示向已有终端输入。
+
+提交审批或回答问题时，`POST /approvals/:id/respond` 和 `POST /inputs/:id/respond` 都必须回传本次 `requestKey`。缺失或不匹配时返回 409，防止请求编号复用后误批其他操作或把旧答案交给新问题。未发送 `requestKey` 的旧客户端需升级后才能提交。
 
 命令附加权限与独立权限请求都通过 `permissionDetails` 展示网络、路径、匹配规则、排除项和扫描深度。遇到无法解释的权限时不提供允许选项。审批卡保留请求中的原始命令，核对时注意隐私。回执按独立 `receiptId` 合并，常见凭据赋值和授权头会被遮盖，不能保证识别任意命令中的全部敏感内容。回执存储失败会记录警告，已经提交的决定不会因此重发。
 
 ### 增量历史
 
 请求最新页时使用 `?view=compact&sync=1`，保留返回页和 `syncToken`。下次带上 `&base=<syncToken>`。若返回 `retained`，先确认 `baseToken` 与本机保留的同一会话原始页匹配。对每个回合按 ID 取原始页中前 `retained[turnId]` 项，再拼接当前响应中的 `items`。没有计数的回合使用当前响应。顺序、元数据及已删除回合以新页为准。缺少原始页或计数无效时去掉 `base` 重新取完整页。不要拿已合并实时事件的界面内容做基准。
+
+已完成回合通常只返回主要消息。若主机能读取本次省略的所有过程项，回合会带有可选的 `processRevision`。这个标识只用于比较同一回合、同一种展示方式下的隐藏内容。即使 `processItemCount` 和命令 ID 没变，标识变化也应重新读取已展开的过程。主机重启会重新生成标识。旧主机或上游索引只提供部分内容时没有该字段，客户端按历史修订或更新时间核对。仍在执行的回合直接返回当前可见的完整过程。
 
 服务只在内存中保留最近 128 页指纹。进程重启、账户更新、跨会话或过期令牌会返回完整页。支持 gzip 的客户端可协商压缩，SSE 保持无缓冲。
 

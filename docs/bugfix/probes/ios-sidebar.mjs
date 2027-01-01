@@ -1,5 +1,5 @@
 // Run from the repository root on macOS with Swift installed.
-// Only the three-row selection is timed, separately from decoding and rendering.
+// Time the three-row selection and the subagent directory separately from decoding and rendering.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -76,6 +76,43 @@ for _ in 0..<1000 {
     precondition(recentConversations(in:all,activity:status,expanded:false).map(\.id) == sorted.prefix(3).map(\.id))
 }
 print("1000 corpora, including empty inputs, nil and tied times, unread and mixed states: collapsed + expanded stable ordering passed")
+
+// Exercise each status, duplicate labels, alternate casing and same IDs
+// repeated within a tree. No transcript or filesystem access is required.
+for size in [32,128,256] {
+    var children = [CloudexThread]()
+    for n in 0..<(size / 2) {
+        func agent(_ i: Int, parent: String) -> CloudexThread {
+            let label = i % 4 == 1 ? "校验" : "整理"
+            let state = CloudexThread.activityOrder[i % CloudexThread.activityOrder.count]
+            return CloudexThread(id: "agent-\(i)", name: label, preview: "检查断线恢复时保留的草稿和附件，模拟网络重连。",
+                cwd: nil, status: nil, model: nil, createdAt: nil, updatedAt: nil, usage: nil,
+                provider: "codex", parentThreadId: parent, agentNickname: label, agentRole: "worker", agentStatus: state)
+        }
+        var top = agent(n * 2, parent: "root")
+        top.subagents = [agent(n * 2 + 1, parent: top.id)]
+        children.append(top)
+    }
+    let index = SubagentDirectory(children + [children[0]])
+    precondition(index.entries.count == size && index.results(.direct, query:"  ").count == size/2)
+    precondition(index.results(.all, query:"").map(\.id) == (0..<size).map { "agent-\($0)" })
+    for (i,state) in CloudexThread.activityOrder.enumerated() {
+        let results = index.results(.status(state), query: "WORKER  断线")
+        precondition(index.counts[state] == size/8 && results.count == size/8)
+        precondition(results.allSatisfy { $0.agent.agentActivity == state && ($0.path == nil) == (i % 2 == 0) })
+    }
+    let expected = stride(from: 1, to: size, by: 4).map { "agent-\($0)" }
+    var times = [Double]()
+    for i in 0..<32 {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let rows = SubagentDirectory(children).results(.direct, query: "Worker 校验")
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
+        precondition(rows.map(\.id) == expected && rows.allSatisfy { $0.path == "整理" })
+        if i > 0 { times.append(ms) }
+    }
+    let sorted = times.sorted()
+    print(size, "agents, build plus two-term search (31 samples)",String(format:"median %.3f ms, p95 %.3f ms",sorted[15],sorted[29]))
+}
 for size in [50,500,5000] {
     let all = corpus(projects:10, count:size/10, ties:false)
     let status = DirectoryActivity(projects: all, requests: [], draftIDs: nil, states: [:])
