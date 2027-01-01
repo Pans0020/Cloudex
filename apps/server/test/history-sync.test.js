@@ -267,37 +267,54 @@ test('two image-sized retained histories stay warm within the controller memory 
   assert.equal(opens, 0, 'alternating two histories with about 80MiB of retained strings must not trigger a reparse');
 });
 
+async function observedRollout(t, id) {
+  const target = path.join(process.env.CODEX_SESSIONS_DIR, `rollout-2026-10-04T00-00-00-${id}.jsonl`);
+  await fs.writeFile(target, line('session_meta', { id }));
+  t.after(() => fs.rm(target, { force: true }));
+  await readCliThreadById(id);
+  return target;
+}
+
+function mockSessionWatch(t) {
+  let notify;
+  t.mock.method(syncFs, 'watch', (directory, options, listener) => {
+    if (directory === process.env.CODEX_SESSIONS_DIR) notify = listener;
+    return Object.assign(new EventEmitter(), { close() {} });
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return (target, event = 'change') => notify(event, path.basename(target));
+}
+
 test('selected rollout stat fallback detects changes when native watch has no event', async t => {
-  await listCliThreads();
+  const id = '10000000-0000-4000-8000-000000000011';
+  const file = await observedRollout(t, id);
+  mockSessionWatch(t);
   const originalStat = fs.stat;
-  let changed = false;
   let baselineRead;
   const baseline = new Promise(resolve => { baselineRead = resolve; });
   const sampledRollouts = new Set();
   t.mock.method(fs, 'stat', async (...args) => {
     const stat = await originalStat(...args);
     if (String(args[0]).endsWith('.jsonl') && String(args[0]).includes('rollout-')) sampledRollouts.add(args[0]);
-    if (args[0] === file) {
-      baselineRead();
-      if (changed) return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { ctimeMs: stat.ctimeMs + 1, size: stat.size + 1 });
-    }
+    if (args[0] === file) baselineRead();
     return stat;
   });
   let stop;
   let timeout;
   try {
     const observed = new Promise((resolve, reject) => {
-      stop = watchCliSessions(candidate => { if (candidate === file && changed) resolve(candidate); }, { getObservedThreadIds: () => [id] });
+      stop = watchCliSessions(candidate => { if (candidate === file) resolve(candidate); }, { getObservedThreadIds: () => [id] });
       timeout = setTimeout(() => reject(new Error('selected-file stat fallback timed out')), 1000);
     });
     await baseline;
-    changed = true;
+    await fs.appendFile(file, line('event_msg', { type: 'task_started', turn_id: 'silent' }));
     assert.equal(await observed, file);
     assert.deepEqual([...sampledRollouts], [file], 'the fast fallback must only stat selected rollouts');
   } finally { clearTimeout(timeout); stop?.(); }
 });
 
-test('watching follows new subdirectories and a replaced sessions directory, with absolute paths', async () => {
+test('watching follows new subdirectories and a replaced sessions directory, with absolute paths', async t => {
   const sessions = process.env.CODEX_SESSIONS_DIR;
   const backup = sessions + '.backup';
   let wanted;
@@ -317,6 +334,7 @@ test('watching follows new subdirectories and a replaced sessions directory, wit
   }
   try {
     const nested = path.join(sessions, '2026/10/04', `rollout-2026-10-04T00-00-00-${id}.jsonl`);
+    t.after(() => fs.rm(nested, { force: true }));
     await observe(nested, async () => {
       await fs.mkdir(path.dirname(nested), { recursive: true });
       await fs.writeFile(nested, line('session_meta', { id }));
@@ -340,9 +358,11 @@ test('an idle homepage discovers new histories without native watch events or se
   const directory = path.join(process.env.CODEX_SESSIONS_DIR,
     String(now.getUTCFullYear()), String(now.getUTCMonth() + 1).padStart(2, '0'), String(now.getUTCDate()).padStart(2, '0'));
   await fs.mkdir(directory, { recursive: true });
-  await listCliThreads();
+  await observedRollout(t, '10000000-0000-4000-8000-000000000012');
+  mockSessionWatch(t);
   const newID = '10000000-0000-4000-8000-000000000009';
   const target = path.join(directory, `rollout-2026-10-03T06-00-00-${newID}.jsonl`);
+  t.after(() => fs.rm(target, { force: true }));
   const originalStat = fs.stat;
   let baselineRead;
   const baseline = new Promise(resolve => { baselineRead = resolve; });
@@ -353,12 +373,6 @@ test('an idle homepage discovers new histories without native watch events or se
     if (args[0] === directory) baselineRead();
     return stat;
   });
-  t.mock.method(syncFs, 'watch', () => {
-    const watcher = new EventEmitter();
-    watcher.close = () => {};
-    return watcher;
-  });
-  syncBuiltinESMExports();
   let stop;
   let timeout;
   try {
@@ -375,7 +389,69 @@ test('an idle homepage discovers new histories without native watch events or se
   } finally {
     clearTimeout(timeout);
     stop?.();
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
+  }
+});
+
+test('native and polled rollout changes notify once per version without hiding the next write', async t => {
+  const thread = '10000000-0000-4000-8000-000000000010';
+  const target = await observedRollout(t, thread);
+  const baseline = await fs.stat(target);
+  let sample = baseline, held, stop;
+  const native = mockSessionWatch(t).bind(null, target);
+  t.mock.method(fs, 'stat', async candidate => {
+    if (candidate !== target) return baseline;
+    const snapshot = sample;
+    if (held) { const gate = held; held = null; await gate.promise; }
+    return snapshot;
+  });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const poll = () => t.mock.timers.tick(250);
+  const append = () => { sample = Object.assign(Object.create(sample), { size: sample.size + 1 }); };
+  let notices = 0;
+  try {
+    stop = watchCliSessions(candidate => { if (candidate === target) notices++; }, { getObservedThreadIds: () => [thread] });
+    await flush();
+    assert.equal(notices, 0);
+    const counts = [];
+    // Darwin can report a plain append as 'rename'.
+    for (const [first, second] of [[() => native('rename'), poll], [poll, native]]) {
+      append();
+      first(); await flush(); counts.push(notices);
+      second(); await flush(); counts.push(notices);
+    }
+    assert.deepEqual(counts, [1, 1, 2, 2]);
+    append();
+    poll(); await flush();
+    assert.equal(notices, 3, 'a later silent append still needs the fallback');
+    sample = Object.assign(Object.create(sample), { ino: sample.ino + 1 });
+    poll(); await flush();
+    assert.equal(notices, 4, 'a replacement can preserve size and timestamps');
+
+    const pending = held = Promise.withResolvers();
+    poll(); await flush();
+    assert.equal(held, null, 'the poll captured the old version');
+    append();
+    native(); await flush();
+    pending.resolve(); await flush();
+    assert.equal(notices, 5, 'a signal during stat must not wait for another poll');
+    poll(); await flush();
+    assert.equal(notices, 5, 'the late stat cannot rewind the last reported version');
+
+    sample = null;
+    native('rename'); await flush();
+    poll(); await flush();
+    assert.equal(notices, 6, 'removal must invalidate the observed path');
+    sample = baseline;
+    poll(); await flush();
+    assert.equal(notices, 7, 'a silently recreated file must still be noticed');
+    const last = held = Promise.withResolvers();
+    append();
+    native(); await flush();
+    stop();
+    last.resolve(); await flush();
+    assert.equal(notices, 7, 'a stopped watch must not publish a delayed sample');
+  } finally {
+    stop?.();
   }
 });

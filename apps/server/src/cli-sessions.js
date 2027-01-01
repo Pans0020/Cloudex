@@ -1452,6 +1452,7 @@ export function watchCliSessions(onChange, {
   onMetadataChange,
 } = {}) {
   const watchers = new Map();
+  const observations = new Map();
   const sessionDir = path.resolve(config.codexSessionsDir);
   let stopped = false;
   let inventoryTimer;
@@ -1489,13 +1490,47 @@ export function watchCliSessions(onChange, {
     watchers.delete(watcher);
     watcher.close();
   }
+  // A native notification and the fallback poll often see the same append.
+  // Take the signature *before* publishing. Sampling afterwards could mark
+  // the next, silent write as already delivered.
+  const signature = stat => stat ? `${stat.dev}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}` : "missing";
+  async function sample(candidate, state, native = false) {
+    if (state.reading) {
+      if (native) state.again = true;
+      return;
+    }
+    state.reading = true;
+    const stat = await fs.stat(candidate).catch(() => null);
+    state.reading = false;
+    if (stopped) return;
+    const previous = state.signature;
+    state.signature = signature(stat);
+    if ((native && (!state.notified || !stat)) || (previous !== undefined && previous !== state.signature)) {
+      state.notified = true;
+      changed(!stat || stat.isDirectory() ? "rename" : "change", candidate);
+    }
+    // A signal received during stat can refer to a later version. Recheck
+    // without waiting for the next poll or blocking other paths.
+    if (state.again) {
+      state.again = false;
+      void sample(candidate, state, true);
+    }
+  }
+  function sessionChanged(event, candidate) {
+    const state = observations.get(candidate);
+    if (!state || !threadIdFromPath(candidate)) return changed(event, candidate);
+    // A macOS append may be reported as a rename. Invalidate discovery
+    // immediately as for a rotation, but publish the sampled version once.
+    if (event === "rename") sessionInventoryVersion += 1;
+    void sample(candidate, state, true);
+  }
   let sessionWatcher;
   let archiveSessionWatcher;
   function attachSessions() {
     if (sessionWatcher) close(sessionWatcher);
     if (archiveSessionWatcher) close(archiveSessionWatcher);
-    if (!stopped) sessionWatcher = attach(sessionDir, true, changed);
-    if (!stopped) archiveSessionWatcher = attach(ARCHIVED_SESSION_DIR, true, changed);
+    if (!stopped) sessionWatcher = attach(sessionDir, true, sessionChanged);
+    if (!stopped) archiveSessionWatcher = attach(ARCHIVED_SESSION_DIR, true, sessionChanged);
   }
   sessionInventoryVersion += 1;
   attachSessions();
@@ -1516,8 +1551,6 @@ export function watchCliSessions(onChange, {
     while (!attach(parent, parent !== directory, listener) && path.dirname(parent) !== parent) parent = path.dirname(parent);
   }
   let pollInFlight = false;
-  let signatures = new Map();
-  const signature = (stat) => stat ? `${stat.dev}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}` : "missing";
   async function pollObservedFiles() {
     if (stopped || pollInFlight) return;
     pollInFlight = true;
@@ -1544,17 +1577,11 @@ export function watchCliSessions(onChange, {
           candidates.add(directory);
         }
       }
-      const next = new Map();
-      await Promise.all([...candidates].map(async candidate => {
-        const stat = await fs.stat(candidate).catch(() => null);
-        const current = signature(stat);
-        next.set(candidate, current);
-        const previous = signatures.get(candidate) ?? known.get(candidate);
-        if (previous !== undefined && previous !== current && !stopped) {
-          changed(stat?.isDirectory() || !stat ? "rename" : "change", candidate);
-        }
+      for (const file of observations.keys()) if (!candidates.has(file)) observations.delete(file);
+      await Promise.all([...candidates].map(candidate => {
+        if (!observations.has(candidate)) observations.set(candidate, { signature: known.get(candidate) });
+        return sample(candidate, observations.get(candidate));
       }));
-      signatures = next;
     } finally { pollInFlight = false; }
   }
   // Recursive fs.watch can silently stall on existing macOS session trees.
