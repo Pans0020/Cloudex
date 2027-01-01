@@ -25,7 +25,7 @@ const sharedID = "0195ff83-9555-7882-b490-824c7db65004";
 const source = JSON.stringify({ type: "user", cwd: "/example", message: { parts: [{ text: "source" }], content: "source" } });
 const remote = name => path.join(home, name, "project", ...(name === "qwen" ? ["chats"] : []), name + ".jsonl");
 for (const provider of providers) {
-  const threads = [row("collision"), row("child", { parentThreadId: "parent" }),
+  const threads = [row("collision"), row("child-" + provider, { parentThreadId: "parent-" + provider }),
     row("readonly", { canAcceptDirectInput: false }), row("active", { status: { type: "active" } }),
     row("wrong", { provider: "codex" }), row("unmarked", { archived: "yes" }), row("protected"), row("retry"),
     row("invalid/id"), row("stale"), row("first"), row("second"),
@@ -94,6 +94,7 @@ test("CLI archive round trips preserve the provider transcript and paused queue"
 
 test("CLI restore rejects invalid, ambiguous, disabled and read-only sessions", async () => {
   await request("threads/collision/unarchive", scope, 409);
+  await request("threads/collision/queue", undefined, 409);
   assert.ok(!(await request("threads?archived=true")).data.some(t => t.id === "collision" && t.archiveScope));
   await request("threads/unknown/unarchive", scope, 404);
   await request("threads/bad%2Fid/unarchive", scope, 422);
@@ -102,12 +103,14 @@ test("CLI restore rejects invalid, ambiguous, disabled and read-only sessions", 
     const before = await stored(provider);
     const rows = (await request("threads?archived=true")).data;
     assert.ok(!rows.some(t => t.id === "invalid/id" && t.archiveScope));
-    for (const id of ["child", "active", "readonly", "unmarked", "wrong"]) {
+    // Keep child authorization checks separate from cross-provider ID collisions.
+    const child = "child-" + provider;
+    for (const id of [child, "active", "readonly", "unmarked", "wrong"]) {
       assert.ok(!rows.some(t => t.id === id && t.archiveScope));
       await request("threads/" + id + "/unarchive", scope, 409);
     }
-    await request("threads/child/archive", scope, 403);
-    assert.equal((await request("threads/child/queue")).paused, false);
+    await request(`threads/${child}/archive`, scope, 403);
+    assert.equal((await request(`threads/${child}/queue`)).paused, false);
     await request("threads/protected/unarchive", {}, 422);
     await request("threads/protected/unarchive", { ...scope, provider: providers.find(p => p !== provider) }, 409);
     assert.deepEqual(await stored(provider), before);
