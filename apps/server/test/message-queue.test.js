@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -68,6 +69,40 @@ test("pause, reorder, edit and failure are scoped; active messages cannot be edi
   assert.equal(f.calls.length, 1); assert.equal((await f.queue.list("a")).paused, true);
   await f.queue.add("b", { id: "message-0001", message: "other thread" }); await f.queue.tick();
   assert.equal(f.calls[1][0], "b");
+});
+test("the initial empty queue is older than the first enqueue even if received last", async t => {
+  const f = await fixture(t);
+  const before = await f.queue.list("a");
+  const after = await f.queue.add("a", { id: "first-message", message: "first" });
+  assert.equal(before.revision, 0);
+  assert.equal(after.revision, 1);
+  assert.deepEqual(before.items, []);
+});
+test("editing the same queued message from two devices preserves the version seen by each editor", async t => {
+  const f = await fixture(t);
+  const id = "message-edit-1";
+  const original = "更新离线地图";
+  await f.queue.add("a", { id, message: original, files: [{ path: "/a.png" }] });
+  const edit = (original, message) => f.queue.update("a", {
+    action: "edit", id, expectedMessageSHA256: original && hash("sha256", original), message,
+  });
+  const outcomes = await Promise.allSettled([edit(original, "先备份路线"), edit(original, "在 Wi-Fi 下下载")]);
+  assert.equal(outcomes[0].status, "fulfilled");
+  assert.equal(outcomes[1].status, "rejected");
+  assert.equal(outcomes[1].reason.status, 412);
+  const after = await f.queue.list("a");
+  assert.equal(after.revision, outcomes[0].value.revision);
+  assert.equal(after.items[0].body.message, "先备份路线");
+  assert.equal(after.items[0].body.expectedMessageSHA256, undefined);
+  // A repeated request with the desired value is safe even if a reply was lost.
+  await edit(original, "先备份路线");
+  await f.queue.add("a", { id: "message-edit-2", message: "下一步" });
+  await edit("先备份路线", "备份后再下载");
+  await assert.rejects(edit(null, "invalid"), { status: 422 });
+  await assert.rejects(edit("先备份路线", "late"), { status: 412 });
+  const saved = (await f.queue.list("a")).items[0].body;
+  assert.deepEqual(saved, { id, message: "备份后再下载", files: [{ path: "/a.png" }] });
+  assert.equal(f.calls.length, 0);
 });
 test("writer conflicts pause safely and explicit resume retries only rejected messages", async t => {
   let reject = true;

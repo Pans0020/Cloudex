@@ -1176,6 +1176,7 @@ struct ContentView: View {
                 let turnID = viewModel.currentTurnID
                 Button {
                     if let stopAvailableAt, ContinuousClock.now < stopAvailableAt { return }
+                    stopAvailableAt = .now.advanced(by: .milliseconds(380))
                     Task {
                         guard generation == viewModel.conversationGeneration,
                               viewModel.active, turnID == viewModel.currentTurnID else { return }
@@ -1200,7 +1201,7 @@ struct ContentView: View {
                 .disabled(viewModel.isBusy)
                 .accessibilityLabel(cloudexLocalized(viewModel.awaitingAction ? "停止本轮" : "停止任务"))
             } else if hasContent && (viewModel.active || !viewModel.queueItems.isEmpty) {
-                queueSendControl.disabled(reviewing || composing)
+                queueSendControl.disabled(viewModel.isBusy || reviewing || composing)
             } else {
                 Button { submit { await $0.send() } } label: {
                     composerSymbol("arrow.up", color: CloudexTheme.accent)
@@ -1503,138 +1504,6 @@ struct ContentView: View {
     private func taskDurationText(at timestamp: Double) -> String {
         guard let started = taskTimerStartedAt else { return cloudexLocalized("%lld秒", Int64(0)) }
         return DateFormatting.duration(fromSeconds: max(0, timestamp - started))
-    }
-}
-
-private struct RecoverEditButton: View {
-    let draft: ComposerDraft
-    let source: ComposerDraft.EditSource
-    let restore: (ComposerDraft.InterruptedEdit) -> Void
-
-    var body: some View {
-        if let edit = draft.interruptedEdit(source) {
-            Button {
-                guard draft.interruptedEdit(source) != nil else { return }
-                draft.discardEdit(source)
-                restore(edit)
-            } label: {
-                Label("恢复未保存的修改", systemImage: "arrow.uturn.backward")
-                    .font(.subheadline.weight(.medium))
-                    .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .foregroundStyle(CloudexTheme.accent)
-            .buttonStyle(CloudexPressStyle())
-            .accessibilityIdentifier("recover-interrupted-edit")
-        }
-    }
-}
-
-private struct QueuedMessageEdit: Identifiable {
-    let id: String
-    let generation: Int
-    let text: String
-    let source: ComposerDraft.EditSource
-}
-
-private struct QueuedMessageEditor: View {
-    let viewModel: AppViewModel
-    let edit: QueuedMessageEdit
-    @State private var text: String
-    @State private var saving = false
-    @State private var saveError: String?
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var focused: Bool
-
-    init(viewModel: AppViewModel, edit: QueuedMessageEdit) {
-        self.viewModel = viewModel
-        self.edit = edit
-        _text = State(initialValue: edit.text)
-    }
-
-    private var tooLong: Bool { text.utf16.count > 100_000 }
-    private var canSave: Bool { !saving && !tooLong && text.contains { !$0.isWhitespace } }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    if !saving && text == edit.text {
-                        RecoverEditButton(draft: viewModel.composerDraft, source: edit.source) { text = $0.text }
-                    }
-                    if let warning = tooLong ? cloudexLocalized("消息太长，请缩短后再保存。") : saveError {
-                        Text(warning)
-                            .font(.subheadline)
-                            .foregroundStyle(CloudexTheme.attention)
-                            .accessibilityIdentifier("queue-edit-error")
-                    }
-                    TextEditor(text: $text)
-                        .font(.body)
-                        .lineSpacing(3)
-                        .frame(minHeight: 160)
-                        .focused($focused)
-                        .disabled(saving)
-                        .accessibilityLabel(cloudexLocalized("修改消息内容"))
-                        .accessibilityIdentifier("queue-edit-input")
-                }
-                .listRowBackground(CloudexTheme.surface)
-            }
-            .contentMargins(.top, 16, for: .scrollContent)
-            .scrollDismissesKeyboard(.interactively)
-            .scrollContentBackground(.hidden)
-            .background(CloudexTheme.homeCanvas)
-            .tint(CloudexTheme.accent)
-            .navigationTitle("修改排队消息")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                        .disabled(saving)
-                        .accessibilityIdentifier("queue-edit-cancel")
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(action: save) {
-                        if saving { ProgressView().controlSize(.small).accessibilityLabel("正在保存…") }
-                        else { Text(cloudexLocalized(saveError == nil ? "保存" : "重试")) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canSave)
-                    .accessibilityIdentifier("queue-edit-save")
-                }
-            }
-            .task { focused = true }
-        }
-        .interactiveDismissDisabled(saving || text != edit.text)
-        .onDisappear {
-            if edit.generation != viewModel.conversationGeneration, text != edit.text {
-                viewModel.composerDraft.rememberEdit(edit.source, text: text)
-            }
-        }
-        .protectEdits(viewModel)
-    }
-
-    private func save() {
-        guard canSave else { return }
-        saving = true
-        focused = false
-        saveError = nil
-        Task { [edit, text] in
-            guard edit.generation == viewModel.conversationGeneration else { return }
-            let result = await viewModel.changeQueue("edit", id: edit.id, message: text)
-            guard edit.generation == viewModel.conversationGeneration else { return }
-            switch result {
-            case .success:
-                viewModel.composerDraft.discardEdit(edit.source)
-                dismiss()
-            case .failure(let error):
-                saving = false
-                if let api = error as? APIClientError, case .server(let status, _) = api {
-                    saveError = [404, 409].contains(status) ? cloudexLocalized("这条消息已无法修改。") : error.localizedDescription
-                } else {
-                    saveError = cloudexLocalized("尚未确认保存，请检查连接后重试。")
-                }
-            }
-        }
     }
 }
 
@@ -2286,162 +2155,6 @@ private struct SubagentConversationView: View {
                     viewModel.suspendForBackground()
                 }
             }
-    }
-}
-
-private struct SentMessageEditor: View {
-    @ObservedObject var viewModel: AppViewModel
-    let context: SentMessageEditContext
-    @State private var source: ComposerDraft.EditSource
-    @Environment(\.dismiss) private var dismiss
-    @State private var text: String
-    @State private var attachments: [MessageAttachment]
-    @State private var isSubmitting = false
-    @State private var error: String?
-    @State private var retryFork: CloudexThread?
-    @State private var unconfirmed = false
-    @FocusState private var focused: Bool
-
-    init(viewModel: AppViewModel, context: SentMessageEditContext) {
-        self.viewModel = viewModel
-        self.context = context
-        _source = State(initialValue: ComposerDraft.EditSource(key: viewModel.composerDraft.key,
-            original: .sent(turn: context.turnID, item: context.message.itemID,
-                            text: context.message.text, attachments: context.message.attachments)))
-        _text = State(initialValue: context.message.text)
-        _attachments = State(initialValue: context.message.attachments)
-    }
-
-    private var canSend: Bool {
-        !isSubmitting && !unconfirmed
-            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
-            && attachments.allSatisfy { !($0.path ?? "").isEmpty }
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    if !isSubmitting, !unconfirmed, text == context.message.text, attachments == context.message.attachments {
-                        RecoverEditButton(draft: viewModel.composerDraft, source: source) {
-                            text = $0.text
-                            attachments = $0.attachments
-                        }
-                    }
-                    TextEditor(text: $text)
-                        .font(.body)
-                        .lineSpacing(3)
-                        .frame(minHeight: 160)
-                        .focused($focused)
-                        .disabled(isSubmitting || unconfirmed)
-                        .accessibilityLabel(cloudexLocalized("修改消息内容"))
-                        .accessibilityIdentifier("sent-message-edit-input")
-                } footer: {
-                    Text(cloudexLocalized("会从这条消息重新开始，原对话保留。"))
-                        .foregroundStyle(CloudexTheme.secondary)
-                }
-                .listRowBackground(CloudexTheme.surface)
-                if !attachments.isEmpty {
-                    Section(cloudexLocalized("附件")) {
-                        ForEach(attachments) { attachment in
-                            HStack(spacing: 10) {
-                                if attachment.kind == .image, let path = attachment.path {
-                                    AttachmentThumbnail(path: path, client: context.client)
-                                        .frame(width: 50, height: 44)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                        .accessibilityHidden(true)
-                                } else {
-                                    Image(systemName: attachment.systemImage).foregroundStyle(CloudexTheme.secondary)
-                                }
-                                Text(attachment.name).lineLimit(2)
-                                Spacer()
-                                Button {
-                                    attachments.removeAll { $0.id == attachment.id }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill").foregroundStyle(CloudexTheme.secondary)
-                                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                                }
-                                .buttonStyle(CloudexPressStyle())
-                                .disabled(isSubmitting || unconfirmed)
-                                .accessibilityLabel(cloudexLocalized("移除附件：%@", attachment.name))
-                                .accessibilityIdentifier("sent-message-edit-remove-attachment")
-                            }
-                        }
-                    }
-                    .listRowBackground(CloudexTheme.surface)
-                }
-                if let error {
-                    Section {
-                        Text(error).foregroundStyle(CloudexTheme.failure)
-                            .accessibilityIdentifier("sent-message-edit-error")
-                        if unconfirmed {
-                            Text(cloudexLocalized("请先核对分支中的消息，避免重复发送。"))
-                                .foregroundStyle(.secondary)
-                        }
-                        if unconfirmed, let retryFork {
-                            Button(cloudexLocalized("查看分支")) {
-                                focused = false
-                                viewModel.inspectEditedFork(retryFork, context: context)
-                                dismiss()
-                            }
-                            .accessibilityIdentifier("sent-message-edit-inspect-fork")
-                        }
-                    }
-                }
-            }
-            .listSectionSpacing(12)
-            .contentMargins(.top, 16, for: .scrollContent)
-            .scrollDismissesKeyboard(.interactively)
-            .scrollContentBackground(.hidden)
-            .background(CloudexTheme.homeCanvas)
-            .tint(CloudexTheme.accent)
-            .navigationTitle(cloudexLocalized("修改并重新发送"))
-            .navigationBarTitleDisplayMode(.inline)
-            .accessibilityIdentifier("sent-message-editor")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(cloudexLocalized("取消")) { dismiss() }
-                        .disabled(isSubmitting)
-                        .accessibilityIdentifier("sent-message-edit-cancel")
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        guard canSend else { return }
-                        focused = false
-                        isSubmitting = true
-                        error = nil
-                        viewModel.composerDraft.discardEdit(source)
-                        Task {
-                            let result = await viewModel.editUserMessage(context, replacement: text,
-                                attachments: attachments, retryFork: retryFork)
-                            switch result {
-                            case .sent: dismiss()
-                            case let .failed(message, fork, unknown):
-                                isSubmitting = false
-                                error = message
-                                retryFork = fork
-                                unconfirmed = unknown
-                            }
-                        }
-                    } label: {
-                        if isSubmitting { ProgressView().controlSize(.small) }
-                        else { Text(cloudexLocalized("重新发送")) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canSend)
-                    .accessibilityIdentifier("sent-message-edit-send")
-                }
-            }
-            .interactiveDismissDisabled(isSubmitting || text != context.message.text || attachments != context.message.attachments)
-            .onDisappear {
-                // Once dispatched, the outgoing receipt owns recovery, including lost replies.
-                if !isSubmitting, !unconfirmed, context.openGeneration != viewModel.conversationGeneration,
-                   text != context.message.text || attachments != context.message.attachments {
-                    viewModel.composerDraft.rememberEdit(source, text: text, attachments: attachments)
-                }
-            }
-            .task { focused = true }
-        }
     }
 }
 
@@ -3171,7 +2884,7 @@ private struct AdaptiveConversationLayout: Layout {
 }
 
 
-private struct CopyTextButton: View {
+struct CopyTextButton: View {
     let value: String
     let label: String
     @State private var copied = false

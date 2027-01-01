@@ -20,28 +20,46 @@ final class ComposerDraft: ObservableObject {
         }
         let key: String?
         let original: Original
+
+        func replacingQueueText(_ text: String) -> Self {
+            guard case .queued(let provider, let id, var body) = original else { return self }
+            body.message = text
+            return Self(key: key, original: .queued(provider: provider, id: id, body: body))
+        }
     }
     struct InterruptedEdit {
         let source: EditSource
         let text: String
         let attachments: [MessageAttachment]
+        let needsComparison: Bool
+        // If the receipt was lost, the next read may contain either the
+        // verified version or the exact version sent from this editor.
+        let possibleSavedSource: EditSource?
+
+        func matches(_ current: EditSource) -> Bool {
+            source == current || possibleSavedSource == current
+        }
     }
     private var interruptedEdits: [InterruptedEdit] = []
 
-    func rememberEdit(_ source: EditSource, text: String, attachments: [MessageAttachment] = []) {
+    func rememberEdit(_ source: EditSource, text: String, attachments: [MessageAttachment] = [],
+                      needsComparison: Bool = false, uncertainAttempt: String? = nil) {
         guard source.key != nil else { return }
         discardEdit(source)
+        let alternate = uncertainAttempt.flatMap { $0 == text ? nil : source.replacingQueueText($0) }
+        if let alternate { discardEdit(alternate) }
         if interruptedEdits.count == 4 { interruptedEdits.removeFirst() }
-        interruptedEdits.append(InterruptedEdit(source: source, text: text, attachments: attachments))
+        interruptedEdits.append(InterruptedEdit(source: source, text: text, attachments: attachments,
+                                               needsComparison: needsComparison, possibleSavedSource: alternate))
     }
 
     func interruptedEdit(_ source: EditSource) -> InterruptedEdit? {
         guard source.key == key else { return nil }
-        return interruptedEdits.first { $0.source == source }
+        return interruptedEdits.first { $0.matches(source) }
     }
 
     func discardEdit(_ source: EditSource) {
-        interruptedEdits.removeAll { $0.source == source }
+        interruptedEdits.removeAll { $0.matches(source) }
     }
 
     // The restored content already lives in this draft. Keep only the original

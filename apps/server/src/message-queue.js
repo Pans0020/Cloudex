@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -43,7 +44,7 @@ export class MessageQueue {
     return Object.hasOwn(this.state.threads, threadId) && this.state.threads[threadId].scope !== this.scope();
   }
   copyThread(threadId, scope) {
-    if (!Object.hasOwn(this.state.threads, threadId)) return { paused: false, items: [], scope };
+    if (!Object.hasOwn(this.state.threads, threadId)) return { paused: false, items: [], revision: 0, scope };
     const thread = structuredClone(this.state.threads[threadId]);
     if (thread.scope !== scope) {
       for (const item of thread.items) if (["dispatching", "running"].includes(item.status)) {
@@ -144,6 +145,15 @@ export class MessageQueue {
       if (item.status === "unconfirmed") throw fail("发送结果待确认，请先核对会话；取消只会停止追踪，不撤销已发送消息");
       if (data.action === "edit") {
         if (typeof data.message !== "string" || !data.message.trim() || data.message.length > 100000) throw fail("Invalid message", 422);
+        // Check just this message inside the serialized write. Moving other
+        // items must not invalidate an editor, and lost replies can be retried.
+        if (Object.hasOwn(data, "expectedMessageSHA256")) {
+          const expected = data.expectedMessageSHA256;
+          if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw fail("Invalid message digest", 422);
+          if (data.message !== item.body.message && hash("sha256", item.body.message) !== expected) {
+            throw fail("排队消息已更新，请核对最新内容", 412);
+          }
+        }
         item.body.message = data.message;
       } else if (data.action === "up") {
         const previous = thread.items.findLastIndex((value, i) => i < index && ["pending", "blocked"].includes(value.status));

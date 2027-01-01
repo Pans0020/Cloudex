@@ -21,6 +21,7 @@
 		A00000000000000000000002 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000002 /* Models.swift */; };
 		A00000000000000000000022 /* ServerProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000022 /* ServerProfileStore.swift */; };
 		A00000000000000000000023 /* ComposerDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000023 /* ComposerDraft.swift */; };
+		A0000000000000000000002A /* MessageEditors.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000002A /* MessageEditors.swift */; };
 		A00000000000000000000003 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000003 /* APIClient.swift */; };
 		A00000000000000000000004 /* SSEClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000004 /* SSEClient.swift */; };
 		A00000000000000000000005 /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000005 /* AppViewModel.swift */; };
@@ -73,6 +74,7 @@
 		B00000000000000000000002 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		B00000000000000000000022 /* ServerProfileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerProfileStore.swift; sourceTree = "<group>"; };
 		B00000000000000000000023 /* ComposerDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerDraft.swift; sourceTree = "<group>"; };
+		B0000000000000000000002A /* MessageEditors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageEditors.swift; sourceTree = "<group>"; };
 		B00000000000000000000003 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		B00000000000000000000004 /* SSEClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSEClient.swift; sourceTree = "<group>"; };
 		B00000000000000000000005 /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppViewModel.swift; sourceTree = "<group>"; };
@@ -159,6 +161,7 @@
 				B00000000000000000000002 /* Models.swift */,
 				B00000000000000000000022 /* ServerProfileStore.swift */,
 				B00000000000000000000023 /* ComposerDraft.swift */,
+				B0000000000000000000002A /* MessageEditors.swift */,
 				B00000000000000000000003 /* APIClient.swift */,
 				B00000000000000000000004 /* SSEClient.swift */,
 				B00000000000000000000005 /* AppViewModel.swift */,
@@ -322,6 +325,7 @@
 				A00000000000000000000002 /* Models.swift in Sources */,
 				A00000000000000000000022 /* ServerProfileStore.swift in Sources */,
 				A00000000000000000000023 /* ComposerDraft.swift in Sources */,
+				A0000000000000000000002A /* MessageEditors.swift in Sources */,
 				A00000000000000000000003 /* APIClient.swift in Sources */,
 				A00000000000000000000004 /* SSEClient.swift in Sources */,
 				A00000000000000000000005 /* AppViewModel.swift in Sources */,

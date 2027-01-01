@@ -15,6 +15,14 @@
 "删除" = "Delete";
 "已核对，停止追踪此消息" = "Checked, stop tracking";
 "附件 · %lld" = "Attachments · %lld";
+"队列中的消息" = "Queued message";
+"查看全文" = "View full message";
+"队列中的消息已更新" = "Updated queued message";
+"我的修改" = "My edits";
+"替换" = "Replace";
+"用我的修改替换队列中的最新内容？" = "Replace the latest queued message with your edits?";
+"确认替换" = "Replace Message";
+"无法核对最新内容，请检查连接后重试。" = "Couldn’t check the latest message. Check your connection and try again.";
 "修改排队消息" = "Edit queued message";
 "立即补充当前任务" = "Steer current task now";
 "排队中" = "Queued";

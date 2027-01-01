@@ -266,7 +266,7 @@ struct CollaborationModesResponse: Decodable {
 struct QueuedMessage: Codable, Identifiable, Equatable {
     struct Body: Codable, Equatable {
         struct File: Codable, Equatable { let path: String }
-        let message: String
+        var message: String
         var files: [File]?
         var model: String?
         var effort: String?

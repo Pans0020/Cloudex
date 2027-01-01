@@ -350,8 +350,13 @@ const reviewRequest = {
   permissionDetails: [{ access: "network" }, { access: "write", targets: ["/ui/City Atlas/Maps"] },
     { access: "deny", targets: ["[glob] **/.env"] }],
 };
+const eventStreams = new Set();
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
+  if (url.pathname === "/api/events") {
+    eventStreams.add(res);
+    res.on("close", () => eventStreams.delete(res));
+  }
   if (url.pathname === "/fixture-control") {
     if (req.method === "POST") {
       let text = ""; for await (const chunk of req) text += chunk;
@@ -365,6 +370,10 @@ const server = http.createServer(async (req, res) => {
       if (input.readStates) await updateReadFixture(input.readStates);
       if (input.account) await switchAccount(input.account);
       if (input.seedEditor) await queue.add(remoteAccount.id, { id: "walk-later", message: "walk later" });
+      if (input.concurrentEdit) {
+        const [item] = (await queue.list("ui-CV")).items;
+        await queue.update("ui-CV", { action: "edit", id: item.id, message: input.concurrentEdit });
+      }
       if (input.question) updateQuestion(input.question);
       if (input.checkpoint) checkpoint(input.checkpoint);
       fault = input;
@@ -377,6 +386,10 @@ const server = http.createServer(async (req, res) => {
   if (fault.fastMessage && req.method === "POST" && url.pathname === "/api/threads/ui-CV/message") {
     for await (const _ of req) {} // Deliver the acknowledgement without a turn-start notification.
     messageWrites++;
+    if (fault.holdFirstMessage) {
+      const limit = Date.now() + 12000;
+      while (fault.holdFirstMessage && Date.now() < limit) await new Promise(resolve => setTimeout(resolve, 25));
+    }
     res.writeHead(202, { "content-type": "application/json" }); res.end('{"turn":{"id":"fast-turn"}}'); return;
   }
   if (fault.fastMessage && req.method === "GET" && url.pathname === "/api/threads/ui-CV") {
@@ -388,6 +401,7 @@ const server = http.createServer(async (req, res) => {
     let text = ""; for await (const chunk of req) text += chunk;
     stopWrites++;
     stopTarget = JSON.parse(text).expectedTurnId ?? null;
+    if (fault.slowStop) await new Promise(resolve => setTimeout(resolve, 750));
     res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); return;
   }
   if (fault.approval && req.method === "GET" && url.pathname === "/api/approvals") {
@@ -446,12 +460,22 @@ const server = http.createServer(async (req, res) => {
       else {
         let text = ""; for await (const chunk of req) text += chunk;
         const data = JSON.parse(text);
-        if (data.action === "edit") queueEdits++;
+        if (data.action === "edit") {
+          queueEdits++;
+          if (fault.busyEditor) throw Object.assign(new Error("另一台设备正在操作，请稍后重试。"), { status: 409 });
+        }
         if (!data.action && fault.delayFirstEnqueue) {
           fault.delayFirstEnqueue = false;
           await new Promise(resolve => setTimeout(resolve, 4500));
         }
         result = data.action ? await queue.update(match[1], data) : await queue.add(match[1], data);
+        if (data.action === "edit" && fault.editBeforeReply) {
+          let newer = await queue.update(match[1], { action: "edit", id: data.id, message: fault.editBeforeReply });
+          if (fault.cancelBeforeReply) newer = await queue.update(match[1], { action: "cancel", id: data.id });
+          const payload = JSON.stringify({ threadId: match[1], ...newer });
+          for (const stream of eventStreams) stream.write(`event: queue/changed\ndata: ${payload}\n\n`);
+          await new Promise(resolve => setTimeout(resolve, 850));
+        }
         if (fault.dropQueueReplies) { res.destroy(); return; }
       }
       res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(result));

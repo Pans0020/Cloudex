@@ -278,7 +278,10 @@ final class AppViewModel: ObservableObject {
         if archivesLocally != local { archivesLocally = local }
     }
     @Published private var sendingRequestID: UUID?
-    var isBusy: Bool { sendingRequestID != nil }
+    @Published private var stopping: (generation: Int, turn: String?)?
+    var isBusy: Bool {
+        sendingRequestID != nil || (stopping?.generation == threadOpenGeneration && active && stopping?.turn == currentTurnID)
+    }
     @Published var isOpeningThread = false
     @Published private(set) var isLoadingOlderTurns = false
     @Published var isCreatingNew = false
@@ -2513,8 +2516,9 @@ final class AppViewModel: ObservableObject {
         await Task.yield()
         precondition(app.draft.isEmpty && app.attachedFiles.isEmpty && app.pendingOutgoing?.attachments.count == 1)
         let receiptID = app.pendingOutgoing?.id
+        app.draft = "second"
         app.queueSteerDraft()
-        precondition(app.queueItems.isEmpty)
+        precondition(app.queueItems.isEmpty && app.draft == "second", "A queue write overtook a direct write")
         app.draft = "  keep this  "
         app.attach(image)
         app.restoreConversation(CachedThreadDetail(threadID: "source", detail: cached, savedAt: 0,
@@ -3435,6 +3439,15 @@ final class AppViewModel: ObservableObject {
         outbox.openConversationDraft("queue-a")
         let queueKey = outbox.queueStorageKey
         defer { UserDefaults.standard.removeObject(forKey: queueKey) }
+        let source = ComposerDraft.EditSource(key: outbox.composerDraft.key, original:
+            .queued(provider: .codex, id: "test", body: .init(message: "original")))
+        let attempted = source.replacingQueueText("attempt")
+        outbox.composerDraft.rememberEdit(source, text: "next", uncertainAttempt: "attempt")
+        precondition(outbox.composerDraft.interruptedEdit(source)?.text == "next")
+        precondition(outbox.composerDraft.interruptedEdit(attempted)?.text == "next")
+        precondition(outbox.composerDraft.interruptedEdit(source.replacingQueueText("different")) == nil)
+        outbox.composerDraft.discardEdit(attempted)
+        precondition(outbox.composerDraft.interruptedEdit(source) == nil)
         let recoverPayload = try! JSONSerialization.data(withJSONObject: ["id": "recover-local", "message": "recover text",
                                                                       "files": [["path": "/keep.png"], ["path": "/recovered.png"]]])
         let storedOutbox = try! JSONEncoder().encode([LocalQueueDraft(id: "recover-local", payload: recoverPayload)])
@@ -3476,9 +3489,9 @@ final class AppViewModel: ObservableObject {
         UserDefaults.standard.set(storedOutbox, forKey: queueKey)
         outbox.recoverLocalQueueDraft(id: ack.id)
         outbox.draft += " edited"
-        for state in ["failed", "unconfirmed", "blocked", "completed"] {
+        for (i, state) in ["failed", "unconfirmed", "blocked", "completed"].enumerated() {
             ack.status = state
-            outbox.acceptQueue(.init(paused: false, items: [ack]), key: queueKey)
+            outbox.acceptQueue(.init(paused: false, items: [ack], revision: i + 2), key: queueKey)
             precondition(outbox.composerDraft.queueReview?.received == (state == "completed"))
             precondition(outbox.draft.hasSuffix("recover text edited") && outbox.attachedFiles.count == 2)
         }
@@ -3487,7 +3500,7 @@ final class AppViewModel: ObservableObject {
         outbox.draft = "recover text"
         outbox.recoverLocalQueueDraft(id: ack.id)
         ack.status = "cancelled"
-        outbox.acceptQueue(.init(paused: false, items: [ack]), key: queueKey)
+        outbox.acceptQueue(.init(paused: false, items: [ack], revision: 6), key: queueKey)
         precondition(outbox.composerDraft.queueReview == nil && outbox.draft == "recover text" && outbox.attachedFiles.count == 2)
         UserDefaults.standard.set(storedOutbox, forKey: queueKey)
         outbox.recoverLocalQueueDraft(id: ack.id)
@@ -3495,10 +3508,11 @@ final class AppViewModel: ObservableObject {
         precondition(outbox.composerDraft.queueReview?.id == ack.id, "Recovered files still need review")
         outbox.attachedFiles = []
         precondition(outbox.composerDraft.queueReview == nil, "An empty draft must not block future sends")
-        outbox.acceptQueue(.init(paused: false, items: [ack]), key: queueKey)
+        outbox.acceptQueue(.init(paused: false, items: [ack], revision: 6), key: queueKey)
         let queued = QueuedMessage(id: "queue-1", body: .init(message: "one", collaborationMode: "plan"), status: "pending")
-        outbox.acceptQueue(.init(paused: true, items: [queued], revision: 2), key: queueKey)
-        outbox.acceptQueue(.init(paused: false, items: [], revision: 1), key: queueKey)
+        outbox.acceptQueue(.init(paused: true, items: [queued], revision: 7), key: queueKey)
+        outbox.acceptQueue(.init(paused: false, items: [], revision: 6), key: queueKey)
+        outbox.acceptQueue(.init(paused: false, items: []), key: queueKey)
         precondition(outbox.queueItems == [queued] && outbox.queuePaused, "Slow HTTP must not overwrite newer queue events")
         precondition(UserDefaults.standard.data(forKey: queueKey) == nil, "Reading a queue wrote an empty draft to disk")
         outbox.draft = String(repeating: "x", count: 100_001)
@@ -3506,7 +3520,7 @@ final class AppViewModel: ObservableObject {
         precondition(outbox.draft.count == 100_001 && outbox.queueItems == [queued] && outbox.localError != nil)
         outbox.collaborationMode = "plan"
         outbox.selectedThreadID = "queue-b"
-        outbox.acceptQueue(.init(paused: true, items: [queued], revision: 3), key: queueKey)
+        outbox.acceptQueue(.init(paused: true, items: [queued], revision: 8), key: queueKey)
         precondition(outbox.queueItems.isEmpty && outbox.collaborationMode == "default", "Old queue/mode leaked across conversations")
         outbox.selectedThreadID = nil
         outbox.draft = "preserve before thread creation"
@@ -5803,7 +5817,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func queueSteerDraft() {
-        guard !isReadOnlyConversation, composerDraft.queueReview == nil else { return }
+        // A queued POST could reach an idle host ahead of the first direct send.
+        guard !isReadOnlyConversation, !isBusy, composerDraft.queueReview == nil else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty || !attachedFiles.isEmpty else { return }
         guard selectedThreadID != nil else {
@@ -5843,10 +5858,11 @@ final class AppViewModel: ObservableObject {
     private func acceptQueue(_ snapshot: MessageQueueSnapshot, key: String) {
         guard key == queueStorageKey else { return }
         if queueScope != key { queueScope = key; queueRevision = -1 }
-        if let revision = snapshot.revision {
-            guard revision >= queueRevision else { return }
-            queueRevision = revision
-        }
+        // Older hosts omit the revision on the first, empty GET. It may
+        // finish after the first write has already arrived over the stream.
+        let revision = snapshot.revision ?? 0
+        guard revision >= queueRevision else { return }
+        queueRevision = revision
         if let review = composerDraft.queueReview, let item = snapshot.items.first(where: { $0.id == review.id }) {
             resolveQueueReview(review, item: item)
         }
@@ -5921,7 +5937,8 @@ final class AppViewModel: ObservableObject {
         }
     }
     @discardableResult
-    func changeQueue(_ action: String, id: String? = nil, message: String? = nil) async -> Result<Void, Error> {
+    func changeQueue(_ action: String, id: String? = nil, message: String? = nil,
+                     expectedMessage: String? = nil) async -> Result<Void, Error> {
         guard !Task.isCancelled, !isReadOnlyConversation, let threadID = selectedThreadID else {
             return .failure(CancellationError())
         }
@@ -5931,6 +5948,10 @@ final class AppViewModel: ObservableObject {
         var body: [String: Any] = ["action": action]
         if let id { body["id"] = id }
         if let message { body["message"] = message }
+        if let expectedMessage {
+            body["expectedMessageSHA256"] = SHA256.hash(data: Data(expectedMessage.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
         do {
             let snapshot: MessageQueueSnapshot = try await client.post(client.threadPath(threadID, action: "queue"), json: body)
             guard isCurrent, !Task.isCancelled else { return .failure(CancellationError()) }
@@ -5938,6 +5959,11 @@ final class AppViewModel: ObservableObject {
                 throw APIClientError.invalidResponse
             }
             acceptQueue(snapshot, key: key)
+            // A newer queue/changed may have replaced or retired the item
+            // while the POST was in flight. Keep the local edit for review.
+            if action == "edit", !queueItems.contains(where: { $0.id == id && $0.body.message == message }) {
+                throw APIClientError.server(status: 412, message: cloudexLocalized("队列中的消息已更新"))
+            }
             queueError = nil
             return .success(())
         } catch {
@@ -6481,12 +6507,19 @@ final class AppViewModel: ObservableObject {
 
     func stop() async {
         guard !isReadOnlyConversation else { return }
-        guard let selectedThreadID, !isBusy else { return }
-        let generation = threadOpenGeneration
+        guard let selectedThreadID, active, !isBusy else { return }
+        let generation = threadOpenGeneration, target = currentTurnID
+        stopping = (generation, target)
+        defer {
+            if stopping?.generation == generation, stopping?.turn == target {
+                stopping = nil
+                resumeDeferredNavigation()
+            }
+        }
         do {
             var body: [String: Any] = [:]
             if selectedAgentProvider == .codex {
-                guard let currentTurnID else {
+                guard let currentTurnID = target else {
                     localError = cloudexLocalized("无法确认当前回合，请刷新后再试")
                     await loadThread(selectedThreadID, force: true)
                     return
@@ -6494,13 +6527,14 @@ final class AppViewModel: ObservableObject {
                 body["expectedTurnId"] = currentTurnID
             }
             let _: EmptyResponse = try await client.post(client.threadPath(selectedThreadID, action: "stop"), json: body)
-            guard threadOpenGeneration == generation else { return }
+            guard threadOpenGeneration == generation, currentTurnID == target else { return }
             status = cloudexLocalized("已请求停止当前任务")
         } catch {
-            guard threadOpenGeneration == generation else { return }
+            guard threadOpenGeneration == generation, currentTurnID == target else { return }
             status = cloudexLocalized("停止失败：%@", error.localizedDescription)
         }
         await loadThread(selectedThreadID, force: true)
+        guard threadOpenGeneration == generation else { return }
         await refresh()
     }
 

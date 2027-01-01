@@ -968,6 +968,164 @@ final class CloudexUITests: XCTestCase {
             app.terminate()
         }
     }
+    func testQueueEditKeepsLocalTextWhenANewerEventOvertakesTheReply() {
+        continueAfterFailure = false
+        let newer = "更新地图前先检查网络"
+        previewFixture(["reset": true, "account": "east", "seedEditor": true, "editBeforeReply": newer])
+        let app = XCUIApplication()
+        defer { app.terminate(); previewFixture(["reset": true, "account": "off"]) }
+        app.launchArguments = ["--ui-live-history", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["CLOUDEX_TEST_PROFILE_ID"] = UUID().uuidString
+        app.launch()
+        let editor = app.textViews["queue-edit-input"]
+        let edit = app.buttons["queue-actions-walk-later"]
+        let original = conversationRow("查看东侧步道", in: app)
+        func openEdit() {
+            XCTAssertTrue(original.waitForExistence(timeout: 8))
+            original.tap()
+            XCTAssertTrue(edit.waitForExistence(timeout: 7))
+            edit.tap()
+            app.buttons["修改"].tap()
+            XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        }
+        openEdit()
+        let local = "check first"
+        replaceText(editor, with: local)
+        app.buttons["queue-edit-save"].tap()
+        XCTAssertTrue(app.staticTexts["queue-edit-latest"].waitForExistence(timeout: 6))
+        XCTAssertEqual(editor.value as? String, local)
+        XCTAssertEqual(app.staticTexts["queue-edit-latest"].label, newer)
+        previewFixture(["account": "west"])
+        XCTAssertTrue(conversationRow("查看西侧步道", in: app).waitForExistence(timeout: 8))
+        previewFixture(["account": "east"])
+        openEdit()
+        XCTAssertEqual(editor.value as? String, newer)
+        let restore = app.buttons["recover-interrupted-edit"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 4))
+        restore.tap()
+        XCTAssertEqual(editor.value as? String, local)
+        XCTAssertEqual(app.staticTexts["queue-edit-latest"].label, newer)
+        let replace = app.buttons["queue-edit-save"]
+        XCTAssertEqual(replace.label, "替换")
+        XCTAssertEqual(previewFixture()["queueEdits"] as? Int, 1)
+
+        // A second update and cancellation may remove the item from the
+        // visible queue before our own older successful POST returns.
+        previewFixture(["editBeforeReply": "任务改期", "cancelBeforeReply": true])
+        replace.tap()
+        app.buttons["确认替换"].tap()
+        let warning = app.staticTexts["queue-edit-error"]
+        XCTAssertTrue(warning.waitForExistence(timeout: 6))
+        XCTAssertEqual(warning.label, "这条消息已无法修改。")
+        XCTAssertFalse(replace.exists)
+        let copy = app.buttons["queue-edit-copy"]
+        XCTAssertTrue(copy.isHittable && copy.isEnabled)
+        XCTAssertEqual(copy.label, "复制消息")
+        XCTAssertEqual(editor.value as? String, local)
+        XCTAssertEqual(previewFixture()["queueEdits"] as? Int, 2)
+        snapshot("queue-edit-retired")
+    }
+
+    func testQueueEditChecksOtherDevicesChangesBeforeReplacing() throws {
+        continueAfterFailure = false
+        previewFixture(["reset": true])
+        let app = XCUIApplication()
+        defer { app.terminate(); previewFixture(["reset": true]) }
+        app.launchArguments = ["--ui-fixture", "--ui-queue-fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["展开CV"].waitForExistence(timeout: 10))
+        app.buttons["展开CV"].tap()
+        conversationRow("布局回归 CV", in: app).tap()
+        let input = app.textViews["message-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("map")
+        app.buttons["queue-draft"].tap()
+        XCTAssertTrue(app.staticTexts["排队中"].waitForExistence(timeout: 5))
+        func item() throws -> [String: Any] {
+            let items = try XCTUnwrap(previewFixture()["items"] as? [[String: Any]])
+            XCTAssertEqual(items.count, 1)
+            return try XCTUnwrap(items.first)
+        }
+        func savedMessage() throws -> String {
+            try XCTUnwrap((try item()["body"] as? [String: Any])?["message"] as? String)
+        }
+        let id = try XCTUnwrap(try item()["id"] as? String)
+        app.buttons["queue-actions-" + id].tap()
+        app.buttons["修改"].tap()
+        let editor = app.textViews["queue-edit-input"]
+        let save = app.buttons["queue-edit-save"]
+        let confirm = app.buttons["确认替换"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertFalse(save.isEnabled)
+        let mine = "Download maps over Wi-Fi only"
+        replaceText(editor, with: mine)
+        previewFixture(["busyEditor": true])
+        save.tap()
+        let warning = app.staticTexts["queue-edit-error"]
+        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        XCTAssertEqual(warning.label, "另一台设备正在操作，请稍后重试。")
+        XCTAssertTrue(save.isEnabled)
+        XCTAssertEqual(editor.value as? String, mine)
+        XCTAssertEqual(try savedMessage(), "map")
+        let theirs = "下载离线地图前，先备份已收藏的路线。"
+        previewFixture(["concurrentEdit": theirs])
+        save.tap()
+        let comparison = app.staticTexts["queue-edit-latest"]
+        XCTAssertTrue(comparison.waitForExistence(timeout: 6))
+        XCTAssertEqual(comparison.label, theirs)
+        XCTAssertEqual(editor.value as? String, mine)
+        XCTAssertEqual(try savedMessage(), theirs)
+        XCTAssertEqual(save.label, "替换")
+        snapshot("queue-edit-comparison")
+        // The selectable text exposes its whole form row as a single target.
+        XCTAssertEqual(comparison.frame.midX, editor.frame.midX, accuracy: 1)
+        XCTAssertEqual(comparison.frame.minX, app.frame.minX + 16, accuracy: 1)
+        XCTAssertEqual(editor.frame.minX, comparison.frame.minX + 16, accuracy: 1)
+        XCTAssertFalse(app.buttons["queue-edit-read-more"].exists)
+        XCTAssertLessThan(comparison.frame.maxY, editor.frame.minY)
+        save.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
+        XCTAssertEqual(previewFixture()["queueEdits"] as? Int, 2)
+        // The version being reviewed can itself change before the user confirms.
+        let newer = """
+        只在接入无线网络后更新离线地图。如果网络中断，请保留已下载的部分，等连接恢复后继续。
+
+        1. 先备份已收藏的路线，记录每条路线的名称和最后修改时间。
+        2. 检查手机剩余空间。空间不足时，列出可以清理的地图包，等我确认。
+        3. 下载完成后核对地图版本，检查路线是否仍可离线使用。
+
+        完成后列出更新的区域和本次下载量。若有失败的区域，说明原因，不要删除旧版本。
+        """
+        previewFixture(["concurrentEdit": newer])
+        confirm.tap()
+        let readMore = app.buttons["queue-edit-read-more"]
+        XCTAssertTrue(readMore.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(readMore.frame.height, 44)
+        XCTAssertTrue(readMore.isHittable)
+        XCTAssertLessThan(readMore.frame.maxY, editor.frame.minY)
+        XCTAssertTrue(editor.isHittable && save.isHittable)
+        XCTAssertEqual(editor.value as? String, mine)
+        XCTAssertEqual(try savedMessage(), newer)
+        snapshot("queue-edit-comparison-long")
+        readMore.tap()
+        let whole = app.staticTexts["queue-edit-full-text"]
+        XCTAssertTrue(whole.waitForExistence(timeout: 5))
+        XCTAssertEqual(whole.label, newer)
+        snapshot("queue-edit-comparison-detail")
+        app.navigationBars["队列中的消息"].buttons.firstMatch.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertEqual(editor.value as? String, mine)
+        XCTAssertEqual(previewFixture()["queueEdits"] as? Int, 3)
+        save.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
+        confirm.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 6))
+        XCTAssertEqual(try savedMessage(), mine)
+        XCTAssertEqual(try item()["id"] as? String, id)
+        XCTAssertEqual(previewFixture()["queueEdits"] as? Int, 4)
+    }
+
     func testQueueEditLostReplyKeepsChangesUntilManualRetry() throws {
         continueAfterFailure = false
         previewFixture(["reset": true])
@@ -1054,6 +1212,40 @@ final class CloudexUITests: XCTestCase {
         XCTAssertEqual(value.replacingOccurrences(of: "!", with: ""), expected)
     }
 
+    func testTypingDuringTheFirstSendCannotQueueAheadOfIt() throws {
+        continueAfterFailure = false
+        previewFixture(["reset": true, "fastMessage": true, "holdFirstMessage": true])
+        let app = XCUIApplication()
+        defer { app.terminate(); previewFixture(["reset": true]) }
+        app.launchArguments = ["--ui-fixture", "--ui-preview-fixture", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        XCTAssertTrue(app.buttons["展开CV"].waitForExistence(timeout: 10))
+        app.buttons["展开CV"].tap()
+        conversationRow("布局回归 CV", in: app).tap()
+        let input = app.textViews["message-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("first")
+        app.buttons["发送消息"].tap()
+        input.typeText("second")
+        let enqueue = app.buttons["queue-draft"]
+        XCTAssertTrue(enqueue.waitForExistence(timeout: 4))
+        XCTAssertFalse(enqueue.isEnabled)
+        XCTAssertEqual(input.value as? String, "second")
+        let pending = previewFixture()
+        XCTAssertEqual(pending["messageWrites"] as? Int, 1)
+        XCTAssertEqual((pending["items"] as? [[String: Any]])?.count, 0)
+        previewFixture(["fastMessage": true])
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: enqueue)
+        wait(for: [ready], timeout: 5)
+        XCTAssertEqual(input.value as? String, "second")
+        enqueue.tap()
+        XCTAssertTrue(app.staticTexts["排队中"].waitForExistence(timeout: 5))
+        let items = try XCTUnwrap(previewFixture()["items"] as? [[String: Any]])
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual((items.first?["body"] as? [String: Any])?["message"] as? String, "second")
+    }
+
     func testFastSendDoubleTapDoesNotInterruptNewTurn() {
         verifyRapidSend(immediateReply: false)
     }
@@ -1064,7 +1256,7 @@ final class CloudexUITests: XCTestCase {
 
     private func verifyRapidSend(immediateReply: Bool) {
         continueAfterFailure = false
-        previewFixture(["reset": true, "fastMessage": true])
+        previewFixture(["reset": true, "fastMessage": true, "slowStop": immediateReply])
         let app = XCUIApplication()
         defer { app.terminate(); previewFixture(["reset": true]) }
         app.launchArguments = ["--ui-fixture", "--ui-preview-fixture", "-AppleLanguages", "(zh-Hans)"]
@@ -1094,7 +1286,8 @@ final class CloudexUITests: XCTestCase {
         XCTAssertEqual(sent["messageWrites"] as? Int, immediateReply ? 0 : 1)
         XCTAssertEqual(sent["stopWrites"] as? Int, 0)
         XCTAssertTrue(stop.isEnabled && stop.isHittable)
-        stop.tap()
+        if immediateReply { stop.doubleTap() }
+        else { stop.tap() }
         let stopped = previewFixture()
         XCTAssertEqual(stopped["stopWrites"] as? Int, 1)
         XCTAssertEqual(stopped["stopTarget"] as? String, "fast-turn")
