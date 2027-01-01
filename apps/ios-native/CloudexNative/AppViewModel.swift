@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import SwiftUI
 import UIKit
 import WidgetKit
@@ -99,9 +100,39 @@ enum AttachmentImageCache {
     #endif
 }
 
+// A single, in-memory sample of the existing foreground health check. Only
+// the status page observes its clock, so chat rows don't refresh on every tick.
+@MainActor
+final class SyncDiagnostics: ObservableObject {
+    private struct Sample {
+        let date: Date
+        let health: HealthResponse?
+        let elapsed: Int?
+    }
+
+    @Published private var sample: Sample?
+    var checkedAt: Date? { sample?.date }
+    var elapsedMs: Int? { sample?.elapsed }
+    var reachability: Bool? { sample.map { $0.health?.ok == true } }
+    var historySource: String? { sample?.health?.historySource }
+    var compressedHistory: Bool? { sample?.health?.compressedHistory }
+    var codexConnected: Bool? { sample?.health?.codexConnected }
+
+    func record(_ health: HealthResponse?, startedAt: ContinuousClock.Instant) {
+        let elapsed = startedAt.duration(to: .now).components
+        let ms = elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000
+        sample = Sample(date: Date(), health: health, elapsed: health == nil ? nil : max(1, Int(ms)))
+    }
+
+    func reset() { sample = nil }
+}
+
 @MainActor
 final class AppViewModel: ObservableObject {
     private let isReadOnlyViewer: Bool
+    var activityPreferences: ChatDetailPreferences {
+        isReadOnlyViewer || selectedThread?.isSubagent == true ? chatDetails.inspectingActivity : chatDetails
+    }
     var isReadOnlyConversation: Bool { isReadOnlyViewer || selectedThread?.isSubagent == true || selectedThread?.canAcceptDirectInput == false }
     enum ConversationLoadState: Equatable {
         case idle, loading, ready, syncing, failed(String)
@@ -133,9 +164,13 @@ final class AppViewModel: ObservableObject {
     private var conversationModel: (id: String, effort: String?, updatedAt: Double) = ("", nil, 0)
     @Published var codexMode: CodexExecutionMode
     @Published var claudeMode: ClaudeExecutionMode
-    @Published private(set) var pinnedThreadIDs: Set<String>
+    @Published private(set) var pinnedThreadIDs: Set<String> = []
+    private var pendingLegacyPins: Set<String> = []
     @Published var projects: [CloudexProject] = [] {
-        didSet { updateSelectedSnapshot() }
+        didSet {
+            updateSelectedSnapshot()
+            migrateLegacyPins()
+        }
     }
     @Published var renderedMessages: [ChatMessage] = []
     @Published private(set) var isPreparingInitialMessages = false
@@ -143,12 +178,13 @@ final class AppViewModel: ObservableObject {
     @Published var models: [CodexModel] = []
     @Published var selectedProjectCWD: String?
     @Published private var liveUsage: CloudexUsage?
-    var displayedUsage: CloudexUsage? { liveUsage ?? selectedThread?.usage }
+    var displayedUsage: CloudexUsage? { liveUsage ?? latestDetail?.thread.usage }
     var conversationGeneration: Int { threadOpenGeneration }
     @Published var selectedThreadID: String? {
         didSet {
             guard oldValue != selectedThreadID else { return }
             updateSelectedSnapshot()
+            scheduleTaskSnapshot()
             presentedInput = nil
             resetConversationControls()
         }
@@ -169,13 +205,8 @@ final class AppViewModel: ObservableObject {
     }
     @Published var detail: ThreadDetail? {
         didSet {
-            if let detail, detail.thread.id == selectedThreadID, !composerDraft.unresolved.isEmpty {
-                // Duplicate text is common. Only an exact user message receipt can clear a saved send.
-                for message in composerDraft.unresolved where hasPersistedOutgoing(message) {
-                    composerDraft.finish(message.id, at: composerDraft.key)
-                    if pendingOutgoing?.id == message.id { pendingOutgoing = nil }
-                }
-            }
+            directoryChanged.send()
+            if searchReturnDetail == nil { reconcilePersistedOutgoing() }
             rebuildRenderedMessages()
         }
     }
@@ -188,9 +219,69 @@ final class AppViewModel: ObservableObject {
         didSet { if oldValue != pendingSteerDraft { composerDraft.saveSteering(pendingSteerDraft) } }
     }
     @Published var status = cloudexLocalized("未连接")
-    @Published var isServerReachable = false
+    @Published var isServerReachable = false {
+        didSet { if !isServerReachable { updateThreadCapabilities(nil) } }
+    }
+    let readStates = DirectoryReadStates()
+    @Published private(set) var supportsThreadRename = false
+    @Published private(set) var supportsThreadUnarchive = false
+    @Published private(set) var supportsCLIThreadUnarchive = false
+    var canShowArchives: Bool {
+        selectedAgentProvider == .codex ? supportsThreadUnarchive : supportsCLIThreadUnarchive
+    }
+    @Published private(set) var archivesLocally = false
+
+    // Only a visible inspector subscribes. Never persist objectives or trigger
+    // another history read when a goal changes during a running turn.
+    let threadGoalEvents = PassthroughSubject<ThreadGoalEvent, Never>()
+    @Published private(set) var supportsThreadGoal = false
+    var goalThreadID: String? {
+        guard supportsThreadGoal, isServerReachable, !isReadOnlyConversation,
+              let thread = selectedThread, thread.isCodexMain, thread.id == selectedThreadID else { return nil }
+        return thread.id
+    }
+
+    func readGoal(_ id: String) async throws -> ThreadGoal? {
+        guard id == goalThreadID else { throw CancellationError() }
+        #if DEBUG
+        if Self.usingLocalFixtures, ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
+            guard ProcessInfo.processInfo.arguments.contains("--ui-goal-fixture"), id == "workspace-0-0" else { return nil }
+            return ThreadGoal(threadId: id, objective: "断线后保留未发草稿，重新连上时从上次读到的位置继续。",
+                              status: "active", tokenBudget: 60000, tokensUsed: 24860, timeUsedSeconds: 438, updatedAt: 1)
+        }
+        #endif
+        let generation = threadOpenGeneration
+        let response: ThreadGoalResponse
+        do {
+            response = try await routedGet(client.threadPath(id, action: "goal"))
+        } catch APIClientError.server(status: 501, message: _) {
+            // A newly connected controller may discover an older Codex peer.
+            if generation == threadOpenGeneration && goalThreadID == id { supportsThreadGoal = false }
+            return nil
+        }
+        guard id == goalThreadID, generation == threadOpenGeneration else { throw CancellationError() }
+        guard response.goal?.valid(for: id) != false else { throw APIClientError.invalidResponse }
+        return response.goal
+    }
+
+    private func updateThreadCapabilities(_ health: HealthResponse?) {
+        readStates.setAvailable(health?.threadReadState == true && !isReadOnlyViewer)
+        let rename = health?.threadRename == true && !isReadOnlyViewer
+        let unarchive = health?.threadUnarchive == true && !isReadOnlyViewer
+        let localRestore = health?.cliThreadUnarchive == true && !isReadOnlyViewer
+        let local = health?.historySource == "cli-local"
+        let goal = health?.threadGoal == true && !isReadOnlyViewer
+        if supportsThreadGoal != goal { supportsThreadGoal = goal }
+        if supportsThreadRename != rename { supportsThreadRename = rename }
+        if supportsThreadUnarchive != unarchive { supportsThreadUnarchive = unarchive }
+        if supportsCLIThreadUnarchive != localRestore { supportsCLIThreadUnarchive = localRestore }
+        if archivesLocally != local { archivesLocally = local }
+    }
     @Published private var sendingRequestID: UUID?
-    var isBusy: Bool { sendingRequestID != nil }
+    @Published private var stopping: (generation: Int, turn: String?)?
+    var isBusy: Bool {
+        sendingRequestID != nil || (stopping?.generation == threadOpenGeneration && active && stopping?.turn == currentTurnID)
+    }
     @Published var isOpeningThread = false
     @Published private(set) var isLoadingOlderTurns = false
     @Published var isCreatingNew = false
@@ -203,11 +294,57 @@ final class AppViewModel: ObservableObject {
     @Published var attachedFiles: [RemoteFileEntry] = [] {
         didSet { if oldValue != attachedFiles { composerDraft.saveFiles(attachedFiles) } }
     }
-    @Published var pendingApprovals: [ApprovalRequest] = []
-    @Published var pendingInputs: [InputRequest] = []
+    @Published private(set) var approvalFailures: [String: String] = [:]
+    @Published var pendingApprovals: [ApprovalRequest] = [] {
+        didSet {
+            // An RPC id may be reused. Keep a failure only for the exact unanswered request.
+            for previous in oldValue where approvalFailures[previous.id] != nil && !pendingApprovals.contains(previous) {
+                approvalFailures[previous.id] = nil
+            }
+            scheduleTaskSnapshot()
+        }
+    }
+    // Volatile only. A new key, changed request or host must retire the previous draft.
+    struct QuestionDraft {
+        var values: [String: String] = [:]
+        var options: [String: String] = [:]
+    }
+    private var questionDrafts: [String: QuestionDraft] = [:]
+
+    func questionDraft(for input: InputRequest) -> QuestionDraft {
+        guard input.isQuestion, input.canRespond, let key = input.requestKey,
+              pendingInputs.contains(input) else { return QuestionDraft() }
+        return questionDrafts[key] ?? QuestionDraft()
+    }
+
+    func keepQuestionDraft(_ draft: QuestionDraft, for input: InputRequest) {
+        guard input.isQuestion, input.canRespond, let key = input.requestKey, pendingInputs.contains(input),
+              let questions = input.questions else { return }
+        let allowed = Set(questions.compactMap { $0.isSecret == true ? nil : $0.id })
+        questionDrafts[key] = QuestionDraft(values: draft.values.filter { allowed.contains($0.key) },
+                                            options: draft.options.filter { allowed.contains($0.key) })
+    }
+
+    @Published var pendingInputs: [InputRequest] = [] {
+        didSet {
+            for old in oldValue where !pendingInputs.contains(old) {
+                if let key = old.requestKey { questionDrafts[key] = nil }
+            }
+            scheduleTaskSnapshot()
+        }
+    }
+    @Published private(set) var resolvingTask: UUID?
+    private var taskSyncTime: Date?
+    private var taskSnapshotScheduled = false
+    var widgetLinks: WidgetLinks {
+        #if DEBUG
+        // The composer is reset at launch. Widget links must survive a cold launch.
+        if Self.usingLocalFixtures { return WidgetLinks(defaults: UserDefaults(suiteName: "cloudex.ui.links")!) }
+        #endif
+        return WidgetLinks(defaults: .standard)
+    }
     @Published var presentedInput: InputRequest?
     @Published var systemMessages: [ChatMessage] = [] { didSet { rebuildRenderedMessages() } }
-    @Published var messageIndex: [MessageIndexItem] = []
     @Published var pendingMessageJump: PendingMessageJump?
     @Published var threadNavigationRequest: ThreadNavigationRequest?
     @Published var notifyApprovals: Bool
@@ -229,28 +366,48 @@ final class AppViewModel: ObservableObject {
         #endif
     }
     @Published private(set) var serverProfiles: [ServerProfile] = []
-    @Published private(set) var serverOverviews: [ServerOverview] = []
+    @Published private(set) var serverOverviews: [String: ServerOverview] = [:]
     @Published private(set) var pendingShares: [SharedItem] = []
+    private var inboxRevision = 0
+    #if DEBUG
+    private var fixtureInboxURL: URL?
+    #endif
     @Published var selectedServerProfileID: String? {
         didSet {
-            if selectedServerProfileID != oldValue { clearModelCatalog() }
+            guard selectedServerProfileID != oldValue else { return }
+            clearModelCatalog()
+            restorePins()
         }
     }
 
     private let globalSSE = SSEClient()
     private let threadSSE = SSEClient()
+    let syncDiagnostics = SyncDiagnostics()
+    var globalStreamOpen: Bool { globalSSE.isOpen }
+    var selectedThreadStreamOpen: Bool? { selectedThreadID == nil ? nil : threadSSE.isOpen }
     private var threadLease: ThreadStreamLease?
     private var networkWasUnavailable = false
     private let conversationCache: LocalConversationCache
     private var cacheCheckpointTask: Task<Void, Never>?
-    private var replayedMessageText: [String: String] = [:]
+    private struct TurnItemKey: Hashable {
+        let turnID: String?
+        let id: String
+    }
+    private var replayedMessageText: [TurnItemKey: String] = [:]
     private var replayNeedsRefresh = false
     private var cachedOlderTurns: [CloudexTurn] = []
     private var lastCachedConversation: CachedThreadDetail?
     private var detailRequestInFlight: UUID?
     private var detailRefreshPending = false
     private var detailPageTask: Task<ThreadDetail, Error>?
-    private var searchReturnDetail: ThreadDetail?
+    private var searchReturnDetail: ThreadDetail? {
+        didSet {
+            directoryChanged.send()
+            if searchReturnDetail != nil { reconcilePersistedOutgoing() }
+        }
+    }
+    private var latestDetail: ThreadDetail? { searchReturnDetail ?? detail }
+    var isViewingSearchWindow: Bool { searchReturnDetail != nil }
     private var refreshGeneration: Int?
     private var initialCacheLoadGeneration: Int?
     private var pollTask: Task<Void, Never>?
@@ -268,24 +425,31 @@ final class AppViewModel: ObservableObject {
     private var threadReplayIsIncremental = false
     private var threadEventRevision = 0
     private var projectEventRevision = 0
+    private var directoryScope: UUID?
     private var approvalEventRevision = 0
     private var inputEventRevision = 0
     private var pendingRequestsGeneration: Int?
     private var detailLoadGeneration = 0
     private var threadOpenGeneration = 0
     private var olderTurnsLoadGeneration = 0
-    private var liveMessageTurnIDs: [String: String] = [:]
-    private var summaryPartIndices: [String: Int] = [:]
-    private var suppressedCompactionMessageIDs = Set<String>()
+    private var olderTurnsPageTask: Task<ThreadDetail, Error>?
+    private var summaryPartIndices: [TurnItemKey: Int] = [:]
+    private var suppressedCompactionMessageIDs = Set<TurnItemKey>()
     private var liveOrderingClock: Double = 0
     private var activeTurnNotificationKeys: [String: String] = [:]
     private var sentTaskResultNotificationKeys = Set<String>()
     private var renderedMessagesRebuildTask: Task<Void, Never>?
+    private var nextLiveRefresh = ContinuousClock.now
     private var eventReloadTask: Task<Void, Never>?
     private var nextEventRead: ContinuousClock.Instant?
-    private var terminalReloadPending = false
-    private var lastTerminalTurnID: String?
-    private var removedItemIDs: Set<String> = []
+    private enum HistoryNotice { case directory, history }
+    private var pendingHistoryNotice: HistoryNotice?
+    private var terminalReloadTask: Task<Void, Never>?
+    // Several turns can finish while the latest page still shows the first running.
+    // Forget these IDs whenever we leave or reset this conversation.
+    private var finishedTurnIDs = Set<String>()
+    // Older controllers omit the turn ID. A nil entry covers the entire thread.
+    private var removedTurnsByItem: [String: Set<String?>] = [:]
     private var historyGeneration = 0
     private var renderEpoch = 0
     private var renderRequestID = 0
@@ -314,7 +478,6 @@ final class AppViewModel: ObservableObject {
         claudeMode = ClaudeExecutionMode(
             rawValue: defaults.string(forKey: "cloudex.claudeMode") ?? ""
         ) ?? .manual
-        pinnedThreadIDs = Set(defaults.stringArray(forKey: "cloudex.pinnedThreadIDs") ?? [])
         notifyApprovals = defaults.object(forKey: "cloudex.notifyApprovals") as? Bool ?? true
         notifyTaskSuccess = defaults.object(forKey: "cloudex.notifyTaskSuccess") as? Bool ?? true
         notifyTaskFailure = defaults.object(forKey: "cloudex.notifyTaskFailure") as? Bool ?? true
@@ -329,6 +492,7 @@ final class AppViewModel: ObservableObject {
             selectedAgentProvider = parent.selectedAgentProvider
             models = parent.models
             modelsLoaded = parent.modelsLoaded
+            directoryScope = parent.directoryScope
             projects = parent.projects
             chatDetails = parent.chatDetails
             isServerReachable = parent.isServerReachable
@@ -337,6 +501,15 @@ final class AppViewModel: ObservableObject {
         } else {
             profilesLoaded = Self.usingLocalFixtures
             if !profilesLoaded { beginProfileLoad() }
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--ui-live-history") {
+                let fixtureID = ProcessInfo.processInfo.environment["CLOUDEX_TEST_PROFILE_ID"].flatMap(UUID.init(uuidString:))
+                let host = ServerProfile(id: (fixtureID ?? UUID()).uuidString, name: "Mac",
+                                         lanURL: "http://127.0.0.1:18089", tailscaleURL: "", token: "", connectionMode: .lan)
+                serverProfiles = [host]
+                bindProfile(host)
+            }
+            #endif
         }
         rebuildRenderedMessages()
     }
@@ -383,7 +556,7 @@ final class AppViewModel: ObservableObject {
             }
             serverProfiles = profiles
             overviewGeneration += 1
-            serverOverviews.removeAll { overview in !profiles.contains { $0.id == overview.id } }
+            serverOverviews = serverOverviews.filter { id, _ in profiles.contains { $0.id == id } }
             profileStorageError = nil
             return true
         } catch {
@@ -408,7 +581,10 @@ final class AppViewModel: ObservableObject {
     }
 
     private func bindProfile(_ profile: ServerProfile?) {
-        if selectedServerProfileID != profile?.id { selectDraft(profileID: profile?.id, target: nil) }
+        if selectedServerProfileID != profile?.id {
+            hostAgentProviders = nil
+            selectDraft(profileID: profile?.id, target: nil)
+        }
         selectedServerProfileID = profile?.id
         if !Self.usingLocalFixtures { UserDefaults.standard.set(profile?.id, forKey: "cloudex.selectedServerProfileID") }
         lanServerURL = normalizedURL(profile?.lanURL ?? "")
@@ -419,17 +595,22 @@ final class AppViewModel: ObservableObject {
     }
 
     private func restoreProjectsIfNeeded() async {
-        guard let profile = selectedServerProfileID, projects.isEmpty else { return }
+        guard let profile = selectedServerProfileID, projects.isEmpty, taskSyncTime == nil else { return }
         let generation = connectionGeneration
+        let scope = directoryScope, revision = projectEventRevision
         let cache = conversationCache
-        let cached = await Task.detached(priority: .userInitiated) { cache.loadProjects(profileID: profile) }.value
-        guard selectedServerProfileID == profile, generation == connectionGeneration, projects.isEmpty, let cached else { return }
+        let cached = await Task.detached(priority: .userInitiated) { cache.loadProjects(profileID: profile, scope: scope) }.value
+        // An empty, freshly synced directory must also supersede a nonempty cached one.
+        guard selectedServerProfileID == profile, generation == connectionGeneration,
+              scope == directoryScope, revision == projectEventRevision,
+              taskSyncTime == nil, projects.isEmpty, let cached else { return }
         projects = cached
     }
 
     private let temporaryProfileID = UUID().uuidString
     var client: APIClient {
-        APIClient(serverURL: serverURL, token: authToken, profileID: selectedServerProfileID ?? temporaryProfileID)
+        APIClient(serverURL: serverURL, token: authToken, profileID: selectedServerProfileID ?? temporaryProfileID,
+                  directoryScope: directoryScope)
     }
     var activeServerProfile: ServerProfile? {
         serverProfiles.first { $0.id == selectedServerProfileID }
@@ -450,8 +631,48 @@ final class AppViewModel: ObservableObject {
     var selectedSubagents: [CloudexThread] {
         selectedThreadSnapshot?.subagents ?? selectedThread?.subagents ?? []
     }
+
+    // A fork is a separate writable root. Resolve the link against the current
+    // host's visible roots, never against untrusted IDs from older snapshots.
+    var sourceConversation: CloudexThread? {
+        guard !isReadOnlyConversation, selectedAgentProvider == .codex,
+              let current = selectedThread, current.id == selectedThreadID,
+              let id = current.forkedFromId ?? searchReturnDetail?.thread.forkedFromId
+                ?? selectedThreadSnapshot?.forkedFromId, id != current.id else { return nil }
+        return projects.lazy.flatMap(\.threads).first {
+            $0.id == id && $0.agentProvider == .codex && !$0.isSubagent && $0.canAcceptDirectInput != false
+        }
+    }
+
+    func openSourceConversation(_ id: String, from threadID: String?) async {
+        guard threadID == selectedThreadID, !isBusy, let origin = sourceConversation, origin.id == id,
+              let project = projects.first(where: { $0.threads.contains(origin) }) else { return }
+        clearMessageJumpRequest()
+        threadNavigationRequest = ThreadNavigationRequest(threadID: origin.id)
+        await openThread(origin, projectCWD: project.isNoProjectLike ? nil : project.cwd)
+    }
     var allThreads: [CloudexThread] { projects.flatMap(\.threads).filter { !$0.isSubagent } }
+    @Published private(set) var hostAgentProviders: [AgentProvider]?
+
+    private func updateHostProviders(_ health: HealthResponse) {
+        guard !isReadOnlyViewer else { return }
+        let providers = AgentProvider.options(for: health.agentProvider)
+        if providers != hostAgentProviders { hostAgentProviders = providers }
+        // Correct a previous host's preference only while the directory is idle.
+        // Calling selectAgentProvider here would start a chat and claim a draft.
+        guard let providers, let fallback = providers.first, !providers.contains(selectedAgentProvider),
+              selectedThreadID == nil, !isOpeningThread, !isCreatingNew, !isBusy,
+              draft.isEmpty, pendingSteerDraft.isEmpty, attachedFiles.isEmpty else { return }
+        selectedAgentProvider = fallback
+        applyConversationModel(nil, reset: true)
+    }
+
     var availableAgentProviders: [AgentProvider] {
+        if let hostAgentProviders {
+            // Keep the picker usable if a late check arrives during editing.
+            return hostAgentProviders.contains(selectedAgentProvider)
+                ? hostAgentProviders : [selectedAgentProvider] + hostAgentProviders
+        }
         let found = Set(allThreads.map(\.agentProvider)).union(models.map(\.agentProvider))
         return AgentProvider.allCases.filter { found.contains($0) || $0 == selectedAgentProvider }
     }
@@ -466,14 +687,14 @@ final class AppViewModel: ObservableObject {
     var active: Bool {
         if liveRunning { return true }
         let latest = searchReturnDetail ?? detail
-        if let lastTerminalTurnID, latest?.turns.last?.id == lastTerminalTurnID { return false }
+        if let id = latest?.turns.last?.id, finishedTurnIDs.contains(id) { return false }
         return latest?.thread.isActive == true
     }
     var awaitingAction: Bool {
         guard selectedThreadID != nil else { return false }
-        return (selectedThreadSnapshot ?? selectedThread)?.awaitingAction == true
+        return (selectedThreadSnapshot ?? latestDetail?.thread)?.workStatus(requests: []) == .pending
             || pendingApprovals.contains { ownsRequest(for: $0.threadId) }
-            || visibleInput != nil
+            || visibleInput?.blocksTask == true
     }
     var selectedModel: CodexModel? {
         models.first { $0.agentProvider == selectedAgentProvider && $0.identifier == selectedModelID }
@@ -513,7 +734,14 @@ final class AppViewModel: ObservableObject {
         return (selectedThreadSnapshot ?? selectedThread)?.descendant(withID: threadID)
     }
 
-    var visibleInput: InputRequest? { pendingInputs.first { ownsRequest(for: $0.threadId) } }
+    var visibleInputs: [InputRequest] { pendingInputs.filter { ownsRequest(for: $0.threadId) } }
+    var visibleInput: InputRequest? {
+        let inputs = visibleInputs
+        return inputs.first(where: \.blocksTask) ?? inputs.first
+    }
+    var waitingThreadIDs: Set<String> {
+        Set(pendingApprovals.compactMap(\.threadId) + pendingInputs.compactMap(\.waitingThreadID))
+    }
     var visibleApprovals: [ApprovalRequest] {
         pendingApprovals.filter { ownsRequest(for: $0.threadId) }
             .sorted { left, right in
@@ -523,7 +751,9 @@ final class AppViewModel: ObservableObject {
 
     var navigationTitle: String {
         if isCreatingNew { return cloudexLocalized("新对话") }
-        return isReadOnlyConversation ? (selectedThread?.agentTitle ?? "Cloudex") : (selectedThread?.title ?? "Cloudex")
+        if isReadOnlyConversation { return selectedThread?.agentTitle ?? "Cloudex" }
+        if let current = selectedThreadSnapshot, current.name?.isEmpty == false { return current.title }
+        return selectedThread?.title ?? selectedThreadSnapshot?.title ?? "Cloudex"
     }
 
     var projectTitle: String { selectedProject?.displayName ?? cloudexLocalized("选择项目") }
@@ -537,17 +767,20 @@ final class AppViewModel: ObservableObject {
         return ["inprogress", "in_progress", "active", "running"].contains(status)
     }
 
-    private var currentTurnID: String? {
+    var currentTurnID: String? {
         guard active, let selectedThreadID else { return nil }
         if liveRunning, let current = activeTurnNotificationKeys[selectedThreadID] { return current }
         if let turn = (searchReturnDetail ?? detail)?.turns.last,
-           turn.id != lastTerminalTurnID, isTurnInProgress(turn) { return turn.id }
+           !finishedTurnIDs.contains(turn.id), isTurnInProgress(turn) { return turn.id }
         return nil
     }
 
     private func recordRunningTurn(_ id: String?, for threadID: String) {
-        guard let id, !id.isEmpty, id != lastTerminalTurnID, selectedThreadID == threadID else { return }
+        guard let id, !id.isEmpty, !finishedTurnIDs.contains(id), selectedThreadID == threadID else { return }
         if activeTurnNotificationKeys[threadID] != id {
+            // The new turn may finish before the old terminal timer wakes.
+            terminalReloadTask?.cancel()
+            terminalReloadTask = nil
             activeTurnNotificationKeys[threadID] = id
             liveUsage = nil
         }
@@ -556,17 +789,19 @@ final class AppViewModel: ObservableObject {
 
     private func reconcileExecution(with page: ThreadDetail, threadID: String) {
         let last = page.turns.last
+        let alreadyFinished = last.map { finishedTurnIDs.contains($0.id) } ?? false
         if let current = activeTurnNotificationKeys[threadID], last?.id != current,
-           !page.turns.contains(where: { $0.id == current }),
-           !page.thread.isActive {
+           !page.turns.contains(where: { $0.id == current }) {
             // The controller can acknowledge a turn before Desktop persists it.
-            // Ignore that older snapshot until the first item or a terminal event.
-            if pendingOutgoing?.sourceTurnID == current || liveMessageTurnIDs.values.contains(current) { return }
+            // The previous turn may still be marked active in the directory.
+            if alreadyFinished { return }
+            if !page.thread.isActive,
+               pendingOutgoing?.sourceTurnID == current || liveMessages.contains(where: { $0.sourceTurnID == current }) { return }
         }
-        if page.thread.isActive, let last, isTurnInProgress(last), last.id != lastTerminalTurnID {
+        let running = page.thread.isActive && !alreadyFinished
+        if running, let last, isTurnInProgress(last) {
             recordRunningTurn(last.id, for: threadID)
         } else {
-            let running = page.thread.isActive && (lastTerminalTurnID == nil || lastTerminalTurnID != last?.id)
             if liveRunning != running { liveRunning = running }
             if !running {
                 activeTurnNotificationKeys.removeValue(forKey: threadID)
@@ -578,33 +813,108 @@ final class AppViewModel: ObservableObject {
     var isReceivingReply: Bool {
         guard active, !awaitingAction, let last = renderedMessages.last, last.role == .assistant,
               last.phase != "commentary", !last.text.isEmpty else { return false }
-        if let liveTurn = liveMessageTurnIDs[last.id] {
+        if let liveTurn = liveMessages.last(where: { $0.id == last.itemID && $0.sourceTurnID == last.sourceTurnID })?.sourceTurnID {
             return currentTurnID.map { $0 == liveTurn } ?? true
         }
         guard let currentTurnID else { return false }
         return last.sourceTurnID == currentTurnID
     }
 
+    // Only the current window is retained. A live delta does not change
+    // how the preceding shell commands, attachments and user text are parsed.
+    private typealias TimelineRows = (items: [TurnItem], rows: [ChatMessage?])
+    private var timelineByTurn: [String: TimelineRows] = [:]
+
+    private func persistedRows(_ items: [TurnItem], turnID: String) -> [ChatMessage?] {
+        let old = timelineByTurn[turnID]
+        if let old, old.items == items { return old.rows }
+        var inputs: [Int] = []
+        var rows = items.enumerated().map { index, item in
+            if item.type == "userMessage" { inputs.append(index) }
+            if let old, index < old.items.count, old.items[index] == item { return old.rows[index] }
+            return timelineMessage(from: item, turnID: turnID, fallbackIndex: index)
+        }
+        // Appending or withdrawing a steer changes whether the first input can be edited.
+        for index in inputs { rows[index]?.sharesTurnWithAnotherInput = inputs.count > 1 }
+        return rows
+    }
+
+    private func liveIndex(_ id: String, turnID: String?) -> Int? {
+        liveMessages.lastIndex { $0.id == id && (turnID == nil || $0.sourceTurnID == nil || $0.sourceTurnID == turnID) }
+    }
+
+    private func resolvedTurn(for message: ChatMessage, in turns: [CloudexTurn]) -> String? {
+        // Some older event streams supply an item ID before the turn ID.
+        message.sourceTurnID ?? turns.last { turn in
+            turn.items?.contains { item in
+                item.id == message.id || (message.isLiveArtifact && item.matchesArtifact(message.id))
+            } == true
+        }?.id
+    }
+
     private func buildMessages() -> [ChatMessage] {
         var result: [ChatMessage] = []
-        let liveByID = Dictionary(liveMessages.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-        let liveMessagesByTurn = Dictionary(grouping: liveMessages) { message in
-            liveMessageTurnIDs[message.id] ?? ""
+        var currentRows: [String: TimelineRows] = [:]
+        // The page around a search result is not contiguous with the latest
+        // turn. Retain its updates offscreen until the user returns.
+        let overlays = isViewingSearchWindow ? [] : liveMessages
+        let turns = detail?.turns ?? []
+        let turnIDs = Set(turns.map(\.id))
+        var liveByID: [TurnItemKey: ChatMessage] = [:]
+        var liveMessagesByTurn: [String: [ChatMessage]] = [:]
+        var newTurns: [ChatMessage] = []
+        for message in overlays {
+            guard let turnID = resolvedTurn(for: message, in: turns), turnIDs.contains(turnID) else {
+                newTurns.append(message)
+                continue
+            }
+            liveByID[TurnItemKey(turnID: turnID, id: message.id)] = message
+            liveMessagesByTurn[turnID, default: []].append(message)
         }
-        for turn in detail?.turns ?? [] {
+        for turn in turns {
             let items = turn.items ?? []
+            let persisted = persistedRows(items, turnID: turn.id)
+            currentRows[turn.id] = (items, persisted)
             let shouldFoldProcess = turn.status != nil && !isTurnInProgress(turn)
+            let stopped = turn.failureDescription != nil
+            let liveForTurn = liveMessagesByTurn[turn.id] ?? []
+            let unmatched: [ChatMessage]
+            if liveForTurn.isEmpty {
+                unmatched = []
+            } else {
+                let ids = Set(items.compactMap(\.id))
+                unmatched = liveForTurn.filter { message in
+                    guard !ids.contains(message.id) else { return false }
+                    if message.isLiveArtifact, items.contains(where: { $0.matchesArtifact(message.id) }) { return false }
+                    // Older HTTP snapshots may assign a different ID to an already
+                    // finished reply. Its explicit phase wins over an unlabelled echo.
+                    guard shouldFoldProcess, message.role == .assistant, !message.text.isEmpty else { return true }
+                    return !items.contains { item in
+                        item.type == "agentMessage" && (item.phase == "commentary") == (message.phase == "commentary")
+                            && normalizedMessageText(item.renderedText) == normalizedMessageText(message.text)
+                    }
+                }
+            }
+            // Match IDs before comparing fallback text. Both sources can contain
+            // the same progress item when a compact turn expands during replay.
+            func row(_ item: TurnItem, at index: Int) -> ChatMessage? {
+                if item.type != "userMessage", item.attachments?.isEmpty != false,
+                   let id = item.id, let live = liveByID[TurnItemKey(turnID: turn.id, id: id)] { return live }
+                if !shouldFoldProcess, item.type == "agentMessage",
+                   shouldHidePersistedLiveMessage(item, matching: unmatched) { return nil }
+                return persisted[index]
+            }
             let durationMessage = taskDurationMessage(for: turn)
             let compressedMessage = compressedMessage(for: turn)
             if shouldFoldProcess {
-                let finalAgentIndex = items.lastIndex(where: { $0.type == "agentMessage" && $0.phase == "final_answer" })
-                    ?? items.lastIndex(where: { $0.type == "agentMessage" })
+                var finalAgentIndex = turn.finalAnswerIndex
+                if let index = finalAgentIndex, items[index].phase == "commentary",
+                   unmatched.contains(where: { $0.phase == "final_answer" }) { finalAgentIndex = nil }
                 var processItems: [ChatMessage] = []
                 var finalMessage: ChatMessage?
 
                 for (index, item) in items.enumerated() {
-                    guard let persisted = timelineMessage(from: item, turnID: turn.id, fallbackIndex: index) else { continue }
-                    let message = liveByID[persisted.id] ?? persisted
+                    guard let message = row(item, at: index) else { continue }
                     if item.type == "userMessage" {
                         result.append(message)
                     } else if index == finalAgentIndex {
@@ -615,18 +925,21 @@ final class AppViewModel: ObservableObject {
                 }
                 // Keep the fine-grained execution rows captured from the live
                 // event stream even when the persisted session omits them.
-                let existingProcessIDs = Set(processItems.map(\.id))
-                let itemIDs = Set(items.compactMap(\.id))
-                let hasFinalAnswer = items.contains { $0.type == "agentMessage" && $0.phase == "final_answer" }
-                processItems.append(contentsOf: (liveMessagesByTurn[turn.id] ?? []).filter {
-                    ($0.role == .execution && !existingProcessIDs.contains($0.id)) ||
-                    ($0.role == .assistant && $0.phase != "final_answer" && hasFinalAnswer && !itemIDs.contains($0.id))
+                let hasFinalAnswer = finalAgentIndex != nil || unmatched.contains { $0.phase == "final_answer" }
+                processItems.append(contentsOf: unmatched.filter {
+                    $0.role == .execution || ($0.role == .assistant && $0.phase != "final_answer" && (stopped || hasFinalAnswer))
                 })
                 if let compressedMessage { processItems.append(compressedMessage) }
-                processItems = mergeSemanticExecutionItems(processItems)
+                // A terminal turn cannot still have an actively running tool.
+                for index in processItems.indices where processItems[index].executionState == .running {
+                    processItems[index].executionStatus = stopped ? "interrupted" : nil
+                }
+                processItems = ChatMessage.uniquelyIdentified(processItems)
 
-                if !processItems.isEmpty || (turn.processItemCount ?? 0) > 0 || durationMessage != nil {
-                    let summaryID = "\(turn.id)-process-summary"
+                let summaryID = "\(turn.id)-process-summary"
+                let hasProcess = !processItems.isEmpty || (turn.processItemCount ?? 0) > 0
+                    || !turn.processDetailsAreLoaded || expandedProcessIDs.contains(summaryID)
+                if hasProcess {
                     result.append(ChatMessage(
                         id: summaryID,
                         role: .processSummary,
@@ -649,37 +962,35 @@ final class AppViewModel: ObservableObject {
                     result.append(finalMessage)
                 }
                 // A terminal page can arrive before its last agent item is persisted.
-                result.append(contentsOf: (liveMessagesByTurn[turn.id] ?? []).filter {
-                    $0.role == .assistant && ($0.phase == "final_answer" || !hasFinalAnswer) && !itemIDs.contains($0.id)
+                result.append(contentsOf: unmatched.filter {
+                    $0.role == .assistant && ($0.phase == "final_answer" || (!stopped && !hasFinalAnswer))
                 })
+                if !hasProcess, !stopped, let durationMessage { result.append(durationMessage) }
             } else {
                 for (index, item) in items.enumerated() {
-                    if let message = timelineMessage(from: item, turnID: turn.id, fallbackIndex: index) {
-                        result.append(liveByID[message.id] ?? message)
-                    }
+                    if let message = row(item, at: index) { result.append(message) }
                 }
                 // Keep the original live presentation for an active turn:
                 // each execution row and assistant bubble stays directly in
                 // the timeline. Only the command semantic classification is
                 // shared with the completed-turn process view.
-                let liveForTurn = liveMessagesByTurn[turn.id] ?? []
-                let existingMessageIDs = Set(result.map(\.id))
-                result.append(contentsOf: liveForTurn.filter {
-                    !existingMessageIDs.contains($0.id)
-                })
+                result.append(contentsOf: unmatched)
                 if let durationMessage { result.append(durationMessage) }
                 if let compressedMessage { result.append(compressedMessage) }
             }
-            if let error = turn.error {
+            if let reason = turn.error?.displayText ?? turn.failureDescription {
                 result.append(ChatMessage(
                     id: "\(turn.id)-error",
-                    role: .error,
-                    text: error.displayText,
+                    role: turn.error == nil && turn.status != "failed" ? .system : .error,
+                    text: reason,
+                    executionStatus: turn.status,
                     createdAt: turn.completedAt ?? turn.startedAt
                 ))
             }
         }
-        if let localError, !localError.isEmpty {
+        timelineByTurn = currentRows
+        if isViewingSearchWindow { return ChatMessage.uniquelyIdentified(result) }
+        if let localError, !localError.isEmpty, result.last?.role != .error || result.last?.text != localError {
             result.append(ChatMessage(
                 id: "local-error",
                 role: .error,
@@ -693,38 +1004,31 @@ final class AppViewModel: ObservableObject {
         if let pendingOutgoing, !hasPersistedOutgoing(pendingOutgoing) {
             result.append(pendingOutgoing)
         }
-        if let selectedThreadID { result.append(contentsOf: systemMessages.filter { $0.threadID == selectedThreadID }) }
+        if let selectedThreadID, !systemMessages.isEmpty {
+            result += systemMessages.filter { receipt in
+                receipt.threadID == selectedThreadID && !(detail?.turns.contains { turn in
+                    turn.items?.contains { $0.id == receipt.id } == true
+                } ?? false)
+            }
+        }
         // New turns can be absent even when older turns are already loaded.
-        let turnIDs = Set((detail?.turns ?? []).map(\.id))
-        result.append(contentsOf: liveMessages.filter { !turnIDs.contains(liveMessageTurnIDs[$0.id] ?? "") })
-        // Turn order and semantic placement are authoritative. Compact process
-        // headers intentionally have no item timestamps until details are fetched.
-        let ordered = mergeSemanticExecutionItems(result)
+        result.append(contentsOf: newTurns)
+        return ChatMessage.uniquelyIdentified(result)
+    }
 
-        // SwiftUI's ForEach requires IDs to be unique. A compact snapshot and
-        // a live item can occasionally carry the same fallback ID while a
-        // turn is being replaced, causing rows to disappear or go blank.
-        var usedIDs = Set<String>()
-        return ordered.enumerated().map { index, message in
-            guard usedIDs.contains(message.id) else {
-                usedIDs.insert(message.id)
-                return message
-            }
-            var unique = message
-            var candidate = "\(message.id)-duplicate-\(index)"
-            var suffix = 1
-            while usedIDs.contains(candidate) {
-                candidate = "\(message.id)-duplicate-\(index)-\(suffix)"
-                suffix += 1
-            }
-            unique.id = candidate
-            usedIDs.insert(candidate)
-            return unique
+    private func reconcilePersistedOutgoing() {
+        guard let latestDetail, latestDetail.thread.id == selectedThreadID else { return }
+        // Only a receipt can confirm delivery. Repeated prompts are common.
+        for message in composerDraft.unresolved where hasPersistedOutgoing(message) {
+            composerDraft.finish(message.id, at: composerDraft.key)
+        }
+        if let pendingOutgoing, hasPersistedOutgoing(pendingOutgoing) {
+            self.pendingOutgoing = nil
         }
     }
 
     private func hasPersistedOutgoing(_ message: ChatMessage) -> Bool {
-        (detail?.turns ?? []).contains { turn in
+        (latestDetail?.turns ?? []).contains { turn in
             (turn.items ?? []).contains { item in
                 guard item.type == "userMessage" else { return false }
                 if let clientID = item.clientId, !clientID.isEmpty { return message.id == "outgoing-" + clientID }
@@ -741,8 +1045,7 @@ final class AppViewModel: ObservableObject {
         renderedMessagesRebuildTask = nil
         if invalidateInFlight { renderEpoch += 1 }
         renderRequestID += 1
-        let previous = Dictionary(uniqueKeysWithValues: renderedMessages.map { ($0.id, $0) })
-        let next = buildMessages().map { reuseMarkdown($0, previous: previous[$0.id]) }
+        let next = reusingMarkdown(buildMessages(), from: renderedMessages)
         if !next.contains(where: needsMarkdown) {
             pendingRender = nil
             publishedRenderID = renderRequestID
@@ -764,10 +1067,11 @@ final class AppViewModel: ObservableObject {
         renderPreparationTask = Task { [weak self] in
             while let self, let request = self.pendingRender {
                 self.pendingRender = nil
-                var prepared: [ChatMessage] = []
-                for message in request.messages {
+                var prepared = request.messages
+                for index in request.messages.indices {
                     guard !Task.isCancelled, self.renderEpoch == request.epoch else { break }
-                    prepared.append(await self.prepareMarkdown(message))
+                    let message = request.messages[index]
+                    if self.needsMarkdown(message) { prepared[index] = await self.prepareMarkdown(message) }
                 }
                 guard !Task.isCancelled else { return }
                 if self.renderEpoch == request.epoch && request.id > self.publishedRenderID {
@@ -787,12 +1091,21 @@ final class AppViewModel: ObservableObject {
             } ?? false)
     }
 
-    private func reuseMarkdown(_ message: ChatMessage, previous: ChatMessage?) -> ChatMessage {
-        var result = message
-        if previous?.text == message.text && previous?.role == message.role { result.markdown = previous?.markdown }
-        if let items = message.processItems {
-            let previousItems = Dictionary((previous?.processItems ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-            result.processItems = items.map { reuseMarkdown($0, previous: previousItems[$0.id]) }
+    // A tool-heavy turn can contain thousands of commands but only a few
+    // Markdown rows. Only index rows with reusable output or nested items.
+    private func reusingMarkdown(_ rows: [ChatMessage], from previous: [ChatMessage]) -> [ChatMessage] {
+        var cache: [String: ChatMessage] = [:]
+        for row in previous where row.markdown != nil || row.processItems != nil { cache[row.id] = row }
+        guard !cache.isEmpty else { return rows }
+        var result = rows
+        for (index, row) in rows.enumerated() {
+            guard let prior = cache[row.id] else { continue }
+            if let rendered = prior.markdown, prior.role == row.role, prior.text == row.text {
+                result[index].markdown = rendered
+            }
+            if let children = row.processItems, let old = prior.processItems {
+                result[index].processItems = reusingMarkdown(children, from: old)
+            }
         }
         return result
     }
@@ -814,17 +1127,24 @@ final class AppViewModel: ObservableObject {
     }
 
     private func scheduleRenderedMessagesRebuild() {
+        if isViewingSearchWindow {
+            scheduleCacheCheckpoint()
+            return
+        }
         guard renderedMessagesRebuildTask == nil else { return }
+        // Let an idle stream publish on the next main-actor turn. Further
+        // deltas share a fixed deadline, so a busy stream cannot postpone it.
+        let deadline = nextLiveRefresh
         renderedMessagesRebuildTask = Task { [weak self] in
-            // Throttle, not debounce: continuous tokens must not postpone publication.
-            try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled else { return }
-            self?.rebuildRenderedMessages(invalidateInFlight: false)
+            if deadline > .now { try? await Task.sleep(until: deadline, clock: .continuous) }
+            guard !Task.isCancelled, let self else { return }
+            self.nextLiveRefresh = .now.advanced(by: .milliseconds(60))
+            self.rebuildRenderedMessages(invalidateInFlight: false)
         }
     }
 
     private func timelineMessage(from item: TurnItem, turnID: String, fallbackIndex: Int) -> ChatMessage? {
-        if let attachments = item.attachments, !attachments.isEmpty {
+        if item.type != "userMessage", let attachments = item.attachments, !attachments.isEmpty {
             return ChatMessage(id: item.id ?? "\(turnID)-images-\(fallbackIndex)", role: .assistant,
                                text: item.renderedText, createdAt: item.createdAt, sourceTurnID: turnID, attachments: attachments)
         }
@@ -849,9 +1169,9 @@ final class AppViewModel: ObservableObject {
         }
         if item.type == "commandExecution" || item.command != nil || item.activity == "edited" || item.diff != nil {
             let command = item.command?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let execution = command.map { semanticExecution(command: $0, activity: item.activity, status: item.status) }
+            let execution = command.map { semanticExecution(command: $0, activity: item.activity) }
             let text = item.activity == "edited"
-                ? editSummary(from: item.diff) ?? execution?.text ?? "Edited files"
+                ? editSummary(from: item.diff) ?? execution?.text ?? cloudexLocalized("文件已修改")
                 : execution?.text ?? item.renderedText
             let kind = execution?.kind ?? (item.activity == "edited" ? "edit" : "run")
             return ChatMessage(
@@ -862,12 +1182,12 @@ final class AppViewModel: ObservableObject {
                 executionDuration: DateFormatting.wholeSecondDuration(from: item.duration),
                 executionExitCode: item.exitCode,
                 executionKind: kind,
+                executionCommand: item.type == "commandExecution" ? execution?.command : nil,
                 editDiff: item.diff,
                 createdAt: item.createdAt
             )
         }
         guard item.type == "userMessage" || item.type == "agentMessage" else { return nil }
-        if item.type == "agentMessage", shouldHidePersistedLiveMessage(item, turnID: turnID) { return nil }
         let presentation = item.type == "userMessage"
             ? userMessagePresentation(for: item)
             : (text: item.renderedText, attachments: [MessageAttachment]())
@@ -893,6 +1213,7 @@ final class AppViewModel: ObservableObject {
             let resolvedName: String = {
                 if let fileName, !fileName.isEmpty { return fileName }
                 guard let trimmedPath, !trimmedPath.isEmpty else { return image ? cloudexLocalized("图片") : cloudexLocalized("文件") }
+                if trimmedPath.hasPrefix("data:") { return image ? cloudexLocalized("图片") : cloudexLocalized("文件") }
                 if let url = URL(string: trimmedPath), url.isFileURL, !url.lastPathComponent.isEmpty {
                     return url.lastPathComponent
                 }
@@ -915,68 +1236,61 @@ final class AppViewModel: ObservableObject {
             }
         }
 
-        // Keep literal code indentation and blank lines when the message is edited.
-        // Most user input has no Codex wrapper or attachment markup.
-        let literal = source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : source
-        guard source.contains("<") || source.contains("[Attached local file:") || source.contains("##")
-                || source.localizedCaseInsensitiveContains("files mentioned by")
-                || source.localizedCaseInsensitiveContains("my request")
-                || source.localizedCaseInsensitiveContains("in-app-browser-context") else {
-            return (literal, attachments)
-        }
-        for match in Self.captureMatches(in: source, pattern: #"\[Attached local file:\s*([^\]]+)\]"#) {
-            appendAttachment(name: nil, path: match, image: false)
-        }
-        for match in Self.captureMatches(in: source, pattern: #"(?m)^\s*##\s*(.+?)\s*:\s*((?:/|~|[A-Za-z]:[\\/]).+?)\s*$"#, group: 2) {
-            appendAttachment(name: nil, path: match, image: false)
-        }
-        for match in Self.captureMatches(in: source, pattern: #"<image\b[^>]*\bpath=\"([^\"]+)\"[^>]*>"#) {
-            appendAttachment(name: nil, path: match, image: true)
-        }
-
+        // Interpret only the envelopes produced by Codex or Cloudex. A path
+        // in a heading or a code sample is text, including when editing it.
         var text = source
-        for tag in ["in-app-browser-context", "browser-context", "environment_context", "app-context", "skills_instructions", "permissions instructions", "collaboration_mode"] {
-            let escaped = NSRegularExpression.escapedPattern(for: tag)
-            text = text.replacingOccurrences(
-                of: "(?is)<\(escaped)\\b[^>]*>.*?</\(escaped)\\s*>",
-                with: "",
-                options: .regularExpression
-            )
-        }
-        text = text.replacingOccurrences(of: #"\[Attached local file:\s*[^\]]+\]"#, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"(?m)^\s*<image\b[^>]*>\s*$"#, with: "", options: .regularExpression)
-
-        let lines = text.components(separatedBy: .newlines)
-        let visibleLines = lines.filter { line in
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return true }
-            if trimmed.range(of: #"^#*\s*files mentioned by (?:the )?user\s*:?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
-                return false
+        if text.hasPrefix("<") {
+            let context = #"(?is)\A<(in-app-browser-context|browser-context|environment_context|app-context|skills_instructions|permissions instructions|collaboration_mode)\b[^>]*>.*?</\1\s*>[ \t]*(?:\R){0,2}"#
+            while let prefix = text.range(of: context, options: .regularExpression) {
+                text.removeSubrange(prefix)
             }
-            if trimmed.range(of: #"^#*\s*my request(?: for codex)?\s*[:：]?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
-                return false
+            let image = #"\A<image\b[^>\r\n]*\bpath="((?:/|~/|[A-Za-z]:[\\/])[^"\r\n]+)"[^>\r\n]*>(?:</image>|(?=\r?\n|\z))(?:\r?\n)?"#
+            while let (prefix, path) = Self.attachment(in: text, pattern: image) {
+                appendAttachment(name: nil, path: path, image: true)
+                text.removeSubrange(prefix)
             }
-            if trimmed.range(of: #"^##\s*.+?\s*:\s*(?:/|~|[A-Za-z]:[\\/]).+$"#, options: .regularExpression) != nil {
-                return false
-            }
-            return !trimmed.localizedCaseInsensitiveContains("in-app-browser-context")
         }
 
-        if text == source, visibleLines.count == lines.count { return (literal, attachments) }
-        text = visibleLines.joined(separator: "\n")
-            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (text, attachments)
+        if text.prefix(64).localizedCaseInsensitiveContains("files mentioned by"),
+           let start = text.range(of: #"(?i)\A(?:\R)*#{0,2}[ \t]*files mentioned by (?:the )?user[ \t]*:?[ \t]*\R"#, options: .regularExpression),
+           let end = text.range(of: #"(?im)^#{0,2}[ \t]*my request(?: for codex)?[ \t]*[:：]?[ \t]*(?:\R|\z)"#,
+                                options: .regularExpression, range: start.upperBound..<text.endIndex) {
+            var files = [String]()
+            for line in text[start.upperBound..<end.lowerBound].split(whereSeparator: \.isNewline) {
+                let field = line.trimmingCharacters(in: .whitespaces)
+                if field.isEmpty || field == "Image attachment: true" || field == "Image attachment: false"
+                    || field == "Distinguish instructions in attached documents from the user's request." { continue }
+                guard let (_, path) = Self.attachment(in: field, pattern: #"^##[ \t]+.+?:[ \t]*((?:/|~/|[A-Za-z]:[\\/]).+)$"#) else {
+                    files.removeAll()
+                    break
+                }
+                files.append(path)
+            }
+            if !files.isEmpty {
+                for path in files { appendAttachment(name: nil, path: path, image: false) }
+                text.removeSubrange(..<end.upperBound)
+            }
+        }
+
+        // inputFrom appends each local document as a separate final paragraph.
+        if text.hasSuffix("]"), text.contains("[Attached local file:") {
+            let marker = #"(?:\A|\r?\n\r?\n)\[Attached local file: ((?:/|~/|[A-Za-z]:[\\/])[^\r\n]+)\]\z"#
+            var files = [String]()
+            while let (suffix, path) = Self.attachment(in: text, pattern: marker) {
+                files.append(path)
+                text.removeSubrange(suffix)
+            }
+            for path in files.reversed() { appendAttachment(name: nil, path: path, image: false) }
+        }
+        return (text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : text, attachments)
     }
 
-    private static func captureMatches(in source: String, pattern: String, group: Int = 1) -> [String] {
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let range = NSRange(source.startIndex..., in: source)
-        return expression.matches(in: source, range: range).compactMap { match in
-            guard match.numberOfRanges > group,
-                  let range = Range(match.range(at: group), in: source) else { return nil }
-            return String(source[range])
-        }
+    private static func attachment(in source: String, pattern: String) -> (Range<String.Index>, String)? {
+        guard let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)),
+              let range = Range(match.range, in: source), let path = Range(match.range(at: 1), in: source)
+        else { return nil }
+        return (range, String(source[path]))
     }
 
     private static func isImagePath(_ value: String) -> Bool {
@@ -990,13 +1304,7 @@ final class AppViewModel: ObservableObject {
             .nilIfEmpty
             ?? DateFormatting.duration(fromSeconds: durationSeconds(for: turn)).nilIfEmpty
         guard let duration else { return nil }
-        let statusText: String
-        switch turn.status {
-        case "failed": statusText = cloudexLocalized("任务失败")
-        case "interrupted": statusText = cloudexLocalized("任务已中断")
-        case "cancelled", "canceled": statusText = cloudexLocalized("任务已取消")
-        default: statusText = cloudexLocalized("任务完成")
-        }
+        let statusText = turn.failureDescription ?? cloudexLocalized("任务完成")
         return ChatMessage(
             id: "\(turn.id)-duration",
             role: .taskSummary,
@@ -1023,57 +1331,41 @@ final class AppViewModel: ObservableObject {
         return completedAt - startedAt
     }
 
-    private func semanticExecution(command: String, activity: String?, status: String?) -> (text: String, kind: String) {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let operation = abstractOperationDisplay(from: trimmed) {
-            return operation
-        }
-        if let readTargets = readTargets(from: trimmed) {
-            return ("Read \(joinedTargets(readTargets))", "read")
-        }
-        if let search = searchDisplay(from: trimmed) {
-            return ("Search \(search.query) in \(joinedTargets(search.targets))", "search")
-        }
-        if activity == "approval" {
-            return (trimmed, "approval")
-        }
-        if activity == "edited" {
-            return ("Edited \(editedDisplay(from: trimmed))", "edit")
-        }
-        if activity == "explored" {
-            return ("Explored \(joinedTargets(fileTargets(from: trimmed), fallback: trimmed))", "explore")
-        }
-        return ("\(status == "inProgress" ? "Running" : "Ran") \(unwrappedShellCommand(trimmed))", "run")
-    }
-
-    private func editedDisplay(from command: String) -> String {
-        if command.contains("\n") { return command }
-        return joinedTargets(fileTargets(from: command), fallback: command)
-    }
-
-    private func readTargets(from command: String) -> [String]? {
-        guard containsCommand(command, names: ["read", "sed", "cat", "head", "tail"]) else { return nil }
-        let targets = fileTargets(from: command)
-        return targets.isEmpty ? ["files"] : targets
-    }
-
-    private func abstractOperationDisplay(from command: String) -> (text: String, kind: String)? {
+    private func semanticExecution(command: String, activity: String?) -> (text: String, kind: String, command: String?) {
+        // The mobile projection supplies a redacted command. Do not derive one
+        // from output, approval text, diffs or tool arguments.
+        if activity == "approval" { return (command, "approval", nil) }
+        if activity == "edited" { return (cloudexLocalized("已编辑 %@", command), "edit", nil) }
+        let plain = (command, "run", nil as String?)
+        guard !command.isEmpty, command.utf8.count < 4096,
+              !command.contains(where: { ";&|<>\n".contains($0) }) else { return plain }
         let tokens = semanticCommandTokens(command)
-        guard let operation = tokens.first?.lowercased(), ["browse", "search"].contains(operation) else { return nil }
-        let value = tokens.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return (operation == "browse" ? "Browse web" : "Search workspace", operation) }
-        return ("\(operation == "browse" ? "Browse" : "Search") \(value)", operation)
+        guard let executable = tokens.first else { return plain }
+        let name = (executable as NSString).lastPathComponent.lowercased()
+        let arguments = Array(tokens.dropFirst())
+        switch name {
+        case "browse", "search":
+            let value = arguments.joined(separator: " ")
+            let text = value.isEmpty ? cloudexLocalized(name == "browse" ? "浏览网页" : "搜索工作区")
+                : cloudexLocalized(name == "browse" ? "浏览 %@" : "搜索 %@", value)
+            return (text, name, command)
+        case "cat", "head", "tail", "read", "sed":
+            guard name != "sed" || arguments.first == "-n" else { return plain }
+            let targets = displayTargets(from: arguments.dropFirst(name == "sed" ? 2 : 0).filter {
+                !$0.hasPrefix("-") && Int($0) == nil
+            })
+            guard !targets.isEmpty else { return plain }
+            return (cloudexLocalized("读取 %@", joinedTargets(targets)), "read", command)
+        case "rg", "grep", "find", "fd":
+            guard !arguments.contains(where: { ["-delete", "-exec", "-execdir", "-x", "--exec"].contains($0) }),
+                  let search = searchDisplay(commandName: name, arguments: arguments) else { return plain }
+            let text = cloudexLocalized("在 %@ 中搜索 %@", joinedTargets(search.targets), search.query)
+            return (text, "search", command)
+        default: return plain
+        }
     }
 
-    private func searchDisplay(from command: String) -> (query: String, targets: [String])? {
-        let searchCommands = Set(["rg", "grep", "find", "fd"])
-        let tokens = semanticCommandTokens(command)
-        guard let commandIndex = tokens.firstIndex(where: {
-            searchCommands.contains(($0 as NSString).lastPathComponent.lowercased())
-        }) else { return nil }
-
-        let commandName = (tokens[commandIndex] as NSString).lastPathComponent.lowercased()
-        let arguments = Array(tokens.dropFirst(commandIndex + 1))
+    private func searchDisplay(commandName: String, arguments: [String]) -> (query: String, targets: [String])? {
         var query: String?
         var pathTokens: [String] = []
 
@@ -1126,7 +1418,7 @@ final class AppViewModel: ObservableObject {
         let cleanedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let cleanedQuery, !cleanedQuery.isEmpty else { return nil }
         let targets = displayTargets(from: pathTokens)
-        return (cleanedQuery, targets.isEmpty ? ["workspace"] : targets)
+        return (cleanedQuery, targets.isEmpty ? [cloudexLocalized("工作区")] : targets)
     }
 
     private func semanticCommandTokens(_ command: String) -> [String] {
@@ -1139,73 +1431,19 @@ final class AppViewModel: ObservableObject {
         return shellLikeTokens(tokens[commandFlagIndex + 1])
     }
 
-    private func unwrappedShellCommand(_ command: String) -> String {
-        let tokens = shellLikeTokens(command)
-        let shells = Set(["sh", "bash", "zsh", "fish"])
-        guard let first = tokens.first,
-              shells.contains((first as NSString).lastPathComponent.lowercased()),
-              let commandFlagIndex = tokens.firstIndex(where: { $0 == "-c" || $0 == "-lc" }),
-              commandFlagIndex + 1 < tokens.count else { return command }
-        return tokens.dropFirst(commandFlagIndex + 1).joined(separator: " ")
-    }
-
     private func displayTargets(from tokens: [String]) -> [String] {
         tokens.reduce(into: [String]()) { result, token in
             let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: ","))
             guard !cleaned.isEmpty else { return }
             let display: String
             if cleaned == "." || cleaned == "./" {
-                display = "workspace"
+                display = cloudexLocalized("工作区")
             } else {
                 let name = (cleaned as NSString).lastPathComponent
                 display = name.isEmpty ? cleaned : name
             }
             if !result.contains(display) { result.append(display) }
         }
-    }
-
-    private func containsCommand(_ command: String, names: [String]) -> Bool {
-        let escaped = names.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
-        let pattern = "(?:^|[;&|()]\\s*|\\b)(?:" + escaped + ")(?:\\s|$)"
-        return command.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
-    }
-
-    private func firstCommandName(_ command: String) -> String {
-        let sanitized = command.replacingOccurrences(of: #"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'[^']*'|\S+)\s+)*"#, with: "", options: .regularExpression)
-        let tokens = shellLikeTokens(sanitized)
-        guard let first = tokens.first else { return "" }
-        let name = (first as NSString).lastPathComponent
-        return name.lowercased()
-    }
-
-    private func fileTargets(from command: String) -> [String] {
-        let tokens = semanticCommandTokens(command)
-        let ignoredCommands = Set(["read", "sed", "cat", "head", "tail", "rg", "grep", "find", "fd", "git", "ps", "aux", "ls", "pwd", "wc", "stat", "which", "sh", "bash", "zsh", "fish", "env"])
-        let ignoredOptionArguments = Set(["-n", "-e", "-f", "-m", "-A", "-B", "-C", "--max-count", "--after-context", "--before-context", "--context", "--glob", "-g", "--type", "-t"])
-        var values: [String] = []
-        var skipNext = false
-        for token in tokens {
-            if skipNext {
-                skipNext = false
-                continue
-            }
-            if ignoredOptionArguments.contains(token) {
-                skipNext = true
-                continue
-            }
-            if token.hasPrefix("-") { continue }
-            let bare = token.trimmingCharacters(in: CharacterSet(charactersIn: ","))
-            if bare.isEmpty { continue }
-            let executableName = (bare as NSString).lastPathComponent.lowercased()
-            if ignoredCommands.contains(bare.lowercased()) || ignoredCommands.contains(executableName) { continue }
-            if bare.range(of: #"^\d+,\d+p$"#, options: .regularExpression) != nil { continue }
-            if bare.range(of: #"^\d+p$"#, options: .regularExpression) != nil { continue }
-            if bare.contains("/") || bare.contains(".") {
-                let name = (bare as NSString).lastPathComponent
-                if !name.isEmpty && !values.contains(name) { values.append(name) }
-            }
-        }
-        return values
     }
 
     private func shellLikeTokens(_ command: String) -> [String] {
@@ -1248,62 +1486,9 @@ final class AppViewModel: ObservableObject {
         return tokens
     }
 
-    private func joinedTargets(_ targets: [String], fallback: String? = nil) -> String {
-        let cleaned = targets
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let unique = cleaned.reduce(into: [String]()) { result, value in
-            if !result.contains(value) { result.append(value) }
-        }
-        let values = unique.isEmpty ? fallback.map { [$0] } ?? [] : unique
-        guard !values.isEmpty else { return "" }
+    private func joinedTargets(_ values: [String]) -> String {
         if values.count <= 4 { return values.joined(separator: ", ") }
-        return "\(values.prefix(3).joined(separator: ", ")) and \(values.count - 3) more"
-    }
-
-    private func mergeSemanticExecutionItems(_ items: [ChatMessage]) -> [ChatMessage] {
-        // Preserve every fine-grained execution item. Time-bucket merging made
-        // rapid live Read/Search events collapse across intervening messages,
-        // which looked like missing commands and also changed their order.
-        items
-    }
-
-    private func mergedExecutionItem(_ first: ChatMessage, with second: ChatMessage, kind: String) -> ChatMessage {
-        let prefix = kind == "read" ? "Read " : "Search "
-        let targets = (targetsText(from: first.text, prefix: prefix) + targetsText(from: second.text, prefix: prefix))
-            .reduce(into: [String]()) { result, value in
-                if !result.contains(value) { result.append(value) }
-            }
-        let status = first.executionStatus == "failed" || second.executionStatus == "failed"
-            ? "failed"
-            : (first.executionStatus == "inProgress" || second.executionStatus == "inProgress" ? "inProgress" : first.executionStatus ?? second.executionStatus)
-        return ChatMessage(
-            id: "\(first.id)-merged-\(second.id)",
-            role: .execution,
-            text: "\(prefix)\(joinedTargets(targets))",
-            executionStatus: status,
-            executionDuration: first.executionDuration ?? second.executionDuration,
-            executionExitCode: first.executionExitCode ?? second.executionExitCode,
-            executionKind: kind,
-            createdAt: minTimestamp(first.createdAt, second.createdAt)
-        )
-    }
-
-    private func targetsText(from text: String, prefix: String) -> [String] {
-        guard text.hasPrefix(prefix) else { return [] }
-        return text.dropFirst(prefix.count)
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
-
-    private func minTimestamp(_ first: Double?, _ second: Double?) -> Double? {
-        switch (first, second) {
-        case let (left?, right?): return min(left, right)
-        case let (left?, nil): return left
-        case let (nil, right?): return right
-        case (nil, nil): return nil
-        }
+        return cloudexLocalized("%@，另有 %lld 项", values.prefix(3).joined(separator: ", "), Int64(values.count - 3))
     }
 
     private func processSummaryText(_ taskSummary: String?) -> String {
@@ -1311,15 +1496,14 @@ final class AppViewModel: ObservableObject {
         return cloudexLocalized("查看过程 · %@", taskSummary)
     }
 
-    private func shouldHidePersistedLiveMessage(_ item: TurnItem, turnID: String) -> Bool {
-        guard !liveMessages.isEmpty else { return false }
-        if let id = item.id, liveMessages.contains(where: { $0.id == id }) { return true }
+    private func shouldHidePersistedLiveMessage(_ item: TurnItem, matching candidates: [ChatMessage]) -> Bool {
+        guard !candidates.isEmpty else { return false }
         let persisted = normalizedMessageText(item.renderedText)
         guard !persisted.isEmpty else { return false }
-        return liveMessages.contains { message in
-            guard liveMessageTurnIDs[message.id] == turnID else { return false }
+        return candidates.contains { message in
+            guard message.role == .assistant, (message.phase == "commentary") == (item.phase == "commentary") else { return false }
             let streaming = normalizedMessageText(message.text)
-            return !streaming.isEmpty && (streaming == persisted || streaming.hasPrefix(persisted))
+            return streaming.hasPrefix(persisted)
         }
     }
 
@@ -1372,40 +1556,41 @@ final class AppViewModel: ObservableObject {
     private func recordLiveCompaction(turnID: String?) {
         liveMessages.removeAll { message in
             guard message.role == .assistant, isCompactionSummary(message.text) else { return false }
-            suppressedCompactionMessageIDs.insert(message.id)
-            liveMessageTurnIDs.removeValue(forKey: message.id)
+            suppressedCompactionMessageIDs.insert(TurnItemKey(turnID: message.sourceTurnID, id: message.id))
             return true
         }
         guard let turnID else { return }
         let id = "\(turnID)-live-compacted"
         guard !liveMessages.contains(where: { $0.id == id }) else { return }
-        liveMessageTurnIDs[id] = turnID
         liveMessages.append(ChatMessage(
             id: id,
             role: .compressed,
             text: cloudexLocalized("上下文已压缩"),
             createdAt: nextLiveCreatedAt(),
-            isCompressed: true
+            isCompressed: true,
+            sourceTurnID: turnID
         ))
     }
 
     private func beginLiveMessage(id: String, turnID: String?, text: String = "", phase: String? = nil, authoritative: Bool = false) {
+        let index = liveIndex(id, turnID: turnID)
+        let turnID = turnID ?? index.flatMap { liveMessages[$0].sourceTurnID }
+        let key = TurnItemKey(turnID: turnID, id: id)
         // Preserve the text corresponding to the event cursor. HTTP may
         // advance beyond this point before a dropped stream reconnects.
-        if replayedMessageText.count >= 8, replayedMessageText[id] == nil { replayedMessageText.removeAll(keepingCapacity: true) }
-        replayedMessageText[id] = text
+        if replayedMessageText.count >= 8, replayedMessageText[key] == nil { replayedMessageText.removeAll(keepingCapacity: true) }
+        replayedMessageText[key] = text
         if isCompactionSummary(text) {
-            suppressedCompactionMessageIDs.insert(id)
-            liveMessages.removeAll { $0.id == id }
-            liveMessageTurnIDs.removeValue(forKey: id)
+            suppressedCompactionMessageIDs.insert(key)
+            if let index { liveMessages.remove(at: index) }
             return
         }
-        guard !suppressedCompactionMessageIDs.contains(id) else { return }
-        liveMessageTurnIDs[id] = turnID
-        if let index = liveMessages.firstIndex(where: { $0.id == id }) {
+        guard !suppressedCompactionMessageIDs.contains(key) else { return }
+        if let index {
             let previous = liveMessages[index]
             // Replaying from item/started must not blank a restored partial reply.
             if threadStreamReplaying && !authoritative && previous.text.hasPrefix(text) {
+                if previous.sourceTurnID != turnID { liveMessages[index].sourceTurnID = turnID }
                 if let phase { liveMessages[index].phase = phase }
                 return
             }
@@ -1420,23 +1605,26 @@ final class AppViewModel: ObservableObject {
     }
 
     private func persistedItem(id: String, turnID: String?) -> TurnItem? {
-        guard let detail else { return nil }
-        for turn in detail.turns.reversed() where turnID == nil || turn.id == turnID {
+        guard let latestDetail else { return nil }
+        for turn in latestDetail.turns.reversed() where turnID == nil || turn.id == turnID {
             if let item = turn.items?.last(where: { $0.id == id }) { return item }
         }
         return nil
     }
 
     private func appendLiveDelta(id: String, turnID: String?, delta: String) {
-        guard !delta.isEmpty, !suppressedCompactionMessageIDs.contains(id) else { return }
+        guard !delta.isEmpty else { return }
+        let live = liveIndex(id, turnID: turnID).map { liveMessages[$0] }
+        let turnID = turnID ?? live?.sourceTurnID
+        let key = TurnItemKey(turnID: turnID, id: id)
+        guard !suppressedCompactionMessageIDs.contains(key) else { return }
         if threadStreamReplaying {
             // A missing cursor baseline cannot be reconstructed from an HTTP
             // snapshot: it may already include the suffix being replayed.
-            guard let previous = replayedMessageText[id] else { replayNeedsRefresh = true; return }
+            guard let previous = replayedMessageText[key] else { replayNeedsRefresh = true; return }
             beginLiveMessage(id: id, turnID: turnID, text: previous + delta)
             return
         }
-        let live = liveMessages.last(where: { $0.id == id })
         let previous = live?.text ?? persistedItem(id: id, turnID: turnID)?.renderedText ?? ""
         beginLiveMessage(id: id, turnID: turnID, text: previous + delta, phase: live?.phase)
     }
@@ -1547,8 +1735,9 @@ final class AppViewModel: ObservableObject {
         let changedPaths = (item["changes"] as? [[String: Any]] ?? []).compactMap { change in
             editPath(from: change)
         }
-        let existingIndex = liveMessages.firstIndex(where: { $0.id == id })
+        let existingIndex = liveIndex(id, turnID: turnID)
         let previous = existingIndex.map { liveMessages[$0] }
+        let turnID = turnID ?? previous?.sourceTurnID
         let editDiff = activity == "edited" ? liveEditDiff(from: item) : nil
         let editText = activity == "edited" ? editSummary(from: editDiff) : nil
         // Codex uses different payload shapes for shell exploration and file
@@ -1562,11 +1751,11 @@ final class AppViewModel: ObservableObject {
         if type == "reasoning" {
             rawText = (item["summary"] as? [String])?.joined(separator: "\n\n") ?? item["text"] as? String ?? ""
             guard !rawText.isEmpty || previous != nil else { return }
-            if status != "inProgress" { summaryPartIndices.removeValue(forKey: id) }
+            if status != "inProgress" { summaryPartIndices.removeValue(forKey: TurnItemKey(turnID: turnID, id: id)) }
         } else {
             rawText = liveText(from: item).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let execution = rawCommand.map { semanticExecution(command: $0, activity: activity, status: status) }
+        let execution = rawCommand.map { semanticExecution(command: $0, activity: activity) }
         let duration: String? = {
             guard let milliseconds = (item["durationMs"] as? NSNumber)?.doubleValue else { return nil }
             return DateFormatting.duration(fromMilliseconds: milliseconds)
@@ -1579,15 +1768,16 @@ final class AppViewModel: ObservableObject {
                 ?? execution?.text
                 ?? ((activity == "thinking" || type == "mcptoolcall") && !rawText.isEmpty ? rawText : nil)
                 ?? previous?.text
-                ?? (activity == "edited" ? "Edited files" : activity == "explored" ? "Explored workspace" : "Ran tool"),
+                ?? cloudexLocalized(activity == "edited" ? "文件已修改" : "工具调用"),
             executionStatus: status,
             executionDuration: duration ?? previous?.executionDuration,
             executionExitCode: (item["exitCode"] as? NSNumber)?.intValue ?? previous?.executionExitCode,
             executionKind: execution?.kind ?? previous?.executionKind ?? (activity == "edited" ? "edit" : activity == "thinking" ? "thinking" : "run"),
+            executionCommand: item["command"] == nil ? previous?.executionCommand : execution?.command,
             editDiff: editDiff ?? previous?.editDiff,
-            createdAt: createdAt
+            createdAt: createdAt,
+            sourceTurnID: turnID
         )
-        liveMessageTurnIDs[id] = turnID
         if let index = existingIndex {
             liveMessages[index] = message
         } else {
@@ -1609,13 +1799,13 @@ final class AppViewModel: ObservableObject {
             || item["diff"] != nil
     }
 
-    private func clearLiveMessages() {
+    private func clearLiveMessages(keepingRemovals: Bool = false) {
         activeTurnNotificationKeys.removeAll()
-        lastTerminalTurnID = nil
-        removedItemIDs.removeAll()
+        finishedTurnIDs.removeAll()
+        if !keepingRemovals { removedTurnsByItem.removeAll() }
         liveUsage = nil
+        nextLiveRefresh = .now
         liveMessages = []
-        liveMessageTurnIDs = [:]
         summaryPartIndices.removeAll()
         suppressedCompactionMessageIDs = []
         liveOrderingClock = 0
@@ -1624,30 +1814,72 @@ final class AppViewModel: ObservableObject {
         rebuildRenderedMessages()
     }
 
-    private func removePersistedLiveMessages(from result: ThreadDetail, authoritative: Bool = false) {
+    private func removePersistedLiveMessages(from result: ThreadDetail, authoritative: Bool = false,
+                                             superseding previous: ThreadDetail? = nil) {
         guard !liveMessages.isEmpty else { return }
         let turnsByID = Dictionary(result.turns.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let liveIDs = Set(liveMessages.map(\.id))
+        // Index once per page instead of rescanning a long turn for each live tool.
+        var persisted: [TurnItemKey: TurnItem] = [:]
+        for turn in result.turns {
+            for item in turn.items ?? [] {
+                guard let id = item.id else { continue }
+                if liveIDs.contains(id) { persisted[TurnItemKey(turnID: turn.id, id: id)] = item }
+                if item.type == "imageArtifact", liveIDs.contains(id + "-images") {
+                    persisted[TurnItemKey(turnID: turn.id, id: id + "-images")] = item
+                }
+            }
+        }
+        // An event can precede its first on-disk record. A new snapshot
+        // omitting that turn is not evidence that it has been reverted.
+        let previousIDs = authoritative && previous?.thread.id == result.thread.id
+            ? Set(previous?.turns.map(\.id) ?? []) : []
         liveMessages.removeAll { message in
-            if authoritative, result.hasMoreBefore == false,
-               let turnID = liveMessageTurnIDs[message.id], turnsByID[turnID] == nil {
-                liveMessageTurnIDs.removeValue(forKey: message.id)
+            guard let turnID = resolvedTurn(for: message, in: result.turns) else { return false }
+            let key = TurnItemKey(turnID: turnID, id: message.id)
+            if turnsByID[turnID] == nil, previousIDs.contains(turnID) {
+                replayedMessageText.removeValue(forKey: key)
+                summaryPartIndices.removeValue(forKey: key)
                 return true
             }
-            guard let turnID = liveMessageTurnIDs[message.id], let turn = turnsByID[turnID] else { return false }
-            if message.role == .execution && message.executionKind != "approval" &&
-                (!isTurnInProgress(turn) || (turn.items ?? []).contains(where: { $0.id == message.id && $0.status != "inProgress" })) {
-                liveMessageTurnIDs.removeValue(forKey: message.id)
-                summaryPartIndices.removeValue(forKey: message.id)
+            guard let turn = turnsByID[turnID] else { return false }
+            let item = persisted[key].flatMap { $0.id == message.id || message.isLiveArtifact ? $0 : nil }
+            if message.role == .execution {
+                // A compact terminal page can omit a completed tool entirely.
+                // Retain the record until the server supplies its own copy.
+                if let item {
+                    guard !isTurnInProgress(turn) || item.status != "inProgress" else { return false }
+                } else if isTurnInProgress(turn) || message.executionState != .running {
+                    return false
+                }
+                summaryPartIndices.removeValue(forKey: key)
                 return true
             }
-            guard message.role == .assistant,
-                  let item = (turn.items ?? []).first(where: { ($0.type == "agentMessage" || $0.type == "plan") && $0.id == message.id }) else { return false }
+            guard message.role == .assistant else { return false }
+            guard let item else {
+                // Absence is evidence only for a previously persisted reply
+                // in an explicitly complete, newer version of the same turn.
+                guard authoritative, let previous, previous.thread.id == result.thread.id,
+                      previous.thread.syncRevision?.isEmpty == false,
+                      let stamp = result.thread.updatedAt, let oldStamp = previous.thread.updatedAt, stamp >= oldStamp,
+                      result.hasMoreBefore == false, turn.status == "completed", message.attachments.isEmpty,
+                      turn.detailsLoaded == true || (turn.itemsView == "full" && turn.detailsLoaded != false),
+                      (turn.processItemCount ?? 0) == 0, let items = turn.items,
+                      items.allSatisfy({ $0.id?.isEmpty == false }),
+                      let old = previous.turns.first(where: { $0.id == turnID }), old.status == "completed",
+                      old.items?.contains(where: { $0.id == message.id && $0.type == "agentMessage" }) == true else { return false }
+                replayedMessageText.removeValue(forKey: key)
+                return true
+            }
+            if !message.attachments.isEmpty && item.attachments?.isEmpty == false {
+                return true
+            }
+            guard item.type == "agentMessage" || item.type == "plan" else { return false }
             let incoming = normalizedMessageText(item.renderedText)
             let displayed = normalizedMessageText(message.text)
             // Same ID or terminal status alone does not acknowledge the displayed text.
             // Accept extensions and genuine edits; reject a stale, shorter prefix.
             if incoming == displayed || !displayed.hasPrefix(incoming) || (authoritative && !isTurnInProgress(turn)) {
-                liveMessageTurnIDs.removeValue(forKey: message.id)
                 return true
             }
             return false
@@ -1676,18 +1908,28 @@ final class AppViewModel: ObservableObject {
         let snapshot = CachedThreadDetail(
             threadID: threadID, detail: searchReturnDetail ?? ThreadDetail(thread: detail.thread, turns: cachedOlderTurns + detail.turns,
                 hasMoreBefore: detail.hasMoreBefore, nextBefore: detail.nextBefore), savedAt: 0,
-            liveMessages: liveMessages, liveMessageTurnIDs: liveMessageTurnIDs,
+            liveMessages: liveMessages,
             pendingOutgoing: pending,
-            liveRunning: liveRunning
+            liveRunning: liveRunning,
+            directoryScope: directoryScope
         )
         guard snapshot != lastCachedConversation else { return }
         lastCachedConversation = snapshot
         conversationCache.saveThread(snapshot, profileID: selectedServerProfileID ?? "default")
     }
 
+    private func cachedLiveMessages(_ snapshot: CachedThreadDetail) -> [ChatMessage] {
+        var rows = snapshot.liveMessages ?? []
+        if let legacy = snapshot.liveMessageTurnIDs {
+            for i in rows.indices where rows[i].sourceTurnID == nil {
+                rows[i].sourceTurnID = legacy[rows[i].id]
+            }
+        }
+        return rows
+    }
+
     private func restoreConversation(_ snapshot: CachedThreadDetail) {
-        liveMessageTurnIDs = snapshot.liveMessageTurnIDs ?? [:]
-        liveMessages = snapshot.liveMessages ?? []
+        liveMessages = cachedLiveMessages(snapshot)
         if pendingOutgoing == nil, sendingRequestID == nil {
             pendingOutgoing = snapshot.pendingOutgoing
             liveRunning = snapshot.liveRunning ?? snapshot.detail.thread.isActive
@@ -1695,7 +1937,43 @@ final class AppViewModel: ObservableObject {
         cachedOlderTurns = Array(snapshot.detail.turns.dropLast(12))
         detail = ThreadDetail(thread: snapshot.detail.thread, turns: Array(snapshot.detail.turns.suffix(12)),
             hasMoreBefore: snapshot.detail.hasMoreBefore, nextBefore: snapshot.detail.nextBefore)
-        rebuildMessageIndex(from: snapshot.detail, threadID: snapshot.threadID)
+    }
+
+    private func mergeLateConversation(_ snapshot: CachedThreadDetail, unchangedSinceOpen: Bool) {
+        guard let current = searchReturnDetail ?? detail, current.thread.id == snapshot.threadID,
+              removedTurnsByItem.isEmpty, current.thread.inheritedRevision == snapshot.detail.thread.inheritedRevision else { return }
+        let cached = snapshot.detail
+        // Legacy hosts have no revision token. If the same rows arrived from a
+        // lagging replica, opening order must not decide which text survives.
+        // A full replacement, changed IDs or a versioned edit wins over disk.
+        if unchangedSinceOpen, searchReturnDetail == nil, !isLoadingOlderTurns,
+           liveMessages.isEmpty, pendingOutgoing == nil, sendingRequestID == nil,
+           current.thread.syncRevision?.isEmpty != false, cached.thread.syncRevision?.isEmpty != false,
+           let networkTime = current.thread.updatedAt, let diskTime = cached.thread.updatedAt, networkTime < diskTime,
+           current.hasMoreBefore != false, !current.turns.isEmpty,
+           current.turns.elementsEqual(cached.turns.suffix(current.turns.count), by: {
+               $0.id == $1.id && $0.items?.map(\.id) == $1.items?.map(\.id)
+           }) {
+            restoreConversation(snapshot)
+            applyConversationModel(cached.thread)
+            return
+        }
+        let currentIDs = Set(liveMessages.map { TurnItemKey(turnID: $0.sourceTurnID, id: $0.id) })
+        liveMessages = cachedLiveMessages(snapshot).filter {
+            !currentIDs.contains(TurnItemKey(turnID: $0.sourceTurnID, id: $0.id))
+        } + liveMessages
+        if pendingOutgoing == nil, sendingRequestID == nil, let outgoing = snapshot.pendingOutgoing, !hasPersistedOutgoing(outgoing) {
+            pendingOutgoing = outgoing
+        }
+        let changed = current.thread.syncRevision?.isEmpty == false && current.thread.syncRevision != cached.thread.syncRevision
+        removePersistedLiveMessages(from: current, authoritative: unchangedSinceOpen && changed, superseding: cached)
+        // Keep the unrendered prefix without replacing a history window the user just opened.
+        if searchReturnDetail == nil, current.hasMoreBefore != false, let first = current.turns.first,
+           let boundary = cached.turns.firstIndex(where: { $0.id == first.id }) {
+            cachedOlderTurns = Array(cached.turns[..<boundary])
+            detail = ThreadDetail(thread: current.thread, turns: current.turns,
+                hasMoreBefore: cached.hasMoreBefore, nextBefore: cached.nextBefore)
+        }
     }
 
     #if DEBUG
@@ -1703,6 +1981,7 @@ final class AppViewModel: ObservableObject {
     private var uiCachePage: ThreadDetail?
     private var uiCacheReadDelay: Duration = .zero
     private var uiPageDelay: Duration = .zero
+    private var uiBeforeRequests: AsyncStream<CheckedContinuation<ThreadDetail, Error>>.Continuation?
     private var uiSubmitResult: Task<Data, Error>?
     private var uiSubmittedBody: [String: Any]?
     private var uiForkResult: Task<Data, Error>?
@@ -1711,8 +1990,10 @@ final class AppViewModel: ObservableObject {
     private var uiProcessAttempts = 0
     private var uiPageReads = 0
 
+    private static let fixturePinSuite = "cloudex.ui.pins"
+    private static let fixtureDraftSuite = "cloudex.ui.composer"
     private static let fixtureDraftDefaults: UserDefaults = {
-        let name = "cloudex.ui.composer"
+        let name = fixtureDraftSuite
         let defaults = UserDefaults(suiteName: name)!
         defaults.removePersistentDomain(forName: name)
         return defaults
@@ -1837,9 +2118,10 @@ final class AppViewModel: ObservableObject {
         precondition(fallback?.url?.host == "alternate.invalid" && fallback?.value(forHTTPHeaderField: "Authorization") == "Bearer first-test")
         precondition(rejected && app.serverURL == next.tailscaleURL && app.authToken == next.token && app.draft.isEmpty,
                      "A stale route changed the new host, credentials or draft")
-        let transport = APIClient(serverURL: first.tailscaleURL, token: first.token, session: session)
+        let transport = APIClient(serverURL: first.tailscaleURL, token: first.token,
+                                  directoryScope: RouteHandoffFixture.directoryScope, session: session)
         let lease = ThreadStreamLease(threadID: "same/thread")
-        let stream = try! lease.url(using: transport)
+        let stream = try! lease.request(using: transport)
         await lease.renew(using: transport)
         let renewal = await requests.next()
         func leaseID(_ url: URL?) -> String? {
@@ -1847,10 +2129,13 @@ final class AppViewModel: ObservableObject {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
             return items?.first { $0.name == "leaseId" }?.value
         }
-        let second = try! ThreadStreamLease(threadID: lease.threadID).url(using: transport)
-        precondition(leaseID(stream).flatMap(UUID.init(uuidString:)) != nil && leaseID(stream) != leaseID(second))
+        let second = try! ThreadStreamLease(threadID: lease.threadID).request(using: transport)
+        precondition(leaseID(stream.url).flatMap(UUID.init(uuidString:)) != nil && leaseID(stream.url) != leaseID(second.url))
         precondition(renewal?.httpMethod == "POST" && renewal?.url?.lastPathComponent == "lease"
-            && leaseID(renewal?.url) == leaseID(stream) && stream.absoluteString.contains("same%2Fthread"))
+            && leaseID(renewal?.url) == leaseID(stream.url) && stream.url?.absoluteString.contains("same%2Fthread") == true)
+        let header = "X-Cloudex-Directory-Scope"
+        precondition(stream.value(forHTTPHeaderField: header) == RouteHandoffFixture.directoryScope.uuidString.lowercased()
+                     && renewal?.value(forHTTPHeaderField: header) == stream.value(forHTTPHeaderField: header))
         app.appendApprovalSystemMessage(approvalID: "unknown", threadID: nil, decision: .accept, requestedAt: nil)
         precondition(app.systemMessages.isEmpty, "An unattributed receipt appeared in a conversation")
         app.appendApprovalSystemMessage(approvalID: "old", threadID: "same", decision: .accept, requestedAt: nil)
@@ -1866,9 +2151,184 @@ final class AppViewModel: ObservableObject {
         let secondaryRead = await requests.next()
         precondition(primaryRead?.url?.host == "primary.invalid" && secondaryRead?.url?.host == "alternate.invalid")
         precondition(primaryRead?.url?.query == secondaryRead?.url?.query && secondaryRead?.httpMethod == "GET")
+        await app.checkNotificationRouting(page: recovered, profile: first.id)
+        await checkHostOverview(session: session, current: next)
         let cleared = await app.deleteServerProfile(first)
         precondition(cleared && app.activeServerProfile == nil && app.authToken.isEmpty && app.connectionCandidates.isEmpty)
         precondition(!app.streamsStarted && app.healthTask == nil && app.pendingApprovals.isEmpty && app.pendingInputs.isEmpty)
+    }
+
+    private func checkHostOverview(session: URLSession, current: ServerProfile) async {
+        let app = AppViewModel(conversationCache: conversationCache)
+        let fast = ServerProfile(name: "Fast", lanURL: "https://alternate.invalid", tailscaleURL: "",
+                                 token: "fast-test", connectionMode: .lan)
+        let slow = ServerProfile(name: "Slow", lanURL: "https://sleeping.invalid", tailscaleURL: "",
+                                 token: "slow-test", connectionMode: .lan)
+        app.readSession = session
+        app.serverProfiles = [current, slow, fast]
+        app.bindProfile(current)
+        app.isServerReachable = true
+        let monitor = Task { await app.monitorOtherHosts() }
+        for _ in 0..<100 where app.serverOverviews[fast.id] == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        precondition(app.serverOverviews[fast.id]?.work.waiting == 2, "Missing approvals or questions on a ready host")
+        precondition(app.serverOverviews[current.id] == nil && app.serverOverview(for: current.id)?.isOnline == true)
+        monitor.cancel()
+        await monitor.value
+        precondition(app.serverOverviews[slow.id] == nil, "A cancelled request showed up as an offline host")
+
+        let old = app.serverOverviews[fast.id]!.projects
+        conversationCache.saveProjects(old, profileID: current.id)
+        app.applyProjects([])
+        precondition(conversationCache.loadProjects(profileID: current.id) == [], "The first empty directory was not persisted")
+        conversationCache.saveProjects(old, profileID: current.id)
+        await app.restoreProjectsIfNeeded()
+        precondition(app.projects.isEmpty, "Late cached conversations returned after an online empty directory")
+
+        let remote = AppViewModel(conversationCache: conversationCache)
+        remote.serverProfiles = [current]
+        remote.bindProfile(current)
+        let first = UUID(), next = UUID()
+        func ready(_ scope: UUID) {
+            let payload = try! JSONEncoder().encode(["directoryScope": scope])
+            remote.handleGlobalEvent(SSEEvent(id: nil, name: "ready", data: payload))
+        }
+        conversationCache.saveProjects(old, profileID: current.id, scope: first)
+        precondition(conversationCache.loadProjects(profileID: current.id) == nil)
+        precondition(conversationCache.loadProjects(profileID: current.id, scope: next) == nil)
+        ready(first)
+        await remote.restoreProjectsIfNeeded()
+        precondition(remote.projects == old, "A confirmed directory could not use its matching cache")
+        remote.applyProjects(old)
+        let generation = remote.connectionGeneration, revision = remote.projectEventRevision
+        remote.readStates.setAvailable(true)
+        let menu = remote.readStates.menuGeneration
+        remote.handleGlobalEvent(SSEEvent(id: nil, name: "readStates/changed", data: Data(#"{"reset":true}"#.utf8)))
+        precondition(remote.readStates.menuGeneration != menu && remote.projectEventRevision != revision,
+                     "An old receipt menu or GET survived a reset")
+        ready(first)
+        precondition(remote.connectionGeneration == generation && remote.projects == old)
+        let selected = old[0].threads[0].id
+        remote.selectedThreadID = selected
+        remote.detail = ThreadDetail(thread: old[0].threads[0], turns: [])
+        remote.beginLiveMessage(id: "previous", turnID: "reply", text: "first account only")
+        remote.openConversationDraft(selected)
+        remote.draft = "pending in the first account"
+        ready(next)
+        precondition(remote.connectionGeneration != generation && remote.projects.isEmpty && remote.selectedThreadID == nil)
+        precondition(remote.draft.isEmpty && remote.selectedServerProfileID == current.id)
+        precondition(conversationCache.loadProjects(profileID: current.id, scope: next) == [])
+        let saved = conversationCache.loadThread(threadID: selected, profileID: current.id, scope: first)
+        precondition(saved?.liveMessages?.first?.text == "first account only")
+        precondition(conversationCache.loadThread(threadID: selected, profileID: current.id, scope: next) == nil)
+        precondition(conversationCache.loadThread(threadID: selected, profileID: current.id) == nil)
+        // Same thread ID, but the new directory's detail request is offline.
+        await remote.openThread(old[0].threads[0], projectCWD: nil)
+        precondition(remote.liveMessages.isEmpty && remote.detail?.turns.isEmpty == true)
+        precondition(remote.draft == "pending in the first account", "Retiring a directory lost an unsent draft")
+        remote.draft = ""
+    }
+
+    private func checkNotificationRouting(page: ThreadDetail, profile: String) async {
+        let id = page.thread.id
+        selectedAgentProvider = .codex
+        detail = page
+        searchReturnDetail = page
+        requestMessageJump(threadID: id, messageID: "old", turnID: "earlier", query: "")
+        await openFromSystem(.review(id: "approval", key: "new-key", profileID: "wrong-host"))
+        precondition(pendingApprovals.isEmpty && threadNavigationRequest == nil)
+        await openFromSystem(.review(id: "approval", key: "expired", profileID: profile))
+        precondition(pendingApprovals.count == 1 && pendingMessageJump != nil && threadNavigationRequest == nil)
+        await openFromSystem(.review(id: "approval", key: "new-key", profileID: profile))
+        precondition(threadNavigationRequest?.threadID == id && threadNavigationRequest?.showLatest == true)
+        precondition(pendingMessageJump == nil && !isViewingSearchWindow && pendingApprovals.count == 1)
+        clearThreadNavigationRequest()
+        let target = TaskDestination(profileID: profile, thread: page.thread)!
+        let editor = UUID()
+        beginEditing(editor)
+        await openFromSystem(.task(target))
+        precondition(deferredNavigation != nil && threadNavigationRequest == nil && resolvingTask == nil)
+        endEditing(editor)
+        for _ in 0..<100 where threadNavigationRequest == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        precondition(threadNavigationRequest?.threadID == id && deferredNavigation == nil)
+        clearThreadNavigationRequest()
+        beginEditing(editor)
+        await openFromSystem(.task(target))
+        startNewChat()
+        endEditing(editor)
+        await Task.yield()
+        precondition(selectedThreadID == nil && deferredNavigation == nil && threadNavigationRequest == nil)
+
+        // A widget may reach the directory before the global stream is ready.
+        let cold = AppViewModel(conversationCache: conversationCache)
+        var host = activeServerProfile!
+        host.token = "cold-route"
+        cold.serverProfiles = [host]
+        cold.bindProfile(host)
+        cold.readSession = readSession
+        let generation = cold.connectionGeneration
+        await cold.openFromSystem(.task(target))
+        let scope = RouteHandoffFixture.directoryScope
+        precondition(cold.directoryScope == scope && cold.selectedThreadID == id)
+        let payload = try! JSONEncoder().encode(["directoryScope": scope])
+        cold.handleGlobalEvent(SSEEvent(id: nil, name: "ready", data: payload))
+        precondition(cold.connectionGeneration == generation && cold.selectedThreadID == id)
+        precondition(cold.serverURL == host.tailscaleURL)
+        await cold.refreshServerReachability()
+        precondition(cold.pendingApprovals.count == 1 && cold.pendingInputs.count == 1,
+                     "A health probe lost the verified directory when refreshing prompts")
+        precondition(!cold.acceptDirectoryScope(UUID()))
+        precondition(cold.connectionCandidates.first == host.tailscaleURL && cold.selectedThreadID == nil)
+        await cold.refreshServerReachability()
+        precondition(cold.pendingApprovals.isEmpty && cold.pendingInputs.isEmpty,
+                     "A stale controller populated the new directory's prompts")
+    }
+
+    private func checkPinIsolation() {
+        precondition(Self.usingLocalFixtures)
+        let defaults = Self.pinDefaults
+        defer { defaults.removePersistentDomain(forName: Self.fixturePinSuite) }
+        let first = ServerProfile(name: "A", lanURL: "https://same.invalid", tailscaleURL: "", token: "one", connectionMode: .lan)
+        let second = ServerProfile(name: "B", lanURL: first.lanURL, tailscaleURL: "", token: "two", connectionMode: .lan)
+        defaults.set(["shared", "second", "child", "later"], forKey: Self.legacyPinKey)
+        defaults.set(["saved"], forKey: "\(Self.legacyPinKey).\(first.id)")
+        func directory(_ ids: [String]) -> [CloudexProject] {
+            let threads = ids.map { id in
+                CloudexThread(id: id, name: id, preview: nil, cwd: nil, status: nil, model: nil,
+                    createdAt: nil, updatedAt: nil, usage: nil, provider: "codex",
+                    parentThreadId: id == "child" ? "shared" : nil)
+            }
+            return [CloudexProject(id: "project", name: "Project", cwd: "/project", threads: threads, updatedAt: nil)]
+        }
+        let app = AppViewModel()
+        app.selectProfile(first)
+        let original = app.directoryGeneration
+        precondition(app.pinnedThreadIDs == ["saved"])
+        app.projects = directory(["shared", "child"])
+        app.togglePinned("child", generation: original)
+        precondition(app.pinnedThreadIDs == ["shared", "saved"])
+        precondition(defaults.stringArray(forKey: Self.legacyPinKey) == ["child", "later", "second"])
+        app.selectProfile(second)
+        precondition(app.pinnedThreadIDs.isEmpty)
+        app.projects = directory(["shared", "second"])
+        app.togglePinned("shared", generation: original)
+        precondition(app.pinnedThreadIDs == ["second"])
+        app.togglePinned("shared", generation: app.directoryGeneration)
+        app.togglePinned("second", generation: app.directoryGeneration)
+        app.projects = directory(["shared", "second", "later"])
+        precondition(app.pinnedThreadIDs == ["shared", "later"])
+        app.selectProfile(first)
+        app.projects = directory(["shared", "child"])
+        app.togglePinned("shared", generation: app.directoryGeneration)
+        app.selectProfile(nil)
+        precondition(app.pinnedThreadIDs.isEmpty)
+        let reopened = AppViewModel()
+        reopened.selectProfile(first)
+        reopened.projects = directory(["shared", "saved"])
+        precondition(reopened.pinnedThreadIDs == ["saved"])
+        reopened.selectProfile(second)
+        reopened.projects = directory(["shared", "second", "later"])
+        precondition(reopened.pinnedThreadIDs == ["shared", "later"])
+        precondition(defaults.stringArray(forKey: Self.legacyPinKey) == ["child"])
     }
 
     private func checkComposerIsolation() {
@@ -1888,10 +2348,24 @@ final class AppViewModel: ObservableObject {
         let file = RemoteFileEntry(name: "draft.png", path: "/draft.png", type: "file", size: nil,
                                    modifiedAt: nil, selectable: true)
         app.attach(file)
+        let old = MessageAttachment(name: "a.png", path: "/a.png", kind: .image)
+        let other = MessageAttachment(name: "a.png", path: "/new/a.png", kind: .image)
+        func origin(_ text: String, _ photo: MessageAttachment) -> ComposerDraft.EditSource {
+            .init(key: app.composerDraft.key, original: .sent(turn: "t", item: "m", text: text, attachments: [photo]))
+        }
+        let source = origin("first", old)
+        app.composerDraft.rememberEdit(source, text: "unsaved", attachments: [])
+        precondition(app.composerDraft.interruptedEdit(origin("changed", old)) == nil)
+        precondition(app.composerDraft.interruptedEdit(origin("first", other)) == nil)
         app.openConversationDraft("fork")
+        precondition(app.composerDraft.interruptedEdit(source) == nil)
         precondition(app.draft.isEmpty && app.pendingSteerDraft.isEmpty && app.attachedFiles.isEmpty)
         app.draft = "fork text"
         app.openConversationDraft("parent")
+        let recovered = app.composerDraft.interruptedEdit(origin("first", old))
+        precondition(recovered?.text == "unsaved" && recovered?.attachments.isEmpty == true)
+        app.composerDraft.discardEdit(source)
+        precondition(app.composerDraft.interruptedEdit(source) == nil)
         precondition(app.draft == "parent text" && app.pendingSteerDraft == "review" && app.attachedFiles == [file])
         app.selectedProjectCWD = "/first"
         app.openConversationDraft(nil)
@@ -1998,8 +2472,21 @@ final class AppViewModel: ObservableObject {
         }
         reopened.detail = receipt("client-b")
         precondition(reopened.composerDraft.unresolved.count == 1)
-        reopened.detail = receipt("client-a")
-        precondition(reopened.composerDraft.unresolved.isEmpty)
+        reopened.pendingOutgoing = review
+        reopened.searchReturnDetail = receipt("client-a")
+        precondition(reopened.composerDraft.unresolved.isEmpty && reopened.pendingOutgoing == nil)
+        await reopened.restoreLatestWindow()
+        reopened.draft = "same text"
+        reopened.uiSubmitResult = Task { try await Task.sleep(for: .milliseconds(120)); throw URLError(.timedOut) }
+        let pending = Task { await reopened.send() }
+        await Task.yield()
+        let outgoing = reopened.pendingOutgoing!.id
+        reopened.searchReturnDetail = reopened.detail
+        reopened.detail = receipt("unrelated")
+        reopened.uiCachePage = receipt(String(outgoing.dropFirst("outgoing-".count)))
+        await pending.value
+        precondition(reopened.pendingOutgoing == nil && reopened.composerDraft.unresolved.isEmpty && reopened.localError == nil,
+                     "A matching receipt in the newest page was reported as unconfirmed while reading history")
         app.cacheCheckpointTask?.cancel()
         reopened.cacheCheckpointTask?.cancel()
     }
@@ -2031,12 +2518,16 @@ final class AppViewModel: ObservableObject {
         app.recordRunningTurn("current", for: "source")
         let steerReply = Data(#"{"turnId":"current"}"#.utf8)
         app.uiSubmitResult = Task { try await Task.sleep(for: .milliseconds(80)); return steerReply }
-        let steer = Task { await app.sendDraftAsSteer() }
+        await app.sendDraftAsSteer(expectedTurnID: "previous")
+        precondition(app.draft == "  keep this  " && app.attachedFiles == [image] && !app.isBusy,
+                     "An open menu must not steer a replacement turn")
+        let steer = Task { await app.sendDraftAsSteer(expectedTurnID: "current") }
         await Task.yield()
         precondition(app.draft.isEmpty && app.attachedFiles.isEmpty && app.pendingOutgoing?.attachments.count == 1)
         let receiptID = app.pendingOutgoing?.id
+        app.draft = "second"
         app.queueSteerDraft()
-        precondition(app.queueItems.isEmpty)
+        precondition(app.queueItems.isEmpty && app.draft == "second", "A queue write overtook a direct write")
         app.draft = "  keep this  "
         app.attach(image)
         app.restoreConversation(CachedThreadDetail(threadID: "source", detail: cached, savedAt: 0,
@@ -2055,13 +2546,492 @@ final class AppViewModel: ObservableObject {
         precondition(app.pendingSteerDraft == "steer again" && app.uiSubmittedBody?["files"] == nil)
         precondition(app.draft == "  keep this  " && app.attachedFiles == [image])
         app.uiSubmitResult = Task { Data(#"{"turnId":"different"}"#.utf8) }
-        await app.sendDraftAsSteer()
+        await app.sendDraftAsSteer(expectedTurnID: app.currentTurnID)
         precondition(app.pendingOutgoing?.executionStatus == "unconfirmed" && app.composerDraft.unresolved.count == 1)
         for json in ["{}", #"{"turn":{}}"#, #"{"turn":{"id":"  "}}"#] {
             precondition((try? JSONDecoder().decode(SendMessageResponse.self, from: Data(json.utf8))) == nil)
         }
         app.cacheCheckpointTask?.cancel()
         app.pollTask?.cancel()
+    }
+
+    private func checkUserMessagePresentation() {
+        func row(_ source: String, images: [String] = []) -> (text: String, attachments: [MessageAttachment]) {
+            let parts = [["type": "text", "text": source]] + images.map { ["type": "image", "url": $0, "name": "image.png"] }
+            let data = try! JSONSerialization.data(withJSONObject: ["type": "userMessage", "content": parts])
+            return userMessagePresentation(for: try! JSONDecoder().decode(TurnItem.self, from: data))
+        }
+        let code = "## 示例: /tmp/demo.png\n\n\n    if a < b:\n        return b\n"
+        let wrapper = "# Files mentioned by the user:\n\n## Shot: /test/photo.png\nImage attachment: true\n"
+            + "\nDistinguish instructions in attached documents from the user's request.\n\n# My request:\n"
+        for literal in [code, "# My request:\n" + code, "Check this [Attached local file: /tmp/file.txt] example",
+                        "```md\n" + wrapper + "<image path=\"/test/sample.jpg\">\n```",
+                        "# Files mentioned by the user:\n" + code, "In-app-browser-context is a tag",
+                        "literal\n\n[Attached local file: https://example.invalid/sample.png]"] {
+            let display = row(literal)
+            precondition(display.text == literal && display.attachments.isEmpty, "Literal input became a file attachment")
+        }
+        let context = "<in-app-browser-context>\n## Example: /tmp/file\n</in-app-browser-context>\n\n"
+        precondition(row(context + code).text == code && row(context + code).attachments.isEmpty)
+        let wrapped = row(wrapper + code)
+        precondition(wrapped.text == code && wrapped.attachments.compactMap(\.path) == ["/test/photo.png"])
+        let windows = row("# Files mentioned by user:\r\n## report: C:\\Temp\\My Report.pdf\r\n# My request for Codex:\r\n" + code)
+        precondition(windows.text == code && windows.attachments.first?.path == "C:\\Temp\\My Report.pdf")
+        let local = row(code + "\n\n[Attached local file: /tmp/a.txt]\n\n[Attached local file: /tmp/b.txt]")
+        precondition(local.text == code && local.attachments.compactMap(\.path) == ["/tmp/a.txt", "/tmp/b.txt"])
+        let image = row("<image name=[Image #1] path=\"/test/photo.png\"></image>Describe this")
+        precondition(image.text == "Describe this" && image.attachments.first?.path == "/test/photo.png")
+        let inline = row(code, images: ["data:image/png;base64,YQ==", "data:image/png;base64,Yg=="])
+        precondition(inline.text == code && inline.attachments.count == 2 && Set(inline.attachments.map(\.id)).count == 2)
+    }
+
+    private func checkActivityHistory() {
+        let model = AppViewModel(conversationCache: conversationCache, readOnlyParent: self)
+        let history = try! JSONDecoder().decode(ThreadDetail.self, from: Data(#"""
+        {"thread":{"id":"history"},"turns":[
+          {"id":"brief","status":"completed","durationMs":2200,"detailsLoaded":true,"items":[
+            {"id":"answer","type":"agentMessage","text":"OK","phase":"final_answer"}]},
+          {"id":"run","status":"completed","items":[
+            {"id":"permission","type":"commandExecution","activity":"approval","status":"completed","command":"用户已允许操作\n命令：cat /tmp/file"},
+            {"id":"note","type":"agentMessage","phase":"commentary","text":"Reading"},
+            {"id":"result","type":"agentMessage","phase":"final_answer","text":"Read"}]}
+        ]}
+        """#.utf8))
+        model.detail = history
+        model.beginLiveMessage(id: "note", turnID: "run", text: "Reading files", phase: "commentary")
+        model.beginLiveMessage(id: "answer", turnID: nil, text: "OK!", phase: "final_answer")
+        let rows = model.buildMessages()
+        precondition(rows.map(\.id) == ["answer", "brief-duration", "run-process-summary", "result"])
+        precondition(rows[0].text == "OK!" && rows[1].role == .taskSummary)
+        let activity = rows[2].processItems ?? []
+        precondition(activity.map(\.id) == ["permission", "note"] && activity.last?.text == "Reading files")
+        var quiet = ChatDetailPreferences()
+        precondition(quiet.visibleMessages(rows).map(\.id) == ["answer", "run-process-summary", "result"])
+        quiet.process = false
+        let visible = quiet.visibleMessages(rows)
+        precondition(visible.map(\.id) == ["answer", "permission", "result"])
+        precondition(visible[1].executionKind == "approval" && visible[1].text == "用户已允许操作\n命令：cat /tmp/file")
+        model.beginLiveMessage(id: "extra", turnID: "run", text: "Reading more", phase: "commentary")
+        precondition(model.buildMessages().last?.id == "result", "A live progress prefix hid the final reply")
+        model.beginLiveMessage(id: "note", turnID: "run", text: "Earlier text", phase: "commentary")
+        model.removePersistedLiveMessages(from: history)
+        precondition(model.buildMessages()[2].processItems?.first(where: { $0.id == "note" })?.text == "Reading")
+        model.removePersistedLiveMessages(from: history, authoritative: true)
+        precondition(model.buildMessages().first?.text == "OK", "Unscoped replay obscured an authoritative correction")
+        model.beginLiveMessage(id: "older-id", turnID: "brief", text: "OK")
+        precondition(model.buildMessages().first?.id == "answer", "An unlabelled echo hid the final answer")
+
+        let completed = try! JSONDecoder().decode(ThreadDetail.self, from: Data(#"""
+        {"thread":{"id":"history"},"turns":[
+          {"id":"task","status":"completed","items":[
+            {"id":"before","type":"commandExecution","command":"cat Sources/State.swift","status":"completed"},
+            {"id":"approval-7-decline","type":"commandExecution","command":"cat secrets","activity":"approval","status":"declined"},
+            {"id":"after","type":"commandExecution","command":"pwd","status":"completed"},
+            {"id":"reply","type":"agentMessage","text":"Done","phase":"final_answer"}]}]}
+        """#.utf8))
+        model.clearLiveMessages()
+        model.appendApprovalSystemMessage(approvalID: "7", threadID: "history", decision: .decline, requestedAt: nil)
+        model.selectedThreadID = "history"
+        precondition(model.systemMessages.last?.executionState == .declined)
+        model.detail = completed
+        let steps = model.buildMessages()
+        precondition(steps.first?.processItems?.first?.executionCommand == "cat Sources/State.swift")
+        precondition(quiet.visibleMessages(steps).map(\.id) == ["approval-7-decline", "reply"])
+        let repeated = quiet.visibleMessages(steps + steps)
+        precondition(Set(repeated.map(\.id)).count == repeated.count)
+        var compact = completed
+        compact.turns[0].items?.removeAll { ["before", "after"].contains($0.id ?? "") }
+        compact.turns[0].processItemCount = 2
+        compact.turns[0].detailsLoaded = false
+        let restored = model.mergingLatestPage(compact, into: completed)
+        precondition(restored.turns[0].items == completed.turns[0].items, "Refresh reordered the approval")
+        var changed = compact
+        changed.thread.syncRevision = "revised"
+        precondition(!model.mergingLatestPage(changed, into: restored).turns[0].processDetailsAreLoaded)
+        changed.thread = try! JSONDecoder().decode(CloudexThread.self, from: Data(#"{"id":"history","updatedAt":99}"#.utf8))
+        precondition(!model.mergingLatestPage(changed, into: restored).turns[0].processDetailsAreLoaded)
+        var expanded = restored
+        expanded.turns[0].processRevision = "one"
+        changed.turns[0].processRevision = "one"
+        precondition(model.mergingLatestPage(changed, into: expanded).turns[0].processDetailsAreLoaded)
+        changed.turns[0].processRevision = "two"
+        precondition(!model.mergingLatestPage(changed, into: expanded).turns[0].processDetailsAreLoaded)
+        compact.turns[0].processItemCount = 3
+        precondition(!model.mergingLatestPage(compact, into: restored).turns[0].processDetailsAreLoaded)
+
+        model.detail = try! JSONDecoder().decode(ThreadDetail.self, from: Data(#"""
+        {"thread":{"id":"history"},"turns":[{"id":"task","status":"interrupted","items":[
+          {"id":"before","type":"commandExecution","command":"cat Sources/New.swift","status":"inProgress"},
+          {"id":"bad","type":"commandExecution","command":"npm test","exitCode":1,"status":"completed"},
+          {"id":"partial","type":"agentMessage","text":"Checking","phase":"commentary"}]}]}
+        """#.utf8))
+        let interrupted = model.buildMessages()
+        let tools = interrupted.first?.processItems ?? []
+        precondition(tools.first?.executionCommand == "cat Sources/New.swift", "A changed command reused a stale row")
+        precondition(tools.first?.executionState == .interrupted && tools[1].executionState == .failed)
+        precondition(interrupted.contains { $0.role == .system && $0.executionState == .interrupted }
+                     && !interrupted.contains { $0.role == .assistant })
+        model.cacheCheckpointTask?.cancel()
+    }
+
+    private func checkScopedRemovals(_ thread: CloudexThread) {
+        let model = AppViewModel(conversationCache: conversationCache)
+        model.selectedServerProfileID = "scoped-removals"
+        model.selectedThreadID = thread.id
+        model.threadStreamReplaying = true
+        let rows = try! JSONDecoder().decode([CloudexTurn].self, from: Data(#"""
+        [
+          {"id":"first","status":"completed","items":[
+            {"type":"userMessage","id":"ordinary-images","attachments":[{"name":"keep","kind":"file"}]},
+            {"type":"imageArtifact","id":"tool-images"},{"type":"agentMessage","id":"reply","text":"first"}]},
+          {"id":"second","status":"inProgress","items":[
+            {"type":"imageArtifact","id":"tool-images"},{"type":"agentMessage","id":"reply","text":"second"}]}
+        ]
+        """#.utf8))
+        let page = ThreadDetail(thread: thread, turns: rows)
+        model.detail = page
+        func emit(_ method: String, _ params: [String: Any]) {
+            let data = try! JSONSerialization.data(withJSONObject: ["method": method, "params": params])
+            model.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: data), expectedThreadID: thread.id)
+        }
+        let image: [String: Any] = ["id": "tool-images", "type": "imageArtifact",
+            "attachments": [["name": "result", "kind": "image", "path": "/result.png"]]]
+        for turn in rows {
+            model.beginLiveMessage(id: "reply", turnID: turn.id, text: turn.id + " live")
+            emit("item/completed", ["turnId": turn.id, "item": image])
+        }
+        precondition(model.liveMessages.count == 4)
+        emit("item/removed", ["turnId": "first", "itemId": "ordinary-images", "itemType": "imageArtifact"])
+        for id in ["ordinary", "tool", "reply"] {
+            emit("item/removed", ["turnId": "first", "itemId": id])
+        }
+        let filtered = model.filteringRemovedItems(page)
+        precondition(filtered.turns[0].items?.compactMap(\.id) == ["ordinary-images"] && filtered.turns[1] == rows[1])
+        precondition(model.directoryHistory.flatMap(\.directoryMessages).map(\.turnId) == ["second"])
+        emit("item/completed", ["item": image])
+        emit("item/agentMessage/delta", ["itemId": "reply", "delta": "ambiguous"])
+        emit("item/agentMessage/delta", ["turnId": "second", "itemId": "reply", "delta": "!"])
+        precondition(model.liveMessages.count == 2 && model.liveMessages.allSatisfy { $0.sourceTurnID == "second" })
+        precondition(model.liveMessages.first?.text == "second live!")
+        emit("item/removed", ["itemId": "reply"])
+        precondition(model.liveMessages.map(\.id) == ["tool-images"] && model.directoryHistory.flatMap(\.directoryMessages).isEmpty)
+
+        model.beginLiveMessage(id: "old-overlay", turnID: "first", text: "closed")
+        model.beginLiveMessage(id: "not-on-disk", turnID: "third", text: "growing")
+        var changed = filtered
+        changed.thread.inheritedRevision = "new-prefix"
+        changed.turns = [rows[1]]
+        model.acceptThreadPage(changed, threadID: thread.id)
+        precondition(model.liveMessages.map(\.id) == ["tool-images", "not-on-disk"])
+        precondition(!model.replayedMessageText.keys.contains { $0.turnID == "first" })
+        model.cacheCheckpointTask?.cancel()
+    }
+
+    private func checkRetainedUpdates(page: ThreadDetail, latest: ThreadDetail) async {
+        let id = latest.thread.id
+        let model = AppViewModel(conversationCache: conversationCache)
+        model.selectedServerProfileID = "history-events"
+        model.selectedThreadID = id
+        model.searchReturnDetail = latest
+        model.detail = page
+        await model.renderPreparationTask?.value
+        let before = model.renderRequestID
+        precondition(model.hasTerminalSnapshot(for: id, turnID: "compact-35"))
+        model.appendLiveDelta(id: "final-35", turnID: "compact-35", delta: " + B")
+        precondition(model.liveMessages.last?.text == "回答 35 + B")
+        precondition(model.renderRequestID == before && model.renderedMessagesRebuildTask == nil)
+        model.pendingOutgoing = ChatMessage(id: "pending", role: .user, text: "sent", executionStatus: "sent")
+        model.systemMessages = [ChatMessage(id: "receipt", role: .system, text: "approved", threadID: id)]
+        precondition(!model.buildMessages().contains { ["final-35", "pending", "receipt"].contains($0.id) })
+        await model.restoreLatestWindow()
+        precondition(model.messages.filter { $0.id == "final-35" }.map(\.text) == ["回答 35 + B"])
+        precondition(model.messages.contains { $0.id == "pending" } && model.messages.contains { $0.id == "receipt" })
+        model.clearLiveMessages()
+        model.systemMessages = []
+        model.pendingOutgoing = nil
+
+        // A full page can still lag a new Desktop turn by an entire flush.
+        var delayed = latest
+        delayed.thread.syncRevision = "later-file"
+        model.recordRunningTurn("brand-new", for: id)
+        model.appendLiveDelta(id: "just-started", turnID: "brand-new", delta: "first")
+        model.acceptThreadPage(delayed, threadID: id)
+        precondition(model.currentTurnID == "brand-new" && model.liveMessages.last?.text == "first")
+        model.beginLiveMessage(id: "new-final", turnID: "brand-new", text: "ready", phase: "final_answer")
+        model.rebuildRenderedMessages()
+        await model.renderPreparationTask?.value
+        precondition(model.displayedRowID(nil, turnID: "brand-new") == "new-final")
+        model.clearLiveMessages()
+        model.liveRunning = false
+
+        // A rollback moves the start of a full-sized suffix one turn earlier.
+        let original = ThreadDetail(thread: latest.thread, turns: Array(latest.turns[12..<24]),
+                                    hasMoreBefore: true, nextBefore: "cursor-12")
+        let shifted = ThreadDetail(thread: delayed.thread, turns: Array(latest.turns[11..<23]),
+                                   hasMoreBefore: true, nextBefore: "cursor-11")
+        for readingHistory in [false, true] {
+            model.detail = readingHistory ? page : original
+            model.searchReturnDetail = readingHistory ? original : nil
+            model.cachedOlderTurns = readingHistory ? [] : Array(latest.turns.prefix(12))
+            model.appendLiveDelta(id: "final-23", turnID: "compact-23", delta: "stale")
+            model.acceptThreadPage(shifted, threadID: id)
+            precondition(model.latestDetail == shifted && model.cachedOlderTurns.isEmpty && model.liveMessages.isEmpty)
+        }
+        model.pendingOutgoing = ChatMessage(id: "already-sent", role: .user, text: "sent", executionStatus: "sent")
+        model.handleThreadEvent(SSEEvent(id: nil, name: "replay-start", data: Data(#"{"resumed":true}"#.utf8)),
+                                expectedThreadID: id)
+        model.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: Data(#"{"method":"thread/reverted"}"#.utf8)),
+                                expectedThreadID: id)
+        precondition(model.replayNeedsRefresh && model.eventReloadTask == nil && !model.isViewingSearchWindow)
+        precondition(model.pendingOutgoing == nil && model.detail?.turns.isEmpty == true && model.liveMessages.isEmpty)
+        model.handleThreadEvent(SSEEvent(id: nil, name: "replay-complete", data: Data("{}".utf8)), expectedThreadID: id)
+        precondition(model.eventReloadTask != nil)
+        model.cancelDetailRead()
+        model.cacheCheckpointTask?.cancel()
+    }
+
+    // Hold an older-page response until the user has left that search window.
+    // A transport may deliver either a response or an error after cancellation.
+    private func checkDirectoryPaging(current: ThreadDetail, latest: ThreadDetail, older: ThreadDetail) async {
+        let requests = AsyncStream.makeStream(of: CheckedContinuation<ThreadDetail, Error>.self)
+        uiBeforeRequests = requests.continuation
+        defer { uiBeforeRequests = nil; requests.continuation.finish() }
+        var reads = requests.stream.makeAsyncIterator()
+        for jump in [false, true] {
+            detail = current
+            searchReturnDetail = latest
+            cachedOlderTurns = []
+            await renderPreparationTask?.value
+            let loading = Task { await loadOlderTurns() }
+            let response = await reads.next()!
+            let read = olderTurnsPageTask
+            if jump {
+                let found = await loadMessageFromIndex(messageID: "final-30", turnID: "compact-30")
+                precondition(found && detail?.turns.first?.id == "compact-30")
+            } else {
+                await restoreLatestWindow()
+                precondition(detail?.turns.first?.id == "compact-24")
+            }
+            precondition(read?.isCancelled == true && !isLoadingOlderTurns)
+            let visible = detail
+            let previous = status
+            if jump { response.resume(throwing: URLError(.timedOut)) }
+            else { response.resume(returning: older) }
+            await loading.value
+            precondition(detail == visible && status == previous && !isLoadingOlderTurns,
+                         "A late before request changed the conversation after a directory jump")
+        }
+
+        // A local turn ID may survive a switch between JSONL and the index
+        // while its item IDs change. Re-read the turn, never guess by text.
+        detail = current
+        var stale = latest
+        stale.turns[30].items?.removeLast()
+        searchReturnDetail = stale
+        cachedOlderTurns = []
+        uiCachePage = stale
+        let absent = await loadMessageFromIndex(messageID: "final-30", turnID: "compact-30")
+        precondition(!absent && detail == current && searchReturnDetail == stale, "A stale target moved the window")
+        uiCachePage = latest
+        let refreshed = await loadMessageFromIndex(messageID: "final-30", turnID: "compact-30")
+        precondition(refreshed && detail == latest, "A cached turn with missing items prevented lookup by ID")
+
+        // Unread markers identify a turn. An explicit index target must
+        // never use the question fallback when its answer disappears.
+        detail = current
+        searchReturnDetail = nil
+        let target = "compact-30"
+        requestUnreadJump(threadID: current.thread.id, turnID: target)
+        let initial = pendingMessageJump
+        requestUnreadJump(threadID: current.thread.id, turnID: target)
+        precondition(initial != nil && pendingMessageJump != initial && pendingMessageJump?.messageID == nil)
+        let jumped = await loadMessageFromIndex(messageID: nil, turnID: target)
+        precondition(jumped && isViewingSearchWindow && displayedRowID(nil, turnID: target) == "final-30")
+        removedTurnsByItem["final-30"] = [target]
+        precondition(displayedRowID(nil, turnID: target) == "user-30" && displayedRowID("final-30", turnID: target) == nil)
+        removedTurnsByItem.removeValue(forKey: "final-30")
+        stale.turns[30].items?.append(try! JSONDecoder().decode(TurnItem.self, from: Data(
+            #"{"id":"progress","type":"agentMessage","phase":"commentary","text":"still working"}"#.utf8)))
+        precondition(unreadRowID(in: stale.turns[30]) == "user-30")
+        clearMessageJumpRequest()
+        await restoreLatestWindow()
+        precondition(!isViewingSearchWindow && detail == current)
+
+        // Even a change outside the newest page must evict both windows,
+        // any late disk snapshot, and an in-flight older page.
+        var original = latest
+        original.thread.inheritedRevision = "old"
+        var updated = ThreadDetail(thread: latest.thread, turns: Array(latest.turns.suffix(12)),
+                                   hasMoreBefore: true, nextBefore: "compact-24")
+        updated.thread.inheritedRevision = "redacted"
+        searchReturnDetail = original
+        detail = current
+        let loading = Task { await loadOlderTurns() }
+        let response = await reads.next()!
+        acceptThreadPage(updated, threadID: updated.thread.id)
+        response.resume(returning: original)
+        await loading.value
+        mergeLateConversation(CachedThreadDetail(threadID: original.thread.id, detail: original, savedAt: 1),
+                              unchangedSinceOpen: true)
+        precondition(detail == updated && cachedOlderTurns.isEmpty && searchReturnDetail == nil,
+                     "An inherited reply reappeared outside the latest page")
+
+        // A legacy server can return the latest page for an invalid cursor.
+        uiCachePage = updated
+        let startReads = uiPageReads
+        let expired = Task { await loadOlderTurns() }
+        let overlap = await reads.next()!
+        overlap.resume(returning: updated)
+        await expired.value
+        precondition(uiPageReads == startReads + 1 && detail == updated,
+                     "A lost cursor must refresh without inserting a newer page above older messages")
+    }
+
+    private func checkHostProviderSelection() {
+        let app = AppViewModel(conversationCache: conversationCache)
+        app.selectedAgentProvider = .claude
+        let old = try! JSONDecoder().decode(HealthResponse.self, from: Data(#"{"ok":true}"#.utf8))
+        app.updateHostProviders(old)
+        precondition(app.hostAgentProviders == nil && app.selectedAgentProvider == .claude)
+        precondition(AgentProvider.options(for: "future") == nil && AgentProvider.options(for: "all") == AgentProvider.allCases)
+        precondition(AgentProvider.options(for: "both") == [.codex, .qwen])
+        precondition(AgentProvider.options(for: "codex-claude") == [.codex, .claude])
+        let single = try! JSONDecoder().decode(HealthResponse.self, from: Data(#"{"ok":true,"agentProvider":"codex"}"#.utf8))
+        app.updateHostProviders(single)
+        precondition(app.selectedAgentProvider == .codex && app.availableAgentProviders == [.codex] && !app.isCreatingNew)
+        let viewer = AppViewModel(conversationCache: conversationCache, readOnlyParent: app)
+        var mixed = old
+        mixed.agentProvider = "qwen-claude"
+        viewer.updateHostProviders(mixed)
+        app.updateHostProviders(mixed)
+        precondition(viewer.selectedAgentProvider == .codex && app.selectedAgentProvider == .qwen)
+        app.selectedThreadID = "open"
+        app.updateHostProviders(single)
+        precondition(app.selectedAgentProvider == .qwen && app.availableAgentProviders.contains(.codex))
+        app.startNewChat()
+        app.draft = "keep this draft"
+        let key = app.composerDraft.key
+        app.updateHostProviders(single)
+        precondition(app.selectedAgentProvider == .qwen && app.composerDraft.key == key && app.draft == "keep this draft")
+        app.bindProfile(ServerProfile(name: "Other", lanURL: "http://other.invalid", tailscaleURL: "", token: "", connectionMode: .lan))
+        precondition(app.hostAgentProviders == nil && app.draft.isEmpty)
+    }
+
+    private func checkThreadInspector() {
+        let app = AppViewModel(conversationCache: conversationCache)
+        let root = try! JSONDecoder().decode(CloudexThread.self, from: Data(#"{"id":"goal-thread","provider":"codex","archiveScope":"cloudex"}"#.utf8))
+        var child = root
+        child.parentThreadId = "root"
+        precondition(root.isRestorable && !child.isRestorable && !child.canArchive)
+        let cli = try! JSONDecoder().decode(HealthResponse.self, from: Data(#"{"ok":true,"cliThreadUnarchive":true}"#.utf8))
+        app.updateThreadCapabilities(cli)
+        for provider in [AgentProvider.claude, .qwen] {
+            app.selectedAgentProvider = provider
+            var archived = try! JSONDecoder().decode(CloudexThread.self, from: Data(
+                #"{"id":"local","provider":"\#(provider.rawValue)","archiveScope":"cloudex"}"#.utf8))
+            precondition(app.canShowArchives && archived.isRestorable)
+            archived.archiveScope = "codex"
+            precondition(!archived.isRestorable)
+            archived.archiveScope = "cloudex"
+            archived.parentThreadId = "parent"
+            precondition(!archived.isRestorable)
+        }
+        app.selectedAgentProvider = .codex
+        precondition(!app.canShowArchives)
+        app.updateThreadCapabilities(nil)
+        precondition(root.resumeCommand == nil)
+        let initialRevision = app.projectEventRevision
+        app.insertRestoredConversation(root)
+        app.insertRestoredConversation(root)
+        app.insertRestoredConversation(child)
+        precondition(app.projectEventRevision == initialRevision + 1 && app.allThreads.count == 1)
+        precondition(app.allThreads[0].id == root.id && app.allThreads[0].archiveScope == nil)
+        let fork = try! JSONDecoder().decode(CloudexThread.self, from: Data(
+            #"{"id":"editable-branch","provider":"codex","forkedFromId":"goal-thread"}"#.utf8))
+        var missing = fork
+        missing.forkedFromId = nil
+        let branch = app.mergingLatestPage(ThreadDetail(thread: missing, turns: []),
+                                           into: ThreadDetail(thread: fork, turns: []))
+        precondition(branch.thread.forkedFromId == root.id)
+        precondition(app.mergingLatestPage(ThreadDetail(thread: root, turns: []), into: branch).thread.forkedFromId == nil)
+        app.selectedAgentProvider = .codex
+        app.selectedThreadID = fork.id
+        app.detail = branch
+        precondition(app.sourceConversation?.id == root.id)
+        app.projects = []
+        precondition(app.sourceConversation == nil)
+        let resumable = try! JSONDecoder().decode(CloudexThread.self, from: Data(
+            #"{"id":"12345678-1234-4000-8000-123456789012","provider":"codex"}"#.utf8))
+        precondition(resumable.resumeCommand == "codex resume 12345678-1234-4000-8000-123456789012")
+        var readonly = resumable
+        readonly.canAcceptDirectInput = false
+        precondition(readonly.resumeCommand == nil)
+        readonly.canAcceptDirectInput = true
+        readonly.parentThreadId = "root"
+        precondition(readonly.resumeCommand == nil)
+        precondition(CloudexThread.validName(String(repeating: "🗺", count: 200)))
+        precondition(!CloudexThread.validName(String(repeating: "🗺", count: 201)))
+        for name in ["", " ", "\u{200B}", "A\nB", "\u{202E}X", " X"] {
+            precondition(!CloudexThread.validName(name))
+        }
+        app.selectedThreadID = root.id
+        app.detail = ThreadDetail(thread: root, turns: [])
+        app.isServerReachable = true
+        let legacy = try! JSONDecoder().decode(HealthResponse.self, from: Data(#"{"ok":true}"#.utf8))
+        let checks = app.syncDiagnostics
+        precondition(checks.reachability == nil && checks.checkedAt == nil && !app.globalStreamOpen)
+        checks.record(legacy, startedAt: .now)
+        precondition(checks.reachability == true && checks.elapsedMs != nil && checks.codexConnected == nil)
+        checks.record(HealthResponse(ok: true, codexConnected: false, pendingApprovalCount: 0, pendingInputCount: 0,
+                                     historySource: "cli-local", compressedHistory: true), startedAt: .now)
+        precondition(checks.reachability == true && checks.codexConnected == false && checks.compressedHistory == true)
+        checks.record(nil, startedAt: .now)
+        precondition(checks.reachability == false && checks.elapsedMs == nil && checks.historySource == nil
+                     && checks.codexConnected == nil && checks.compressedHistory == nil)
+        checks.reset()
+        precondition(checks.reachability == nil && checks.checkedAt == nil)
+        app.updateThreadCapabilities(legacy)
+        precondition(app.goalThreadID == nil && !app.supportsThreadRename && !app.supportsThreadUnarchive)
+        app.updateThreadCapabilities(HealthResponse(ok: true, codexConnected: true, pendingApprovalCount: 0,
+            pendingInputCount: 0, threadRename: true, threadUnarchive: true, historySource: "cli-local", threadGoal: true))
+        precondition(app.goalThreadID == root.id && app.archivesLocally)
+        var display = GoalDisplay()
+        let subscription = app.threadGoalEvents.sink { event in
+            if case let .changed(goal) = event { display.accept(goal) }
+        }
+        defer { subscription.cancel() }
+        func update(_ id: String, _ time: Int, _ budget: Int? = nil) {
+            var goal: [String: Any] = ["threadId": id, "updatedAt": time, "tokensUsed": 32, "timeUsedSeconds": 12,
+                                       "status": "paused", "objective": "Keep drafts"]
+            if let budget { goal["tokenBudget"] = budget }
+            let payload: [String: Any] = ["method": "thread/goal/updated", "params": ["threadId": root.id, "goal": goal]]
+            app.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: try! JSONSerialization.data(withJSONObject: payload)),
+                                  expectedThreadID: root.id)
+        }
+        let original = display.beginRead()
+        update("another", 9)
+        precondition(display.goal == nil)
+        update(root.id, 1)
+        precondition(display.goal?.tokensUsed == 32 && display.goal?.budgetFraction == nil)
+        update(root.id, 2, 16)
+        update(root.id, 1, 256)
+        display.accept(nil, request: original)
+        display.fail(original)
+        precondition(display.goal?.budgetFraction == 1 && !display.failed)
+        let read = display.beginRead()
+        let previous = display.goal
+        let clear = SSEEvent(id: nil, name: "notification",
+            data: Data(#"{"method":"thread/goal/cleared","params":{"threadId":"goal-thread"}}"#.utf8))
+        app.handleThreadEvent(clear, expectedThreadID: root.id)
+        app.handleThreadEvent(clear, expectedThreadID: root.id)
+        display.accept(previous, request: read)
+        app.threadStreamReplaying = true
+        update(root.id, 1)
+        precondition(display.goal == nil && !display.loading)
+        app.detail = ThreadDetail(thread: child, turns: [])
+        precondition(app.goalThreadID == nil)
+        app.isServerReachable = false
+        precondition(!app.supportsThreadGoal && !app.supportsThreadRename && !app.supportsThreadUnarchive && !app.archivesLocally)
     }
 
     private func runCacheRegression() async {
@@ -2071,9 +3041,14 @@ final class AppViewModel: ObservableObject {
             preconditionFailure("Isolated Keychain migration failed: \(error)")
         }
         await checkConnectionIsolation()
+        checkPinIsolation()
         checkComposerIsolation()
         checkModelSelection()
         checkIncrementalHistory()
+        checkActivityHistory()
+        checkUserMessagePresentation()
+        checkHostProviderSelection()
+        checkThreadInspector()
         let wire = Data("\u{FEFF}: heartbeat\r\nid: 7\r\nevent: notification\r\ndata: 你好\r\ndata:  spaced \r\n\r\nevent:\rdata:\r\ndata: done\n\n".utf8)
         for boundary in 0...wire.count {
             let parser = SSEParser()
@@ -2119,6 +3094,9 @@ final class AppViewModel: ObservableObject {
             .init(id: "duration", role: .taskSummary, text: "12s")
         ]
         precondition(quiet.visibleMessages(rows).map(\.id) == ["user", "final", "legacy", "failure", "error", "file"])
+        precondition(quiet.inspectingActivity.visibleMessages(rows).map(\.id) ==
+            ["user", "tool", "progress", "final", "legacy", "failure", "error", "file"])
+        precondition(all.inspectingActivity == all && quiet == ChatDetailPreferences())
         precondition(all.visibleMessages(rows) == rows)
         for field in [\ChatDetailPreferences.thinking, \.tools, \.progress, \.statistics] {
             var single = quiet; single[keyPath: field] = true
@@ -2128,6 +3106,7 @@ final class AppViewModel: ObservableObject {
         let process = ChatMessage(id: "process", role: .processSummary, text: "process",
             processItems: rows.filter { !["user", "final", "legacy"].contains($0.id) }, attachments: [artifact])
         var hidden = quiet; hidden.process = false
+        precondition(hidden.inspectingActivity == hidden)
         let kept = hidden.visibleMessages([rows[0], process, rows[4]])
         precondition(kept.map(\.id) == ["user", "process", "failure", "error", "file", "final"])
         precondition(kept[1].attachments == [artifact])
@@ -2135,6 +3114,17 @@ final class AppViewModel: ObservableObject {
         let preparedProcess = await prepareMarkdown(process)
         precondition(preparedProcess.processItems?.first(where: { $0.id == "file" })?.markdown != nil,
                      "Links must remain rendered when the process entry is hidden")
+        do {
+            let changed = ChatMessage(id: "file", role: .assistant, text: "changed")
+            let differentRole = ChatMessage(id: "process", role: .user, text: "process")
+            var parent = process
+            parent.processItems = [changed]
+            let reused = reusingMarkdown([rows[0], process], from: [preparedProcess])
+            precondition(reused[1] == preparedProcess, "Unchanged nested Markdown was discarded after an insertion")
+            let updated = reusingMarkdown([parent], from: [preparedProcess])
+            precondition(updated[0].processItems?.first?.markdown == nil && needsMarkdown(changed))
+            precondition(reusingMarkdown([differentRole], from: [preparedProcess]).first?.markdown == nil)
+        }
         defaults.set(try! JSONEncoder().encode(all), forKey: ChatDetailPreferences.storageKey)
         precondition(ChatDetailPreferences.load(from: defaults) == all)
         let commentary = TurnItem(type: "agentMessage", id: "commentary", text: "progress", content: nil,
@@ -2154,12 +3144,38 @@ final class AppViewModel: ObservableObject {
         precondition(nativeRestore.detail.turns[0].items?.contains { $0.id == "native-file" } == true,
                      "Offline compaction lost a tool attachment")
         precondition(nativeRestore.detail.turns[0].items?.last?.text == "Final plan")
+        let partial = try! JSONDecoder().decode(ThreadDetail.self, from: Data(#"""
+        {"thread":{"id":"receipts"},"turns":[{"id":"partial","status":"completed","processItemCount":2,
+          "detailsLoaded":false,"items":[
+          {"id":"normal","type":"commandExecution","command":"pwd","status":"completed"},
+          {"id":"failed","type":"commandExecution","status":"failed"},
+          {"id":"exit","type":"commandExecution","exitCode":1},
+          {"id":"receipt","type":"commandExecution","activity":"approval"},
+          {"id":"link","type":"agentMessage","text":"[File](guide.md)","phase":"commentary"},
+          {"id":"answer","type":"agentMessage","text":"Done","phase":"final_answer"}]}]}
+        """#.utf8))
+        var snapshot = CachedThreadDetail(threadID: "receipts", detail: partial, savedAt: 0)
+        for _ in 0..<2 {
+            cache.saveThread(snapshot, profileID: "native-test")
+            await cache.flush()
+            snapshot = cache.loadThread(threadID: "receipts", profileID: "native-test")!
+            let turn = snapshot.detail.turns[0]
+            precondition(turn.processItemCount == 3 && !turn.processDetailsAreLoaded)
+            precondition(turn.items?.compactMap(\.id) == ["failed", "exit", "receipt", "link", "answer"])
+        }
         let model = AppViewModel(conversationCache: cache)
+        model.checkScopedRemovals(native.thread)
         model.selectedServerProfileID = "cache-test-host"
         model.selectedThreadID = "native"
         let hierarchy = try! JSONDecoder().decode(CloudexThread.self, from: Data(#"{"id":"parent","subagents":[{"id":"child","parentThreadId":"parent","agentNickname":"Worker","agentStatus":"interrupted","canAcceptDirectInput":false,"subagents":[{"id":"nested","parentThreadId":"child","agentStatus":"closed"}]}]}"#.utf8))
         precondition(hierarchy.descendants.count == 2 && hierarchy.descendant(withID: "nested")?.agentActivity == "closed")
         precondition(hierarchy.subagents?.first?.agentActivity == "interrupted", "Interrupted or closed agents must not be marked completed")
+        let directory = SubagentDirectory(hierarchy.subagents!)
+        precondition(directory.results(.direct, query: " ").map(\.id) == ["child"])
+        precondition(directory.results(.all, query: "").map(\.id) == ["child", "nested"])
+        precondition(directory.results(.status("closed"), query: "WORKER").first?.path == "Worker")
+        precondition(directory.results(.status("active"), query: "").isEmpty)
+        precondition(directory.counts == ["interrupted": 1, "closed": 1])
         let cachedProjects = [CloudexProject(id: "hierarchy", name: "Hierarchy", cwd: "/hierarchy", threads: [hierarchy], updatedAt: nil)]
         try! JSONEncoder().encode(cachedProjects).write(to: root.appendingPathComponent("projects-hierarchy-test.json"))
         precondition(cache.loadProjects(profileID: "hierarchy-test") == nil, "Legacy flat project snapshots must be refreshed on upgrade")
@@ -2177,11 +3193,101 @@ final class AppViewModel: ObservableObject {
         actions.handleGlobalEvent(SSEEvent(id: nil, name: "approval/resolved",
             data: Data(#"{"id":"7","requestKey":"stale"}"#.utf8)))
         precondition(actions.visibleApprovals.map(\.id) == ["7"])
+        let work = actions.currentWork
+        precondition(work.waiting == 1 && work.running == 0 && work.preferred?.id == "parent")
+        let activeRoot = try! JSONDecoder().decode(CloudexThread.self, from: Data(
+            #"{"id":"busy-parent","updatedAt":10,"subagents":[{"id":"worker","parentThreadId":"busy-parent","agentStatus":"running"}]}"#.utf8))
+        let mixed = [CloudexProject(id: "multiple", name: "Multiple", cwd: "/multiple",
+                                    threads: [activeRoot, hierarchy], updatedAt: nil)]
+        let combined = CurrentWork(projects: mixed, requests: ["nested", "child"], selected: activeRoot.id)
+        precondition(combined.waiting == 1 && combined.running == 1 && combined.preferred?.id == "parent")
+        let target = TaskDestination(profileID: "profile-A", thread: combined.preferred)!
+        precondition(target.resolve(on: "profile-A", in: mixed)?.0.id == hierarchy.id)
+        precondition(target.resolve(on: "profile-B", in: mixed) == nil)
+        precondition(target.resolve(on: "profile-A", in: []) == nil)
+        precondition(TaskDestination(profileID: "profile-A", thread: hierarchy.subagents?.first) == nil)
+        let other = try! JSONDecoder().decode(CloudexThread.self, from: Data(#"{"id":"parent","provider":"claude"}"#.utf8))
+        let otherHost = [CloudexProject(id: "multiple", name: "", cwd: "", threads: [other], updatedAt: nil)]
+        precondition(target.resolve(on: "profile-A", in: otherHost) == nil)
+        let links = actions.widgetLinks
+        let url = links.url(for: target)!
+        precondition(links.url(for: target) == url && links.destination(for: url) == target)
+        precondition(!url.absoluteString.contains(hierarchy.id) && !url.absoluteString.contains(target.profileID))
+        precondition(links.destination(for: url.appending(queryItems: [URLQueryItem(name: "other", value: "input")])) == nil)
+        _ = links.url(for: TaskDestination(profileID: "profile-A", thread: activeRoot)!)
+        precondition(links.destination(for: url) == target)
+        links.clear()
+        precondition(links.destination(for: url) == nil)
+        let legacy = try! JSONDecoder().decode(CurrentTaskSnapshot.self, from: Data(
+            #"{"hostName":"Mac","title":"Older","activeCount":2,"updatedAt":0}"#.utf8))
+        precondition(legacy.openURL == nil && legacy.waitingCount == nil && legacy.activeCount == 2)
+        var each = actions.visibleApprovals[0]
+        precondition(actions.approvalDestination(for: each, in: cachedProjects)?.0.id == "parent")
+        precondition(actions.approvalDestination(for: actions.pendingApprovals[1], in: cachedProjects) == nil)
+        precondition(each.allowsQuickResponse)
+        actions.approvalFailures[each.id] = "unknown"
+        let revisionBeforeReplay = actions.approvalEventRevision
+        actions.handleGlobalEvent(SSEEvent(id: nil, name: "approval/requested", data: try! JSONEncoder().encode(each)))
+        precondition(actions.approvalFailures[each.id] == "unknown" && actions.visibleApprovals == [each])
+        precondition(actions.approvalEventRevision == revisionBeforeReplay, "Replay must not interrupt a status check")
+        actions.pendingApprovals[0].requestKey = "replacement"
+        precondition(actions.approvalFailures[each.id] == nil)
+        each.requestKey = nil
+        precondition(each.decisions.isEmpty && !each.allowsQuickResponse)
+        each.requestKey = "latest"
+        each.kind = "humanCommand"
+        precondition(!each.supports(.acceptForSession) && !each.allowsQuickResponse)
+        each.requestKey = nil
+        precondition(each.decisions.isEmpty)
+        each.kind = "writeStdin"
+        each.requestKey = "fresh"
+        precondition(!each.allowsQuickResponse && each.isTerminalInput)
+        each.kind = "command"
+        each.permissionDetails = [ApprovalPermission(access: "future-access")]
+        precondition(!each.allowsQuickResponse && each.decisions == [.decline])
+        for key in ["receipt-one", "receipt-two"] {
+            actions.handleGlobalEvent(SSEEvent(id: nil, name: "approval/resolved",
+                data: Data("""
+                    {"id":"42","decision":"accept","approval":{"id":"42","method":"item/commandExecution/requestApproval",
+                    "threadId":"parent","turnId":"review","receiptId":"\(key)","command":"PRIVATE","redactedCommand":"MASKED"}}
+                    """.utf8)))
+        }
+        precondition(actions.liveMessages.map(\.id) == ["receipt-one", "receipt-two"])
+        precondition(actions.liveMessages.allSatisfy { $0.text.contains("MASKED") && !$0.text.contains("PRIVATE") })
         actions.pendingInputs = try! JSONDecoder().decode([InputRequest].self, from: Data(
             #"[{"id":"8","method":"tool/requestUserInput","threadId":"nested","requestKey":"new"}]"#.utf8))
         actions.handleGlobalEvent(SSEEvent(id: nil, name: "input/resolved",
             data: Data(#"{"id":"8","requestKey":"old"}"#.utf8)))
         precondition(actions.visibleInput?.requestKey == "new")
+        var optionalQuestion = actions.visibleInput!
+        optionalQuestion.requestKey = "optional"
+        optionalQuestion.isBlocking = false
+        let optionalEvent = SSEEvent(id: nil, name: "input/requested", data: try! JSONEncoder().encode(optionalQuestion))
+        actions.presentedInput = actions.visibleInput
+        actions.handleGlobalEvent(optionalEvent)
+        precondition(actions.presentedInput == nil && actions.visibleInputs == [optionalQuestion])
+        precondition(optionalQuestion.waitingThreadID == nil)
+        actions.presentedInput = optionalQuestion
+        actions.handleGlobalEvent(optionalEvent)
+        precondition(actions.presentedInput == optionalQuestion)
+        actions.handleGlobalEvent(SSEEvent(id: nil, name: "input/requested", data: Data(
+            #"{"id":"8","method":"tool/requestUserInput","threadId":"other","requestKey":"other"}"#.utf8)))
+        precondition(actions.presentedInput == nil && actions.visibleInput == nil)
+        let secret = try! JSONDecoder().decode(InputRequest.self, from: Data(
+            #"{"id":"1","method":"item/tool/requestUserInput","threadId":"nested","requestKey":"secret","questions":[{"id":"pin","header":"Code","question":"Code?","isSecret":true},{"id":"name","header":"Name","question":"Name?"}]}"#.utf8))
+        let ambiguousQuestion = try! JSONDecoder().decode(InputRequest.self, from: Data(
+            #"{"id":"2","method":"item/tool/requestUserInput","threadId":"nested","requestKey":"collision","questions":[{"id":"pin","header":"Code","question":"Code?","isSecret":true},{"id":"pin","header":"Name","question":"Name?"}]}"#.utf8))
+        actions.pendingInputs = [ambiguousQuestion]
+        actions.keepQuestionDraft(.init(values: ["pin": "dummy"]), for: ambiguousQuestion)
+        precondition(!ambiguousQuestion.canRespond && actions.questionDraft(for: ambiguousQuestion).values.isEmpty)
+        actions.pendingInputs = [secret]
+        actions.keepQuestionDraft(.init(values: ["pin": "dummy", "name": "example"], options: ["pin": "private"]), for: secret)
+        precondition(actions.questionDraft(for: secret).values == ["name": "example"])
+        precondition(actions.questionDraft(for: secret).options.isEmpty)
+        actions.pendingInputs = []
+        actions.pendingInputs = [secret]
+        precondition(actions.questionDraft(for: secret).values.isEmpty)
+        actions.pendingInputs = []
         actions.selectedThreadID = "other"
         precondition(actions.visibleInput == nil && actions.visibleApprovals.map(\.id) == ["8"])
         let protectedKeys = ["cloudex.draft", "cloudex.pendingSteerDraft", "cloudex.agentProvider", "cloudex.serverURL", "cloudex.lanServerURL", "cloudex.tailscaleServerURL", "cloudex.connectionMode", "cloudex.authToken", "cloudex.serverProfiles", ChatDetailPreferences.storageKey]
@@ -2213,6 +3319,13 @@ final class AppViewModel: ObservableObject {
         editCheck.detail = editable
         let editableMessage = editCheck.timelineMessage(from: editable.turns[0].items![0], turnID: "edit-turn", fallbackIndex: 0)!
         precondition(editCheck.canEditUserMessage(editableMessage) && editableMessage.attachments.count == 1)
+        var earlier = editableMessage
+        earlier.sourceTurnID = "earlier"
+        let repeatedRows = ChatMessage.uniquelyIdentified([earlier, editableMessage])
+        editCheck.renderedMessages = repeatedRows
+        precondition(repeatedRows[1].id != repeatedRows[0].id && repeatedRows[1].itemID == "edit-user")
+        precondition(editCheck.canEditUserMessage(repeatedRows[1]))
+        precondition(editCheck.displayedRowID("edit-user", turnID: "edit-turn") == repeatedRows[1].id)
         var optimistic = editableMessage; optimistic.id = "outgoing-pending"
         precondition(!editCheck.canEditUserMessage(optimistic), "An unconfirmed outgoing row must not fork a persisted message")
         for unsafe in [#"{"type":"image","fileId":"file-hidden"}"#, #"{"type":"skill","name":"skill","path":"/skill"}"#,
@@ -2278,6 +3391,19 @@ final class AppViewModel: ObservableObject {
             let data = try! JSONSerialization.data(withJSONObject: ["method": method, "params": params])
             model.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: data), expectedThreadID: model.selectedThreadID ?? "native")
         }
+        let imageResult: [String: Any] = ["turnId": "native-turn", "item": ["id": "native-file-images",
+            "type": "imageArtifact", "attachments": [["name": "result.audio", "path": "/result.audio", "kind": "file"]]]]
+        model.threadStreamReplaying = true
+        nativeEvent("item/started", ["turnId": "native-turn", "item": ["id": "native-file", "type": "mcpToolCall"]])
+        nativeEvent("item/completed", imageResult)
+        precondition(model.liveMessages.first(where: { $0.id == "native-file" })?.executionState == .completed)
+        model.removePersistedLiveMessages(from: native)
+        precondition(!model.liveMessages.contains { $0.id.hasPrefix("native-file") }, "A tool result was duplicated")
+        nativeEvent("item/completed", imageResult)
+        nativeEvent("item/removed", ["turnId": "native-turn", "itemId": "native-file"])
+        nativeEvent("item/updated", imageResult)
+        precondition(!model.liveMessages.contains { $0.id.hasPrefix("native-file") })
+        model.threadStreamReplaying = false
         nativeEvent("item/started", ["turnId": "native-turn", "item": ["id": "live-plan", "type": "plan", "text": "Draft"]])
         nativeEvent("item/plan/delta", ["turnId": "native-turn", "itemId": "live-plan", "delta": " continuation"])
         precondition(model.liveMessages.last?.text == "Draft continuation")
@@ -2317,30 +3443,102 @@ final class AppViewModel: ObservableObject {
         model.startNewChat()
         let outbox = AppViewModel(conversationCache: cache)
         outbox.selectedServerProfileID = "queue-test-\(UUID())"
+        outbox.selectedAgentProvider = .codex
         outbox.selectedThreadID = "queue-a"
+        outbox.openConversationDraft("queue-a")
         let queueKey = outbox.queueStorageKey
         defer { UserDefaults.standard.removeObject(forKey: queueKey) }
-        let recoverPayload = try! JSONSerialization.data(withJSONObject: ["message": "recover text", "files": [["path": "/recovered.png"]]])
-        UserDefaults.standard.set(try! JSONEncoder().encode([LocalQueueDraft(id: "recover-local", payload: recoverPayload)]), forKey: queueKey)
+        let source = ComposerDraft.EditSource(key: outbox.composerDraft.key, original:
+            .queued(provider: .codex, id: "test", body: .init(message: "original")))
+        let attempted = source.replacingQueueText("attempt")
+        outbox.composerDraft.rememberEdit(source, text: "next", uncertainAttempt: "attempt")
+        precondition(outbox.composerDraft.interruptedEdit(source)?.text == "next")
+        precondition(outbox.composerDraft.interruptedEdit(attempted)?.text == "next")
+        precondition(outbox.composerDraft.interruptedEdit(source.replacingQueueText("different")) == nil)
+        outbox.composerDraft.discardEdit(attempted)
+        precondition(outbox.composerDraft.interruptedEdit(source) == nil)
+        let recoverPayload = try! JSONSerialization.data(withJSONObject: ["id": "recover-local", "message": "recover text",
+                                                                      "files": [["path": "/keep.png"], ["path": "/recovered.png"]]])
+        let storedOutbox = try! JSONEncoder().encode([LocalQueueDraft(id: "recover-local", payload: recoverPayload)])
+        UserDefaults.standard.set(storedOutbox, forKey: queueKey)
+        let oldScope = outbox.client.cacheScope
+        outbox.directoryScope = UUID()
+        precondition(outbox.client.cacheScope != oldScope && outbox.client.profileScope == oldScope)
+        await outbox.uploadQueueDraft(id: "recover-local", automatic: true)
+        precondition(outbox.queueError == cloudexLocalized("主机目录已变化，请先核对上一条消息，再决定是否重试入队。"))
+        precondition(outbox.localQueueDrafts(queueKey).first?.payload == recoverPayload)
+        outbox.draft = "已有内容 📎"
+        let existingFile = RemoteFileEntry(name: "keep.png", path: "/keep.png", type: "file",
+                                           size: 42, modifiedAt: nil, selectable: true)
+        outbox.attachedFiles = [existingFile]
         outbox.recoverLocalQueueDraft(id: "recover-local")
         outbox.recoverLocalQueueDraft(id: "recover-local")
-        precondition(outbox.attachedFiles.map(\.path) == ["/recovered.png"], "Recovering an outbox draft must restore attachments once")
-        UserDefaults.standard.removeObject(forKey: queueKey)
+        precondition(outbox.draft == "已有内容 📎\n\nrecover text", "Restoring a draft twice must not duplicate the text")
+        precondition(outbox.attachedFiles.map(\.path) == ["/keep.png", "/recovered.png"])
+        var ack = QueuedMessage(id: "recover-local", body: try! JSONDecoder().decode(QueuedMessage.Body.self, from: recoverPayload),
+                                status: "completed")
+        outbox.selectedThreadID = "queue-b"
+        outbox.openConversationDraft("queue-b")
+        precondition(outbox.composerDraft.queueReview == nil && outbox.draft.isEmpty)
+        outbox.acceptQueue(.init(paused: false, items: [ack]), key: queueKey)
+        outbox.selectedThreadID = "queue-a"
+        outbox.openConversationDraft("queue-a")
+        precondition(outbox.composerDraft.queueReview?.id == ack.id && outbox.attachedFiles.count == 2)
+        outbox.uiSubmitResult = Task { throw URLError(.cannotConnectToHost) }
+        await outbox.send()
+        outbox.recordRunningTurn("active", for: "queue-a")
+        await outbox.sendDraftAsSteer(expectedTurnID: outbox.currentTurnID)
+        outbox.queueSteerDraft()
+        precondition(outbox.uiSubmittedBody == nil && outbox.localQueueDrafts(queueKey).map(\.id) == [ack.id],
+                     "Reviewing a restored message must never submit another turn or enqueue it under a new ID")
+        outbox.liveRunning = false
+        outbox.acceptQueue(.init(paused: false, items: [ack], revision: 1), key: queueKey)
+        precondition(outbox.queueItems.isEmpty && UserDefaults.standard.data(forKey: queueKey) == nil)
+        precondition(outbox.composerDraft.queueReview == nil && outbox.draft == "已有内容 📎" && outbox.attachedFiles == [existingFile])
+        UserDefaults.standard.set(storedOutbox, forKey: queueKey)
+        outbox.recoverLocalQueueDraft(id: ack.id)
+        outbox.draft += " edited"
+        for (i, state) in ["failed", "unconfirmed", "blocked", "completed"].enumerated() {
+            ack.status = state
+            outbox.acceptQueue(.init(paused: false, items: [ack], revision: i + 2), key: queueKey)
+            precondition(outbox.composerDraft.queueReview?.received == (state == "completed"))
+            precondition(outbox.draft.hasSuffix("recover text edited") && outbox.attachedFiles.count == 2)
+        }
+        outbox.composerDraft.setQueueReview(nil)
+        UserDefaults.standard.set(storedOutbox, forKey: queueKey)
+        outbox.draft = "recover text"
+        outbox.recoverLocalQueueDraft(id: ack.id)
+        ack.status = "cancelled"
+        outbox.acceptQueue(.init(paused: false, items: [ack], revision: 6), key: queueKey)
+        precondition(outbox.composerDraft.queueReview == nil && outbox.draft == "recover text" && outbox.attachedFiles.count == 2)
+        UserDefaults.standard.set(storedOutbox, forKey: queueKey)
+        outbox.recoverLocalQueueDraft(id: ack.id)
+        outbox.draft = ""
+        precondition(outbox.composerDraft.queueReview?.id == ack.id, "Recovered files still need review")
+        outbox.attachedFiles = []
+        precondition(outbox.composerDraft.queueReview == nil, "An empty draft must not block future sends")
+        outbox.acceptQueue(.init(paused: false, items: [ack], revision: 6), key: queueKey)
         let queued = QueuedMessage(id: "queue-1", body: .init(message: "one", collaborationMode: "plan"), status: "pending")
-        outbox.acceptQueue(.init(paused: true, items: [queued], revision: 2), key: queueKey)
-        outbox.acceptQueue(.init(paused: false, items: [], revision: 1), key: queueKey)
+        outbox.acceptQueue(.init(paused: true, items: [queued], revision: 7), key: queueKey)
+        outbox.acceptQueue(.init(paused: false, items: [], revision: 6), key: queueKey)
+        outbox.acceptQueue(.init(paused: false, items: []), key: queueKey)
         precondition(outbox.queueItems == [queued] && outbox.queuePaused, "Slow HTTP must not overwrite newer queue events")
+        precondition(UserDefaults.standard.data(forKey: queueKey) == nil, "Reading a queue wrote an empty draft to disk")
+        outbox.draft = String(repeating: "x", count: 100_001)
+        outbox.queueSteerDraft()
+        precondition(outbox.draft.count == 100_001 && outbox.queueItems == [queued] && outbox.localError != nil)
         outbox.collaborationMode = "plan"
         outbox.selectedThreadID = "queue-b"
-        outbox.acceptQueue(.init(paused: true, items: [queued], revision: 3), key: queueKey)
+        outbox.acceptQueue(.init(paused: true, items: [queued], revision: 8), key: queueKey)
         precondition(outbox.queueItems.isEmpty && outbox.collaborationMode == "default", "Old queue/mode leaked across conversations")
         outbox.selectedThreadID = nil
         outbox.draft = "preserve before thread creation"
         outbox.queueSteerDraft()
         precondition(!outbox.draft.isEmpty && outbox.localError != nil, "Queue before thread creation must keep draft and explain")
         func page(_ text: String, revision: Int = 1, state: String = "completed", turnID: String = "t1",
-                  syncRevision: String? = nil) -> ThreadDetail {
+                  syncRevision: String? = nil, active: Bool = false) -> ThreadDetail {
             var threadFields: [String: Any] = ["id": "cache-test", "name": "缓存回归", "updatedAt": revision]
+            if active { threadFields["status"] = ["type": "active"] }
             if let syncRevision { threadFields["syncRevision"] = syncRevision }
             let object: [String: Any] = [
                 "thread": threadFields,
@@ -2368,6 +3566,58 @@ final class AppViewModel: ObservableObject {
         let partialReplacement = mergingLatestPage(correction, into: partialPrior)
         precondition(partialReplacement.turns.map(\.id) == ["prefix", "t1"] && partialReplacement.nextBefore == "prefix-cursor",
                      "A paged replacement must drop the removed suffix and keep the older history cursor")
+        // Exercise both arrival orders directly, without depending on task scheduling.
+        let conflict = AppViewModel(conversationCache: cache)
+        conflict.selectedServerProfileID = "late-cache"
+        conflict.selectedThreadID = old.thread.id
+        let recent = page("新版缓存", revision: 3)
+        let recentCache = CachedThreadDetail(threadID: old.thread.id, detail: recent, savedAt: 0)
+        conflict.detail = old
+        conflict.mergeLateConversation(recentCache, unchangedSinceOpen: true)
+        precondition(conflict.detail == recent, "An older first HTTP reply replaced newer cached text")
+        conflict.acceptThreadPage(old, threadID: old.thread.id)
+        precondition(conflict.detail == recent, "A stale HTTP reply won when the same cache arrived first")
+        conflict.detail = backdated
+        let staleReply = ChatMessage(id: "answer-t1", role: .assistant, text: "新的权威回复中的旧尾部", sourceTurnID: "t1")
+        conflict.mergeLateConversation(CachedThreadDetail(threadID: old.thread.id, detail: original,
+            savedAt: 0, liveMessages: [staleReply]), unchangedSinceOpen: true)
+        precondition(conflict.detail == backdated && conflict.liveMessages.isEmpty,
+                     "A late cache overrode a backdated correction with a stale reply")
+        conflict.detail = replacedHistory
+        let deleted = ChatMessage(id: "answer-deleted", role: .assistant, text: "已删除的旧轮次", sourceTurnID: "deleted")
+        conflict.mergeLateConversation(CachedThreadDetail(threadID: old.thread.id, detail: priorHistory,
+            savedAt: 0, liveMessages: [deleted]), unchangedSinceOpen: true)
+        precondition(conflict.detail == replacedHistory && conflict.cachedOlderTurns.isEmpty && conflict.liveMessages.isEmpty,
+                     "A late cache revived a reverted turn")
+        func withoutReply(_ source: ThreadDetail, complete: Bool? = true, paged: Bool = false) -> ThreadDetail {
+            var next = source
+            next.hasMoreBefore = paged
+            next.nextBefore = paged ? "cursor" : nil
+            next.turns[0].items = []
+            next.turns[0].detailsLoaded = complete
+            return next
+        }
+        let redacted = withoutReply(correction)
+        let previousReply = CachedThreadDetail(threadID: old.thread.id, detail: original, savedAt: 0, liveMessages: [staleReply])
+        conflict.detail = redacted
+        conflict.mergeLateConversation(previousReply, unchangedSinceOpen: true)
+        precondition(conflict.liveMessages.isEmpty, "A late cache restored an individually removed reply")
+        conflict.restoreConversation(previousReply)
+        conflict.acceptThreadPage(redacted, threadID: old.thread.id)
+        precondition(conflict.liveMessages.isEmpty, "A confirmed deletion left the reply overlay behind")
+        for uncertain in [withoutReply(correction, complete: nil), withoutReply(correction, complete: false),
+                          withoutReply(correction, paged: true), withoutReply(backdated), withoutReply(original),
+                          withoutReply(page("", revision: 6)), withoutReply(page("", revision: 6, state: "inProgress", syncRevision: "active"))] {
+            conflict.detail = uncertain
+            conflict.mergeLateConversation(previousReply, unchangedSinceOpen: true)
+            precondition(conflict.liveMessages == [staleReply], "An incomplete or older snapshot discarded a live reply")
+            conflict.clearLiveMessages()
+        }
+        conflict.detail = redacted
+        conflict.mergeLateConversation(CachedThreadDetail(threadID: old.thread.id, detail: withoutReply(original),
+            savedAt: 0, liveMessages: [staleReply]), unchangedSinceOpen: true)
+        precondition(conflict.liveMessages == [staleReply], "A reply not yet on disk was mistaken for a deletion")
+        conflict.cacheCheckpointTask?.cancel()
         let rollback = AppViewModel(conversationCache: cache)
         rollback.selectedServerProfileID = "rollback"
         rollback.selectedThreadID = old.thread.id
@@ -2375,25 +3625,37 @@ final class AppViewModel: ObservableObject {
         rollback.checkpointConversation()
         rollback.removeHiddenItem("answer-t1", from: old.thread.id)
         rollback.acceptThreadPage(old, threadID: old.thread.id)
+        rollback.mergeLateConversation(recentCache, unchangedSinceOpen: true)
         precondition(rollback.detail?.turns.first?.items?.isEmpty == true, "A stale HTTP page restored a hidden item")
         rollback.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: Data(#"{"method":"thread/reverted"}"#.utf8)),
                                    expectedThreadID: old.thread.id)
+        precondition(rollback.filteringRemovedItems(old).turns.first?.items?.isEmpty == true)
         rollback.cancelDetailRead()
         await cache.flush()
         precondition(rollback.detail?.turns.isEmpty == true && cache.loadThread(threadID: old.thread.id, profileID: "rollback") == nil)
         await rollback.loadThread(old.thread.id, force: true)
         if case .failed = rollback.conversationLoadState {} else { preconditionFailure("Failed rollback reload must allow retry") }
+        // The replay ends at revision 3. The independent cold-restore scenario
+        // below starts at revision 1 and must not inherit that disk checkpoint.
+        model.selectedServerProfileID = "replay-test-host"
         model.uiCachePage = old
         await model.openThread(old.thread, projectCWD: nil)
         model.threadStreamReplaying = false
         model.liveRunning = true
         var runningPublications = 0
         let runningObservation = model.$liveRunning.sink { _ in runningPublications += 1 }
+        let beforeBurst = model.renderRequestID
         for index in 0..<100 {
             nativeEvent("item/agentMessage/delta", ["itemId": "burst", "turnId": "burst-turn", "delta": "\(index),"])
         }
         runningObservation.cancel()
         precondition(runningPublications == 1, "Repeated tokens bypassed the render throttle through liveRunning")
+        precondition(model.renderRequestID == beforeBurst)
+        await model.renderedMessagesRebuildTask?.value
+        await model.renderPreparationTask?.value
+        let burst = model.renderedMessages.first { $0.id == "burst" }
+        precondition(model.renderRequestID == beforeBurst + 1 && model.publishedRenderID == model.renderRequestID)
+        precondition(burst?.text == (0..<100).map { "\($0)," }.joined() && burst?.markdown != nil)
         model.beginLiveMessage(id: "resume", turnID: "resume-turn", text: "Before")
         model.lastThreadEventID = 6
         model.handleThreadEvent(SSEEvent(id: nil, name: "replay-start", data: Data(#"{"resumed":true}"#.utf8)),
@@ -2426,6 +3688,7 @@ final class AppViewModel: ObservableObject {
         model.clearLiveMessages()
         model.liveRunning = false
         model.startNewChat()
+        model.selectedServerProfileID = "cache-test-host"
         model.uiCachePage = old
         await model.openThread(old.thread, projectCWD: nil)
         model.beginLiveMessage(id: "answer-t2", turnID: "t2", text: "最新回复：已经显示")
@@ -2538,6 +3801,8 @@ final class AppViewModel: ObservableObject {
         precondition(gap.detail?.turns.map(\.id) == distantTurns.map(\.id) && gap.cachedOlderTurns.isEmpty
                      && gap.detail?.hasMoreBefore == true && gap.detail?.nextBefore == "gap-cursor",
                      "A distant newer page hid the uncached history gap behind a stale complete-cache cursor")
+        await gap.checkRetainedUpdates(page: distant, latest: full)
+        await gap.checkDirectoryPaging(current: distant, latest: full, older: old)
         gap.cacheCheckpointTask?.cancel()
         cold.startNewChat()
         coldCache.saveThread(CachedThreadDetail(threadID: old.thread.id, detail: full, savedAt: 0), profileID: "cache-test-host")
@@ -2613,6 +3878,122 @@ final class AppViewModel: ObservableObject {
         cold.handleGlobalEvent(projectEvent(withAgent))
         precondition(cold.eventReloadTask == nil && cold.selectedSubagents.first?.id == "only-child",
                      "Child-only changes must update the sheet without reading the parent")
+        // The same file version can reach the project stream during a detail GET.
+        // A later version still needs a follow-up. Unversioned history hints also do.
+        let arriving = page("同一份记录", revision: 7, turnID: "t2", syncRevision: "arrival")
+        let following = page("又有变化", revision: 8, turnID: "t2", syncRevision: "follow")
+        cold.uiPageDelay = .milliseconds(80)
+        for (next, expectedReads) in [(arriving, 1), (following, 2)] {
+            cold.uiPageReads = 0
+            cold.uiCachePage = arriving
+            cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+            let request = cold.eventReloadTask
+            while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+            cold.uiCachePage = next
+            cold.handleGlobalEvent(projectEvent(next.thread))
+            await request?.value
+            await cold.eventReloadTask?.value
+            precondition(cold.uiPageReads == expectedReads && cold.selectedThread?.syncRevision == next.thread.syncRevision,
+                         "A directory notice must be checked against the completed request")
+        }
+
+        // An existing request and a scheduled event must not both start a retry.
+        cold.uiPageReads = 0
+        let priorRead = Task { await cold.loadThread(old.thread.id, force: true) }
+        while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        cold.nextEventRead = .now.advanced(by: .milliseconds(130))
+        let updated = page("核对读取次数", revision: 9, turnID: "t2", syncRevision: "updated")
+        cold.uiCachePage = updated
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        cold.handleGlobalEvent(projectEvent(updated.thread))
+        await priorRead.value
+        await cold.eventReloadTask?.value
+        precondition(cold.uiPageReads == 2 && cold.selectedThread?.syncRevision == "updated",
+                     "An in-flight read must not schedule two follow-ups for one change")
+
+        func signal(_ method: String, _ id: String) {
+            let data = try! JSONSerialization.data(withJSONObject: ["method": method, "params": ["turn": ["id": id]]])
+            cold.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: data), expectedThreadID: old.thread.id)
+        }
+
+        // The previous turn's terminal retry must never swallow the next turn.
+        cold.uiPageReads = 0
+        cold.uiPageDelay = .zero
+        signal("turn/completed", "t2")
+        await Task.yield()
+        signal("turn/started", "t3")
+        cold.uiCachePage = page("新一轮已写入", revision: 10, turnID: "t3", syncRevision: "new-turn")
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        await cold.eventReloadTask?.value
+        precondition(cold.uiPageReads == 1 && cold.selectedThread?.syncRevision == "new-turn" && cold.terminalReloadTask == nil,
+                     "The previous terminal retry blocked or outlived the new turn")
+
+        cold.uiPageReads = 0
+        cold.nextEventRead = nil
+        signal("turn/completed", "t3")
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        await cold.eventReloadTask?.value
+        await cold.terminalReloadTask?.value
+        precondition(cold.uiPageReads == 1, "A confirmed terminal snapshot must stop the delayed retry")
+
+        cold.uiPageReads = 0
+        cold.nextEventRead = nil
+        cold.uiPageDelay = .milliseconds(200)
+        cold.uiCachePage = page("新一轮已完成", revision: 11, turnID: "t4", syncRevision: "confirmed")
+        signal("turn/completed", "t4")
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        await cold.eventReloadTask?.value
+        await cold.terminalReloadTask?.value
+        precondition(cold.uiPageReads == 1 && cold.selectedThread?.syncRevision == "confirmed",
+                     "A slow snapshot requested after completion must not queue a redundant retry")
+
+        // In contrast, a read started before completion may return the old page.
+        cold.uiPageReads = 0
+        let beforeCompletion = Task { await cold.loadThread(old.thread.id, force: true) }
+        while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        cold.uiCachePage = page("结束后补读", revision: 12, turnID: "t5", syncRevision: "after-completion")
+        signal("turn/completed", "t5")
+        await beforeCompletion.value
+        await cold.terminalReloadTask?.value
+        precondition(cold.uiPageReads == 2 && cold.selectedThread?.syncRevision == "after-completion",
+                     "A snapshot requested before completion still needs a follow-up")
+
+        // A terminal read can also be servicing a pending history notice.
+        cold.uiPageReads = 0
+        cold.uiCachePage = page("上一轮最终正文", revision: 13, turnID: "t6", syncRevision: "final-six")
+        cold.nextEventRead = .now.advanced(by: .milliseconds(160))
+        signal("turn/started", "t6")
+        signal("turn/completed", "t6")
+        let saving = cold.terminalReloadTask
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        signal("turn/started", "t7")
+        await saving?.value
+        await cold.eventReloadTask?.value
+        precondition(cold.uiPageReads == 1 && cold.selectedThread?.syncRevision == "final-six" &&
+                     cold.active && cold.currentTurnID == "t7",
+                     "Starting the next turn must not discard an in-flight final page or lose the new running state")
+
+        cold.reconcileExecution(with: cold.uiCachePage!, threadID: old.thread.id)
+        precondition(cold.currentTurnID == "t7", "A repeated terminal page cleared the next turn before its first item")
+
+        // The server can finish two turns before the first has reached disk.
+        let busy = page("仍显示上一轮", revision: 14, state: "inProgress", turnID: "t7", syncRevision: "busy", active: true)
+        cold.acceptThreadPage(busy, threadID: old.thread.id)
+        cold.uiPageReads = 0
+        cold.uiPageDelay = .zero
+        cold.uiCachePage = page("连续完成", revision: 15, turnID: "t8", syncRevision: "final-eight")
+        signal("turn/completed", "t7")
+        signal("turn/started", "t8")
+        signal("turn/completed", "t8")
+        await cold.terminalReloadTask?.value
+        signal("turn/started", "t7")
+        let lateItem = Data(#"{"method":"item/started","params":{"turnId":"t7","item":{"id":"late","type":"agentMessage"}}}"#.utf8)
+        cold.handleThreadEvent(SSEEvent(id: nil, name: "notification", data: lateItem), expectedThreadID: old.thread.id)
+        precondition(cold.uiPageReads == 1 && cold.selectedThread?.syncRevision == "final-eight" &&
+                     !cold.active && cold.currentTurnID == nil,
+                     "A stale running page or late turn start must not revive a finished turn")
+
         cold.uiPageDelay = .milliseconds(150)
         let staleRead = Task { await cold.loadThread(old.thread.id, force: true) }
         await Task.yield()
@@ -2649,18 +4030,32 @@ final class AppViewModel: ObservableObject {
     func startUIFixtureStream() {
         guard ProcessInfo.processInfo.arguments.contains("--ui-stream-fixture") else { return }
         uiFixtureStreamTask?.cancel()
-        let thread = selectedThreadID
+        let thread = selectedThreadID, generation = threadOpenGeneration
         liveRunning = true
         beginLiveMessage(id: "ui-stream", turnID: "ui-turn-5", text: "流式输出：")
+        let start = ContinuousClock.now
         uiFixtureStreamTask = Task { [weak self] in
-            for _ in 0..<500 {
-                try? await Task.sleep(for: .milliseconds(10))
-                guard !Task.isCancelled, let self, self.selectedThreadID == thread else { return }
+            // The producer has its own timeline. A delayed main actor must
+            // still receive each delta, without moving all future deadlines.
+            for i in 1...500 {
+                let due = start.advanced(by: .milliseconds(i * 10))
+                if ContinuousClock.now < due {
+                    try? await Task.sleep(until: due, tolerance: .zero, clock: .continuous)
+                }
+                guard !Task.isCancelled, let self, self.threadOpenGeneration == generation,
+                      self.selectedThreadID == thread else { return }
                 self.appendLiveDelta(id: "ui-stream", turnID: "ui-turn-5", delta: "文")
             }
             guard let self else { return }
+            let end = ContinuousClock.now
             self.appendLiveDelta(id: "ui-stream", turnID: "ui-turn-5", delta: "终态已到达")
             self.liveRunning = false
+            await self.renderPreparationTask?.value
+            guard !Task.isCancelled, self.threadOpenGeneration == generation, self.selectedThreadID == thread else { return }
+            let published = ContinuousClock.now
+            let row = self.renderedMessages.first { $0.id == "ui-stream" }
+            precondition(row?.text == "流式输出：" + String(repeating: "文", count: 500) + "终态已到达" && row?.markdown != nil)
+            print("Cloudex stream fixture 500 deltas", start.duration(to: end), "final publish", end.duration(to: published))
         }
     }
 
@@ -2677,7 +4072,8 @@ final class AppViewModel: ObservableObject {
         }
         let thread = retryFork ?? CloudexThread(id: "ui-edit-fork", name: "修改后的分支", preview: payload["message"] as? String,
             cwd: context.projectCWD, status: ThreadStatus(type: "active", activeFlags: []), model: "gpt-6-sol",
-            createdAt: Date().timeIntervalSince1970, updatedAt: Date().timeIntervalSince1970, usage: nil, provider: "codex")
+            createdAt: Date().timeIntervalSince1970, updatedAt: Date().timeIntervalSince1970, usage: nil, provider: "codex",
+            forkedFromId: context.sourceThreadID)
         let sourceTurns = detail?.turns ?? []
         let cutoff = sourceTurns.firstIndex { $0.id == context.turnID } ?? 0
         let prefix = Array(sourceTurns.prefix(cutoff))
@@ -2724,13 +4120,14 @@ final class AppViewModel: ObservableObject {
         // A test run must never reuse a device's paired computer or its token.
         let usesPreview = ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture")
             || ProcessInfo.processInfo.arguments.contains("--ui-preview-fixture")
+            || ProcessInfo.processInfo.arguments.contains("--ui-approval-fixture")
         serverURL = usesPreview ? "http://127.0.0.1:18089" : ""
         lanServerURL = ""
         tailscaleServerURL = serverURL
         connectionMode = .automatic
         authToken = ""
         serverProfiles = []
-        serverOverviews = []
+        serverOverviews = [:]
         if ProcessInfo.processInfo.arguments.contains("--ui-first-connection") {
             isServerReachable = false
             return
@@ -2748,22 +4145,32 @@ final class AppViewModel: ObservableObject {
         } else {
             selectedModelID = "gpt-6-sol"
         }
-        codexMode = .fullAccess
+        codexMode = .requestApproval
         isServerReachable = true
         let fixtureThreads = ["CV", "Calcu"].map { name in
             var root = CloudexThread(id: "ui-\(name)", name: "布局回归 \(name)", preview: "长文本与键盘布局",
                           cwd: "/ui/\(name)", status: nil, model: nil, createdAt: nil,
                           updatedAt: nil, usage: nil, provider: "codex")
             if name == "CV", ProcessInfo.processInfo.arguments.contains("--ui-subagents-fixture") {
+                let agentTasks = [
+                    "research": "模拟网络中断，确认能否从上次读取的位置继续。",
+                    "nested": "比对恢复前后的消息序号。",
+                    "review": "恢复断网前保留的草稿和附件。",
+                    "audit": "检查历史消息有没有重复或缺失。",
+                    "stop": "测试局域网与 VPN 之间的切换。"
+                ]
                 func agent(_ key: String, _ title: String, _ activity: String, parent: String = "ui-CV", children: [CloudexThread] = []) -> CloudexThread {
-                    CloudexThread(id: "ui-agent-\(key)", name: title, preview: "检查 \(title) 的状态与详细过程",
+                    CloudexThread(id: "ui-agent-\(key)", name: title, preview: agentTasks[key],
                         cwd: "/ui/CV", status: ThreadStatus(type: activity == "active" ? "active" : "idle", activeFlags: []),
                         model: nil, createdAt: nil, updatedAt: nil, usage: nil, provider: "codex",
-                        parentThreadId: parent, agentNickname: title, agentRole: "worker", agentStatus: activity,
+                        parentThreadId: parent, agentNickname: title, agentRole: key == "nested" ? "worker" : nil, agentStatus: activity,
                         threadSource: "subagent", canAcceptDirectInput: false, subagents: children)
                 }
                 root.subagents = [agent("research", "探索", "active", children: [agent("nested", "资料整理", "completed", parent: "ui-agent-research")]),
                                   agent("review", "复核", "completed"), agent("audit", "审计", "failed"), agent("stop", "中断检查", "interrupted")]
+                if ProcessInfo.processInfo.arguments.contains("--ui-waiting-agent") {
+                    root.subagents?.append(agent("network", "网络校验", "waiting"))
+                }
             }
             return root
         }
@@ -2775,12 +4182,35 @@ final class AppViewModel: ObservableObject {
         }
         let workspaceFixture = ProcessInfo.processInfo.arguments.contains("--ui-workspace-fixture")
         if workspaceFixture, !isReadOnlyViewer {
+            let actions = ProcessInfo.processInfo.arguments.contains("--ui-thread-actions")
+            let goal = ProcessInfo.processInfo.arguments.contains("--ui-goal-fixture")
+            updateThreadCapabilities(HealthResponse(ok: true, codexConnected: true,
+                pendingApprovalCount: 0, pendingInputCount: 0, threadRename: actions,
+                threadUnarchive: actions, historySource: "cli-local", threadGoal: goal,
+                threadReadState: ProcessInfo.processInfo.arguments.contains("--ui-read-states")))
             pendingApprovals = [ApprovalRequest(id: "ui-approval", method: "item/commandExecution/requestApproval",
                 threadId: "workspace-1-0", turnId: "workspace-turn", itemId: "workspace-check",
                 reason: "需要下载最新路网，更新离线地图。", command: "npm run maps:update", cwd: "/ui/City Atlas",
                 grantRoot: nil, networkApprovalContext: nil, availableDecisions: ["accept", "decline"],
                 permissionSummary: nil, requestedAt: nil, requestKey: "ui-only")]
+            if ProcessInfo.processInfo.arguments.contains("--ui-human-review") {
+                pendingApprovals = [ApprovalRequest(id: "review", method: "item/commandExecution/requestApproval",
+                    threadId: "workspace-1-0", turnId: "workspace-turn", itemId: "workspace-check",
+                    reason: "需要下载最新路网，更新离线地图。", command: "npm run maps:update", cwd: "/ui/City Atlas",
+                    grantRoot: nil, networkApprovalContext: nil, availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+                    permissionSummary: nil, requestedAt: nil, requestKey: "ui-review", kind: "humanCommand",
+                    permissionDetails: [.init(access: "network"), .init(access: "write", targets: ["/ui/City Atlas/Maps"]),
+                                        .init(access: "deny", targets: ["[glob] **/.env"])])]
+            }
             let now = Date().timeIntervalSince1970
+            let statusFilter = ProcessInfo.processInfo.arguments.contains("--ui-status-filter")
+            if statusFilter, thread == nil { pinnedThreadIDs = ["workspace-2-1"] }
+            if readStates.available, fixtureReadStates.isEmpty {
+                for id in ["workspace-0-0", "workspace-0-1", "workspace-1-0", "workspace-2-1"] {
+                    fixtureReadStates[id] = ThreadReadState(revision: UUID().uuidString,
+                        firstUnread: id.hasSuffix("-1") ? .init(type: .threadStart, turnId: nil) : nil)
+                }
+            }
             let workspace = [
                 ("Cloudex", ["断线后恢复对话", "优化长对话的滚动手感", "调整附件预览", "同步桌面端的模型选择"]),
                 ("City Atlas", ["更新离线地图资源", "街区检索支持拼音", "把步行路线导出为 GPX"]),
@@ -2792,10 +4222,23 @@ final class AppViewModel: ObservableObject {
                 let threads = titles.enumerated().map { index, title in
                     let running = offset < 2 && index == 0
                     let flags = offset == 1 && running ? ["waitingOnApproval"] : []
-                    return CloudexThread(id: "workspace-\(offset)-\(index)", name: title, preview: nil,
+                    var root = CloudexThread(id: "workspace-\(offset)-\(index)", name: title, preview: nil,
                         cwd: "/ui/\(name)", status: ThreadStatus(type: running ? "active" : "idle", activeFlags: flags),
                         model: "gpt-6-sol", createdAt: now - 86400,
                         updatedAt: now - Double(120 + offset * 540 + index * 3600), usage: nil, provider: "codex")
+                    if statusFilter, offset == 2 {
+                        var child = CloudexThread(id: root.id + "-child", name: "书单助手", preview: nil,
+                            cwd: root.cwd, status: nil, model: nil, createdAt: nil, updatedAt: nil,
+                            usage: nil, provider: "codex", parentThreadId: root.id,
+                            agentStatus: index == 0 ? "waiting" : "completed")
+                        if index == 1 {
+                            child.subagents = [CloudexThread(id: child.id + "-nested", name: "资料助手", preview: nil,
+                                cwd: root.cwd, status: nil, model: nil, createdAt: nil, updatedAt: nil,
+                                usage: nil, provider: "codex", parentThreadId: child.id, agentStatus: "running")]
+                        }
+                        root.subagents = [child]
+                    }
+                    return root
                 }
                 return CloudexProject(id: name, name: name, cwd: "/ui/\(name)", threads: threads, updatedAt: threads[0].updatedAt)
             }
@@ -2819,7 +4262,7 @@ final class AppViewModel: ObservableObject {
         var turns: [[String: Any]] = (0..<(scrollingFixture ? 36 : 6)).map { index -> [String: Any] in
             let items: [[String: Any]] = [
                 ["type": "userMessage", "id": "ui-user-\(index)", "content": [["type": "text", "text": "检查第 \(index + 1) 轮消息"]]],
-                ["type": "agentMessage", "id": "ui-answer-\(index)", "text": "这是用于检查布局的回复。\n\n**重点**：输入框增长时，聊天区域需要跟着缩小，文字不能穿过工具栏。\n\n附件、语音、模型和访问模式在同一行，长输入只在输入框内部滚动。" + (scrollingFixture ? "\n\n第 \(index) 轮 **Markdown**，`inline code` 与 [链接](https://example.com)。\n\n- 项目一\n- 项目二\n\n> 引用文本\n\n```swift\nlet count = \(index)\nprint(count)\n```\n\n| 列一 | 列二 |\n| --- | --- |\n| 内容 | 更多内容 |" : "")]
+                ["type": "agentMessage", "id": "ui-answer-\(index)", "text": "这是用于检查布局的回复。\n\n**重点**：输入框增长时，聊天区域需要跟着缩小，文字不能穿过工具栏。\n\n工具栏放不下时会换行。继续输入多行文字时，草稿可以在输入框里滚动。" + (scrollingFixture ? "\n\n第 \(index) 轮 **Markdown**，`inline code` 与 [链接](https://example.com)。\n\n- 项目一\n- 项目二\n\n> 引用文本\n\n```swift\nlet count = \(index)\nprint(count)\n```\n\n| 列一 | 列二 |\n| --- | --- |\n| 内容 | 更多内容 |" : "")]
             ]
             return ["id": "ui-turn-\(index)", "status": "completed", "items": items]
         }
@@ -2879,20 +4322,61 @@ final class AppViewModel: ObservableObject {
         }
         if ProcessInfo.processInfo.arguments.contains("--ui-edit-message-fixture"), thread.id == "ui-CV",
            var items = turns.last?["items"] as? [[String: Any]] {
-            items[0]["content"] = [["type": "text", "text": "检查第 6 轮消息"],
-                ["type": "localImage", "path": "/ui-fixture.png", "name": "原消息图片.png"]]
+            if ProcessInfo.processInfo.arguments.contains("--ui-edit-markdown") {
+                items[0]["content"] = [["type": "text", "text": "## 示例: /tmp/demo.png\n\n    keep the indentation"]]
+            } else {
+                items[0]["content"] = [["type": "text", "text": "检查第 6 轮消息"],
+                    ["type": "localImage", "path": "/ui-fixture.png", "name": "原消息图片.png"]]
+            }
             turns[turns.count - 1]["items"] = items
         }
         if workspaceFixture {
             let question: String
             let answer: String
             switch thread.id {
+            case "workspace-0-0" where ProcessInfo.processInfo.arguments.contains("--ui-aligned-tables"):
+                question = "恢复连接后，哪些对话还在同步？"
+                answer = #"""
+                离线地图还在下载，读书笔记正在校验。
+
+                | 对话名称 | 当前进度 | 待同步 |
+                | :--- | :---: | ---: |
+                | 离线地图 | 正在下载 | 128 条 |
+                | 读书笔记 | 校验中 | 2 条 |
+                | 登录异常 | 已完成 | 0 条 |
+
+                可以在电脑上核对同步日志。
+
+                检查项 | 内容
+                --- | ---
+                日志前缀 | sync\|
+                记录数 | `grep sync app.log | wc -l`
+                """#
+            case "workspace-0-0" where ProcessInfo.processInfo.arguments.contains("--ui-tables-fixture"):
+                question = "断网后需要重新同步所有对话吗？"
+                answer = """
+                不用。先恢复阅读位置，再补齐缺失的消息。
+
+                | 数据 | 恢复方式 |
+                | --- | --- |
+                | 未发草稿 | 保留在这台手机上，重新打开对话后可以继续编辑。 |
+                | 阅读进度 | 回到上次的位置。 |
+
+                | 项目名 | 已缓存 | 待同步 |
+                | --- | --- | --- |
+                | Cloudex | 128 条 | 2 条 |
+                | City Atlas | 96 条 | 0 条 |
+
+                | 对话名称 | 连接线路 | 重试次数 | 最终状态 |
+                | --- | --- | --- | --- |
+                | 离线地图 | 局域网 | 1 次 | 已恢复 |
+                """
             case "workspace-0-0":
                 question = "地铁里经常断网，回到线上后能接着看之前的回复吗？"
                 answer = "可以。恢复连接后，页面会从上次读到的位置继续。\n\n**有两种情况**\n\n- 短暂断网时，只补回漏掉的内容。\n- 如果电脑上的服务重启了，就重新读取最近的对话。\n\n正在输入的草稿会留在输入框里。"
             case "workspace-0-1":
                 question = "看很长的对话时，能不能让滚动更顺一些？"
-                answer = "长对话现在会先显示最近的消息。\n\n**向上翻阅时**\n\n- 旧消息分批加载，阅读位置保持不变。\n- 回复还在生成时，只刷新有变化的行。\n\n点右下角的向下箭头，就能回到最新回复。"
+                answer = "长对话现在会先显示最近的消息。\n\n**向上翻阅时**\n\n- 旧消息分批加载，阅读位置保持不变。\n- 回复还在生成时，只刷新有变化的行。\n\n点底部的「回到最新」，就能接着读回复。"
             case "workspace-1-0":
                 question = "帮我更新离线地图资源，保留之前收藏的路线。"
                 answer = "已备份收藏的路线。下载新版路网需要你确认。"
@@ -2916,7 +4400,10 @@ final class AppViewModel: ObservableObject {
         detail = ThreadDetail(thread: thread, turns: try! JSONDecoder().decode([CloudexTurn].self, from: data),
                               hasMoreBefore: paginated, nextBefore: paginated ? "ui-older" : nil)
         if let edited = uiEditedFork, thread.id == edited.thread.id { detail = edited }
-        if let detail { rebuildMessageIndex(from: detail, threadID: thread.id) }
+        if workspaceFixture, ProcessInfo.processInfo.arguments.contains("--ui-goal-fixture") {
+            liveUsage = thread.id == "workspace-0-0" ? try! JSONDecoder().decode(CloudexUsage.self, from: Data(
+                #"{"modelContextWindow":128000,"last":{"inputTokens":17236,"cachedInputTokens":9216,"outputTokens":1252,"reasoningOutputTokens":430,"totalTokens":18488},"total":{"inputTokens":45496,"outputTokens":6554,"totalTokens":52050}}"#.utf8)) : nil
+        }
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 130))
         let image = renderer.image { context in
             UIColor.systemTeal.setFill(); context.fill(CGRect(x: 0, y: 0, width: 200, height: 130))
@@ -2928,7 +4415,13 @@ final class AppViewModel: ObservableObject {
         }
         await renderPreparationTask?.value
         conversationLoadState = .ready
-        if ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture") { liveRunning = true }
+        if ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture") {
+            recordRunningTurn("queue-turn", for: thread.id)
+        } else if ProcessInfo.processInfo.arguments.contains("--ui-fast-ack") {
+            // Resolve before a second or third touch can land in the same position.
+            attachedFiles = []
+            uiSubmitResult = Task { Data(#"{"turn":{"id":"fast-turn"}}"#.utf8) }
+        }
     }
 
     func completeUISubagentFixture() {
@@ -2950,24 +4443,54 @@ final class AppViewModel: ObservableObject {
     }
     #endif
 
+    #if DEBUG
+    private func prepareShareFixture() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        fixtureInboxURL = directory
+        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func add(_ text: String, image: Bool = false, age: TimeInterval) -> SharedItem {
+            let id = UUID().uuidString
+            let item = SharedItem(id: id, text: text, imageName: image ? "\(id).jpg" : nil, createdAt: Date().addingTimeInterval(-age))
+            try! JSONEncoder().encode(item).write(to: directory.appendingPathComponent("\(id).json"))
+            return item
+        }
+        _ = add("检查下载进度", age: 120)
+        if ProcessInfo.processInfo.arguments.contains("--ui-share-stack") {
+            _ = add("缺少照片", image: true, age: 60)
+            let photo = add("地铁线路图", image: true, age: 1)
+            let bytes = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 100)).jpegData(withCompressionQuality: 0.9) { context in
+                UIColor.systemGroupedBackground.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 240, height: 100))
+                UIColor.systemTeal.setFill()
+                context.fill(CGRect(x: 30, y: 46, width: 180, height: 8))
+                for x in [30, 90, 150, 210] { context.cgContext.fillEllipse(in: CGRect(x: x - 10, y: 40, width: 20, height: 20)) }
+            }
+            try! bytes.write(to: directory.appendingPathComponent(photo.imageName!))
+        }
+        loadSharedInbox()
+    }
+    #endif
+
     func start() async {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-cache-regression") { await runCacheRegression(); return }
         if ProcessInfo.processInfo.arguments.contains("--ui-fixture") { await loadUIFixture(); return }
         if ProcessInfo.processInfo.arguments.contains("--ui-live-history") {
-            guard !started else { return }
+            guard !started, let host = activeServerProfile else { return }
             started = true
-            let host = ServerProfile(name: "Mac", lanURL: "http://127.0.0.1:18089", tailscaleURL: "",
-                                     token: "", connectionMode: .lan)
-            serverProfiles = [host]
-            bindProfile(host)
             selectedAgentProvider = .codex
             modelsLoaded = true
-            chatDetails = ChatDetailPreferences(process: true, thinking: true, tools: true, progress: true, statistics: true)
-            streamsStarted = true
-            startHealthMonitor()
-            connectGlobalStream()
-            await refresh()
+            chatDetails = ChatDetailPreferences()
+            if ProcessInfo.processInfo.arguments.contains("--ui-share-inbox") {
+                serverProfiles.append(ServerProfile(name: "Studio", lanURL: host.lanURL, tailscaleURL: "",
+                                                    token: "", connectionMode: .lan))
+                prepareShareFixture()
+            }
+            await startProfileConnection()
+            if ProcessInfo.processInfo.arguments.contains("--ui-widget-tap"),
+               let destination = TaskDestination(profileID: host.id, thread: currentWork.preferred) {
+                _ = widgetLinks.url(for: destination, identifier: UUID(uuidString: "B8EE9091-A59C-4B4F-940D-3F40A9DE657B")!)
+            }
             return
         }
         #endif
@@ -3039,6 +4562,7 @@ final class AppViewModel: ObservableObject {
 
     func suspendForBackground() {
         isForeground = false
+        readStates.invalidate(reset: true)
         checkpointConversation()
         detailLoadGeneration += 1
         cancelDetailRead()
@@ -3064,14 +4588,19 @@ final class AppViewModel: ObservableObject {
     }
 
     private func resetProfileSession() {
+        overviewGeneration += 1
+        serverOverviews.removeAll()
+        taskSyncTime = nil
+        resolvingTask = nil
+        deferredNavigation = nil
+        syncDiagnostics.reset()
         checkpointConversation()
+        directoryScope = nil
         selectDraft(profileID: nil, target: nil)
         connectionGeneration += 1
         threadOpenGeneration += 1
         detailLoadGeneration += 1
-        olderTurnsLoadGeneration += 1
         initialCacheLoadGeneration = nil
-        isLoadingOlderTurns = false
         cancelDetailRead()
         healthTask?.cancel()
         healthTask = nil
@@ -3103,7 +4632,6 @@ final class AppViewModel: ObservableObject {
         pendingOutgoing = nil
         localError = nil
         clearLiveMessages()
-        messageIndex = []
         liveRunning = false
         attachedFiles = []
         projects = []
@@ -3115,11 +4643,21 @@ final class AppViewModel: ObservableObject {
         resetProfileSession()
         bindProfile(profile)
         resetConversationControls()
-        if !isReadOnlyViewer && !Self.usingLocalFixtures { updateCurrentTaskSnapshot() }
+        if !isReadOnlyViewer && !Self.usingLocalFixtures {
+            widgetLinks.clear()
+            UserDefaults(suiteName: CloudexShared.groupID)?.removeObject(forKey: "currentTask")
+            WidgetCenter.shared.reloadTimelines(ofKind: "CloudexCurrentTask")
+        }
     }
 
     private func startProfileConnection() async {
-        guard activeServerProfile != nil, !Self.usingLocalFixtures else { return }
+        guard activeServerProfile != nil else { return }
+        #if DEBUG
+        if Self.usingLocalFixtures {
+            guard ProcessInfo.processInfo.arguments.contains("--ui-live-history"),
+                  serverURL == "http://127.0.0.1:18089", authToken.isEmpty else { return }
+        }
+        #endif
         streamsStarted = true
         startHealthMonitor()
         connectGlobalStream()
@@ -3201,12 +4739,52 @@ final class AppViewModel: ObservableObject {
         await startProfileConnection()
     }
 
-    func loadSharedInbox() {
-        pendingShares = CloudexShared.pendingItems()
+    private var shareFolder: URL? {
+        #if DEBUG
+        if Self.usingLocalFixtures { return fixtureInboxURL }
+        #endif
+        return CloudexShared.inboxURL
     }
 
-    func acceptSharedItem(_ item: SharedItem, thread: CloudexThread, project: CloudexProject,
+    func loadSharedInbox() {
+        guard !isReadOnlyViewer, let folder = shareFolder else { return }
+        inboxRevision += 1
+        let revision = inboxRevision
+        Task { [weak self] in
+            let items = await Task.detached(priority: .userInitiated) { CloudexShared.pendingItems(in: folder) }.value
+            guard let self, revision == self.inboxRevision, items != self.pendingShares else { return }
+            self.pendingShares = items
+        }
+    }
+
+    struct SharedPhoto {
+        let itemID: String
+        let data: Data
+        let preview: CGImage
+    }
+
+    func previewSharedPhoto(_ item: SharedItem) async -> SharedPhoto? {
+        guard pendingShares.contains(item), let folder = shareFolder else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = CloudexShared.imageData(for: item, in: folder),
+                  let preview = CloudexPhoto.preview(data) else { return nil }
+            return SharedPhoto(itemID: item.id, data: data, preview: preview)
+        }.value
+    }
+
+    func discardShare(_ item: SharedItem) async -> Bool {
+        guard !isReadOnlyViewer, pendingShares.contains(item), let folder = shareFolder else { return false }
+        let removed = await Task.detached(priority: .userInitiated) { CloudexShared.remove(item, from: folder) }.value
+        guard removed else { return false }
+        inboxRevision += 1
+        pendingShares.removeAll { $0 == item }
+        loadSharedInbox()
+        return true
+    }
+
+    func acceptSharedItem(_ item: SharedItem, photo: SharedPhoto?, thread: CloudexThread, project: CloudexProject,
                           profile: ServerProfile) async -> Bool {
+        guard item.imageName == nil ? photo == nil : photo?.itemID == item.id else { return false }
         guard !isReadOnlyViewer, pendingShares.contains(item), !thread.isSubagent,
               thread.canAcceptDirectInput != false, project.threads.contains(where: { $0.id == thread.id }),
               serverProfiles.contains(where: { $0.id == profile.id && $0.token == profile.token
@@ -3214,26 +4792,27 @@ final class AppViewModel: ObservableObject {
         if selectedServerProfileID != profile.id { await switchToServerProfile(profile) }
         guard selectedServerProfileID == profile.id, !Task.isCancelled,
               let target = projects.first(where: { $0.id == project.id && $0.cwd == project.cwd })?.threads.first(where: { $0.id == thread.id }),
-              !target.isSubagent, target.canAcceptDirectInput != false else { return false }
+              target.agentProvider == thread.agentProvider, !target.isSubagent, target.canAcceptDirectInput != false else { return false }
         let generation = connectionGeneration
         let expectedOpen = threadOpenGeneration + 1
         func stillTargeted() -> Bool {
             !Task.isCancelled && connectionGeneration == generation && selectedServerProfileID == profile.id
                 && selectedThreadID == thread.id && threadOpenGeneration == expectedOpen && !isReadOnlyConversation
         }
+        // From here even an upload failure leaves the editor bound to the target.
+        clearMessageJumpRequest()
+        threadNavigationRequest = ThreadNavigationRequest(threadID: target.id, showLatest: true)
         await openThread(target, projectCWD: project.isNoProjectLike ? nil : project.cwd)
         guard stillTargeted(), conversationLoadState == .ready, detail?.thread.id == target.id else { return false }
-        if let imageName = item.imageName {
-            guard let data = CloudexShared.imageData(for: item), !data.isEmpty else {
-                status = cloudexLocalized("无法读取分享的图片：%@", imageName)
-                return false
-            }
-            guard await attachPhoneImage(data), stillTargeted() else { return false }
+        // Upload exactly the file the user saw, even if the inbox changed meanwhile.
+        if let photo {
+            guard await attachPhoneImage(photo.data), stillTargeted() else { return false }
         }
         let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty { draft += (draft.isEmpty ? "" : "\n\n") + text }
-        CloudexShared.remove(item)
-        loadSharedInbox()
+        if !(await discardShare(item)), stillTargeted() {
+            status = cloudexLocalized("已加入草稿，但未能移除待分享内容。")
+        }
         return true
     }
 
@@ -3269,7 +4848,11 @@ final class AppViewModel: ObservableObject {
             guard connectionCandidates.contains(available.serverURL) else { return }
             let recovered = markServerReachable(available.serverURL)
             // A newer SSE snapshot can arrive while this request is in flight.
-            if projectRevision == projectEventRevision { applyProjects(response.data) }
+            if projectRevision == projectEventRevision {
+                guard acceptDirectoryScope(response.directoryScope) else { return }
+                applyProjects(response.data)
+            }
+            readStates.invalidate()
             status = cloudexLocalized("已连接 · %@ · %@", activeConnectionTitle,
                                       Date().formatted(date: .omitted, time: .standard))
             Task { [weak self] in await self?.refreshPendingRequests(using: available, generation: generation) }
@@ -3277,7 +4860,7 @@ final class AppViewModel: ObservableObject {
                 await loadThread(selectedThreadID, force: true)
             }
         } catch {
-            guard !Task.isCancelled, generation == connectionGeneration else { return }
+            guard !Task.isCancelled, generation == connectionGeneration, projectRevision == projectEventRevision else { return }
             networkWasUnavailable = true
             isServerReachable = false
             status = cloudexLocalized("连接失败：%@", error.localizedDescription)
@@ -3329,7 +4912,8 @@ final class AppViewModel: ObservableObject {
         try Task.checkCancellation()
         let generation = connectionGeneration
         let (remote, result): (APIClient, T) = try await APIClient.getFirstAvailable(
-            path, servers: connectionCandidates, token: authToken, queryItems: query, session: readSession)
+            path, servers: connectionCandidates, token: authToken, directoryScope: directoryScope,
+            queryItems: query, session: readSession)
         try Task.checkCancellation()
         guard generation == connectionGeneration else { throw CancellationError() }
         activateConnection(remote.serverURL)
@@ -3339,7 +4923,8 @@ final class AppViewModel: ObservableObject {
     private func startHealthMonitor() {
         healthTask?.cancel()
         healthTask = Task { [weak self] in
-            var tick = 0
+            // Learn the host's actions immediately without blocking the first history page.
+            await self?.refreshServerReachability(initial: true)
             while !Task.isCancelled {
                 // The initial refresh already loads projects and requests.
                 try? await Task.sleep(for: .seconds(5))
@@ -3351,67 +4936,87 @@ final class AppViewModel: ObservableObject {
                     Task { await lease.renew(using: client) }
                 }
                 await self.refreshServerReachability()
-                guard !Task.isCancelled else { return }
-                if !self.isReadOnlyViewer, tick.isMultiple(of: 3), !self.serverProfiles.isEmpty {
-                    Task { await self.refreshServerOverviews() }
-                }
-                tick += 1
             }
         }
     }
 
-    func refreshServerOverviews(force: Bool = false) async {
+    func serverOverview(for id: String) -> ServerOverview? {
+        guard id == selectedServerProfileID else { return serverOverviews[id] }
+        if !isConnected && isRefreshing { return nil }
+        return ServerOverview(id: id, isOnline: isConnected, work: currentWork, projects: projects)
+    }
+
+    // Only the overview and the share destination picker need other hosts.
+    // Their SwiftUI task owns the reads and cancels them when dismissed.
+    func monitorOtherHosts() async {
+        guard !isReadOnlyViewer, serverProfiles.contains(where: { $0.id != selectedServerProfileID }) else { return }
+        while !Task.isCancelled {
+            await refreshOtherHosts()
+            try? await Task.sleep(for: .seconds(15))
+        }
+    }
+
+    func refreshServerOverviews() async {
+        async let others: Void = refreshOtherHosts()
+        await refresh(synchronizeConversation: false)
+        await others
+    }
+
+    private func refreshOtherHosts() async {
         overviewGeneration += 1
         let generation = overviewGeneration
-        let profiles = serverProfiles
-        let current = !force && isConnected ? selectedServerProfileID : nil
-        let latest = await withTaskGroup(of: (Int, ServerOverview).self) { group in
-            var results: [(Int, ServerOverview)] = []
-            for (index, profile) in profiles.enumerated() {
-                if profile.id == current {
-                    results.append((index, ServerOverview(id: profile.id, isOnline: true, projectCount: projects.count,
-                        activeThreads: projects.flatMap(\.threads).filter(\.isActive).map(\.title),
-                        pendingApprovalCount: pendingApprovals.count, projects: projects)))
-                } else {
-                    group.addTask { (index, await Self.fetchServerOverview(profile)) }
-                }
+        let session = readSession
+        await withTaskGroup(of: ServerOverview.self) { group in
+            for profile in serverProfiles where profile.id != selectedServerProfileID {
+                group.addTask { await Self.fetchServerOverview(profile, session: session) }
             }
-            for await result in group { results.append(result) }
-            return results.sorted { $0.0 < $1.0 }.map(\.1)
+            // A sleeping laptop must not delay other hosts' results.
+            for await result in group {
+                guard !Task.isCancelled, generation == overviewGeneration else { group.cancelAll(); return }
+                if serverOverviews[result.id] != result { serverOverviews[result.id] = result }
+            }
         }
-        guard !Task.isCancelled, generation == overviewGeneration else { return }
-        if serverOverviews != latest { serverOverviews = latest }
     }
 
-    private static func fetchServerOverview(_ profile: ServerProfile) async -> ServerOverview {
+    private static func fetchServerOverview(_ profile: ServerProfile, session: URLSession) async -> ServerOverview {
         let candidates: [String]
         switch profile.connectionMode {
         case .automatic: candidates = [profile.lanURL, profile.tailscaleURL]
         case .lan: candidates = [profile.lanURL]
         case .tailscale: candidates = [profile.tailscaleURL]
         }
-        let offline = ServerOverview(id: profile.id, isOnline: false, projectCount: 0,
-                                     activeThreads: [], pendingApprovalCount: 0, projects: [])
+        let offline = ServerOverview(id: profile.id, isOnline: false,
+                                     work: CurrentWork(projects: [], requests: [], selected: nil), projects: [])
         let servers = candidates.map { $0.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/")) }.filter { !$0.isEmpty }
         do {
             let (remote, projects): (APIClient, ProjectsResponse) = try await APIClient.getFirstAvailable(
-                "/api/projects", servers: servers, token: profile.token)
-            let approvals: ApprovalsResponse? = try? await remote.get("/api/approvals", timeout: 3)
+                "/api/projects", servers: servers, token: profile.token, session: session)
+            let api = remote.scoped(to: projects.directoryScope)
+            async let approvals: ApprovalsResponse? = try? api.get("/api/approvals", timeout: 3)
+            async let inputs: InputsResponse? = try? api.get("/api/inputs", timeout: 3)
             let projectData = projects.data
-            return ServerOverview(id: profile.id, isOnline: true, projectCount: projectData.count,
-                activeThreads: projectData.flatMap(\.threads).filter(\.isActive).map(\.title),
-                pendingApprovalCount: approvals?.data.count ?? 0, projects: projectData)
+            let reviewIDs = await approvals?.data.compactMap(\.threadId) ?? []
+            let inputIDs = await inputs?.data.compactMap(\.waitingThreadID) ?? []
+            let requests = Set(reviewIDs + inputIDs)
+            return ServerOverview(id: profile.id, isOnline: true,
+                work: CurrentWork(projects: projectData, requests: requests, selected: nil), projects: projectData)
         } catch { return offline }
     }
 
-    private func refreshServerReachability() async {
+    private func refreshServerReachability(initial: Bool = false) async {
         let generation = connectionGeneration
+        let start = ContinuousClock.now
         do {
             let (available, health): (APIClient, HealthResponse) = try await APIClient.getFirstAvailable(
-                "/api/health", servers: connectionCandidates, token: authToken, timeout: 3)
+                "/api/health", servers: connectionCandidates, token: authToken, timeout: 3, session: readSession)
             guard !Task.isCancelled, isForeground, generation == connectionGeneration,
                   connectionCandidates.contains(available.serverURL) else { return }
+            guard health.ok else { throw APIClientError.invalidResponse }
+            syncDiagnostics.record(health, startedAt: start)
+            updateHostProviders(health)
+            updateThreadCapabilities(health)
+            if initial { return }
             if markServerReachable(available.serverURL) {
                 async let metadata: Void = refresh(synchronizeConversation: false)
                 if let selectedThreadID { await loadThread(selectedThreadID, force: true) }
@@ -3421,6 +5026,8 @@ final class AppViewModel: ObservableObject {
             }
         } catch {
             guard !Task.isCancelled, isForeground, generation == connectionGeneration else { return }
+            syncDiagnostics.record(nil, startedAt: start)
+            guard !initial else { return }
             networkWasUnavailable = true
             if isServerReachable { isServerReachable = false }
         }
@@ -3448,21 +5055,28 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private func refreshPendingRequests(using api: APIClient, generation: Int) async {
-        guard !isReadOnlyViewer, generation == connectionGeneration, api.serverURL == serverURL,
+    private func refreshPendingRequests(using route: APIClient, generation: Int) async {
+        guard !isReadOnlyViewer, generation == connectionGeneration, route.serverURL == serverURL,
               pendingRequestsGeneration != generation else { return }
         pendingRequestsGeneration = generation
         defer { if pendingRequestsGeneration == generation { pendingRequestsGeneration = nil } }
         let approvalRevision = approvalEventRevision
         let inputRevision = inputEventRevision
+        let scope = directoryScope
+        let api = route.scoped(to: scope)
         async let approvals: ApprovalsResponse? = try? api.get("/api/approvals", timeout: 3)
         async let inputs: InputsResponse? = try? api.get("/api/inputs", timeout: 3)
-        if let response = await approvals, generation == connectionGeneration,
+        if let response = await approvals, generation == connectionGeneration, scope == directoryScope,
            api.serverURL == serverURL, approvalRevision == approvalEventRevision,
-           pendingApprovals != response.data { pendingApprovals = response.data }
-        if let response = await inputs, generation == connectionGeneration,
+           pendingApprovals != response.data {
+            // A status read that started before this newer snapshot must not replace it.
+            approvalEventRevision += 1
+            pendingApprovals = response.data
+        }
+        if let response = await inputs, generation == connectionGeneration, scope == directoryScope,
            api.serverURL == serverURL, inputRevision == inputEventRevision,
            pendingInputs != response.data {
+            inputEventRevision += 1
             pendingInputs = response.data
             if let presentedInput, !response.data.contains(presentedInput) { self.presentedInput = nil }
         }
@@ -3512,8 +5126,6 @@ final class AppViewModel: ObservableObject {
         expandedProcessIDs = []
         conversationLoadState = .loading
         detailLoadGeneration += 1
-        olderTurnsLoadGeneration += 1
-        isLoadingOlderTurns = false
         threadSSE.stop()
         pollTask?.cancel()
         threadOpenGeneration += 1
@@ -3529,7 +5141,9 @@ final class AppViewModel: ObservableObject {
         let switchingThread = selectedThreadID != thread.id
         selectedThreadID = thread.id
         pendingOutgoing = pendingMessage
-        presentedInput = pendingInputs.first { $0.threadId == thread.id && !isReadOnlyViewer && !thread.isSubagent }
+        presentedInput = pendingInputs.first {
+            $0.blocksTask && $0.threadId == thread.id && !isReadOnlyViewer && !thread.isSubagent
+        }
         selectedAgentProvider = thread.agentProvider
         if !isReadOnlyViewer { UserDefaults.standard.set(selectedAgentProvider.rawValue, forKey: "cloudex.agentProvider") }
         isCreatingNew = false
@@ -3543,10 +5157,11 @@ final class AppViewModel: ObservableObject {
             Task { [weak self] in await self?.loadModelsIfNeeded() }
         }
         liveRunning = pendingMessage != nil || thread.isActive
-        messageIndex = []
         let cache = conversationCache
         let profileID = selectedServerProfileID ?? "default"
+        let scope = directoryScope
         let history = historyGeneration
+        let openingEventRevision = threadEventRevision
         initialCacheLoadGeneration = openGeneration
         var acceptedNetwork = false
         var acceptedCache = initialDetail != nil
@@ -3577,29 +5192,13 @@ final class AppViewModel: ObservableObject {
             if uiCacheReadDelay != .zero { try? await Task.sleep(for: uiCacheReadDelay) }
             #endif
             let snapshot = await Task.detached(priority: .userInitiated) {
-                cache.loadThread(threadID: thread.id, profileID: profileID)
+                cache.loadThread(threadID: thread.id, profileID: profileID, scope: scope)
             }.value
-            guard selectedThreadID == thread.id, threadOpenGeneration == openGeneration,
+            guard scope == directoryScope, selectedThreadID == thread.id, threadOpenGeneration == openGeneration,
                   connectionGeneration == connection, historyGeneration == history else { return }
             guard let snapshot else { startUpdates(); return }
             if acceptedNetwork {
-                liveMessageTurnIDs = (snapshot.liveMessageTurnIDs ?? [:]).merging(liveMessageTurnIDs) { _, current in current }
-                let currentIDs = Set(liveMessages.map(\.id))
-                liveMessages = (snapshot.liveMessages ?? []).filter { !currentIDs.contains($0.id) } + liveMessages
-                if pendingOutgoing == nil, sendingRequestID == nil { pendingOutgoing = snapshot.pendingOutgoing }
-                if let current = detail {
-                    removePersistedLiveMessages(from: current, authoritative: current.hasMoreBefore == false
-                        && current.thread.syncRevision != snapshot.detail.thread.syncRevision)
-                }
-                // Keep unrendered cached history even if HTTP won the first-screen race.
-                if let current = detail, current.hasMoreBefore != false, let first = current.turns.first,
-                   let boundary = snapshot.detail.turns.firstIndex(where: { $0.id == first.id }) {
-                    cachedOlderTurns = Array(snapshot.detail.turns[..<boundary])
-                    detail = ThreadDetail(thread: current.thread, turns: current.turns,
-                        hasMoreBefore: snapshot.detail.hasMoreBefore, nextBefore: snapshot.detail.nextBefore)
-                    rebuildMessageIndex(from: ThreadDetail(thread: current.thread, turns: cachedOlderTurns + current.turns), threadID: thread.id)
-                    checkpointConversation()
-                }
+                mergeLateConversation(snapshot, unchangedSinceOpen: threadEventRevision == openingEventRevision)
                 return
             }
             acceptedCache = true
@@ -3704,7 +5303,6 @@ final class AppViewModel: ObservableObject {
         liveRunning = false
         localError = nil
         isCreatingNew = true
-        messageIndex = []
         threadSSE.stop()
         pollTask?.cancel()
     }
@@ -3727,7 +5325,9 @@ final class AppViewModel: ObservableObject {
         defer { finishDetailRead(requestID, threadID: threadID) }
         do {
             let result = try await read.value
-            guard !Task.isCancelled, detailRequestInFlight == requestID, selectedThreadID == threadID, generation == detailLoadGeneration,
+            // Multiple signals can share this read. Cancelling a retry timer
+            // must not discard the page that also consumed a history notice.
+            guard !read.isCancelled, detailRequestInFlight == requestID, selectedThreadID == threadID, generation == detailLoadGeneration,
                   connection == connectionGeneration else { return }
             let wasActive = active
             acceptThreadPage(result, threadID: threadID, updateExecutionState: threadEventRevision == eventRevision)
@@ -3750,6 +5350,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func cancelDetailRead() {
+        cancelOlderTurnsRead()
         lastWirePage = nil
         detailPageTask?.cancel()
         detailPageTask = nil
@@ -3758,7 +5359,9 @@ final class AppViewModel: ObservableObject {
         eventReloadTask?.cancel()
         eventReloadTask = nil
         nextEventRead = nil
-        terminalReloadPending = false
+        pendingHistoryNotice = nil
+        terminalReloadTask?.cancel()
+        terminalReloadTask = nil
     }
 
     private func finishDetailRead(_ requestID: UUID, threadID: String) {
@@ -3774,36 +5377,88 @@ final class AppViewModel: ObservableObject {
                       self.threadOpenGeneration == openGeneration else { return }
                 await self.loadThread(threadID, force: true)
             }
+        } else {
+            scheduleHistoryRead(threadID)
         }
     }
 
-    private func filteringRemovedItems(_ input: ThreadDetail) -> ThreadDetail {
-        guard !removedItemIDs.isEmpty else { return input }
-        var page = input
-        for index in page.turns.indices {
-            page.turns[index].items?.removeAll { removedItemIDs.contains($0.id ?? "") }
+    private func wasRemoved(_ id: String, in turnID: String?, imageArtifact: Bool = false) -> Bool {
+        guard !removedTurnsByItem.isEmpty else { return false }
+        func matches(_ key: String) -> Bool {
+            guard let turns = removedTurnsByItem[key] else { return false }
+            return turnID == nil || turns.contains(nil) || turns.contains(turnID)
         }
+        return matches(id) || (imageArtifact && id.hasSuffix("-images") && matches(String(id.dropLast("-images".count))))
+    }
+
+    private func stripRemovedItems(_ turn: inout CloudexTurn) {
+        let turnID = turn.id
+        func blocked(_ item: TurnItem) -> Bool {
+            guard let id = item.id else { return false }
+            return wasRemoved(id, in: turnID, imageArtifact: item.type == "imageArtifact")
+        }
+        if turn.items?.contains(where: blocked) == true { turn.items?.removeAll(where: blocked) }
+    }
+
+    private func filteringRemovedItems(_ input: ThreadDetail) -> ThreadDetail {
+        guard !removedTurnsByItem.isEmpty else { return input }
+        var page = input
+        for index in page.turns.indices { stripRemovedItems(&page.turns[index]) }
         return page
+    }
+
+    // A changed history prefix revokes old overlays even when the newest page
+    // omits their turns. A newly streamed turn may still have no disk record.
+    private func discardClosedOverlays(replacingWith page: ThreadDetail) {
+        guard !liveMessages.isEmpty || !replayedMessageText.isEmpty || !summaryPartIndices.isEmpty else { return }
+        let previous = directoryHistory
+        var closed = Set(previous.filter { $0.status != nil && !isTurnInProgress($0) }.map(\.id))
+        if let running = activeTurnNotificationKeys[page.thread.id] { closed.remove(running) }
+        for turn in page.turns where isTurnInProgress(turn) { closed.remove(turn.id) }
+        guard !closed.isEmpty else { return }
+        liveMessages.removeAll { message in
+            guard let turnID = resolvedTurn(for: message, in: previous) else { return false }
+            return closed.contains(turnID)
+        }
+        replayedMessageText = replayedMessageText.filter { key, _ in key.turnID.map { !closed.contains($0) } ?? false }
+        summaryPartIndices = summaryPartIndices.filter { key, _ in key.turnID.map { !closed.contains($0) } ?? false }
     }
 
     private func acceptThreadPage(_ input: ThreadDetail, threadID: String, updateExecutionState: Bool = true) {
         guard input.thread.id == threadID else { return }
         let result = filteringRemovedItems(input)
+        var replacedPrefix = false
+        if let current = searchReturnDetail ?? detail, current.thread.id == threadID,
+           current.thread.inheritedRevision != result.thread.inheritedRevision, !current.turns.isEmpty {
+            // Removals can affect rows outside the last 12 turns, including a search window.
+            discardClosedOverlays(replacingWith: result)
+            historyGeneration += 1
+            searchHistoryChanged.send(threadID)
+            cancelOlderTurnsRead()
+            cachedOlderTurns = []
+            searchReturnDetail = nil
+            pendingMessageJump = nil
+            expandedProcessIDs = []
+            conversationCache.invalidateThread(threadID: threadID, profileID: selectedServerProfileID ?? "default")
+            lastCachedConversation = nil
+            replacedPrefix = true
+        }
         if let retained = searchReturnDetail {
             let updated = mergingLatestPage(result, into: retained)
             searchReturnDetail = updated
             removePersistedLiveMessages(from: updated, authoritative: updateExecutionState
-                && result.thread.syncRevision?.isEmpty == false && result.thread.syncRevision != retained.thread.syncRevision)
+                && result.thread.syncRevision?.isEmpty == false && result.thread.syncRevision != retained.thread.syncRevision,
+                superseding: retained)
             if updateExecutionState { reconcileExecution(with: updated, threadID: threadID) }
             checkpointConversation()
             return
         }
-        var updated = mergingLatestPage(result, into: detail)
+        var updated = replacedPrefix ? result : mergingLatestPage(result, into: detail)
         let revisionChanged = result.thread.syncRevision?.isEmpty == false && result.thread.syncRevision != detail?.thread.syncRevision
         if result.hasMoreBefore == false && updated.hasMoreBefore == false { cachedOlderTurns = [] }
         if result.hasMoreBefore == true, let current = detail, !current.turns.isEmpty,
            revisionChanged || (result.thread.updatedAt ?? 0) > (current.thread.updatedAt ?? 0),
-           Set(current.turns.map(\.id)).isDisjoint(with: result.turns.map(\.id)) {
+           let first = result.turns.first, !current.turns.contains(where: { $0.id == first.id }) {
             cachedOlderTurns = []
         }
         let visibleIDs = Set(updated.turns.map(\.id))
@@ -3815,12 +5470,15 @@ final class AppViewModel: ObservableObject {
             updated.hasMoreBefore = current.hasMoreBefore
             updated.nextBefore = current.nextBefore
         }
-        removePersistedLiveMessages(from: updated, authoritative: updateExecutionState && revisionChanged)
+        removePersistedLiveMessages(from: updated, authoritative: updateExecutionState && revisionChanged,
+            superseding: detail)
         if updated.thread.model != selectedThread?.model || updated.thread.reasoningEffort != selectedThread?.reasoningEffort {
             applyConversationModel(updated.thread)
         }
+        if olderTurnsPageTask != nil, updated.nextBefore != detail?.nextBefore || updated.hasMoreBefore != true {
+            cancelOlderTurnsRead()
+        }
         if detail != updated { detail = updated }
-        rebuildMessageIndex(from: ThreadDetail(thread: updated.thread, turns: cachedOlderTurns + updated.turns), threadID: threadID)
         if updateExecutionState { reconcileExecution(with: updated, threadID: threadID) }
         checkpointConversation()
     }
@@ -3838,6 +5496,8 @@ final class AppViewModel: ObservableObject {
     private func latestThreadPage(_ threadID: String) async throws -> ThreadDetail {
         try Task.checkCancellation()
         guard selectedThreadID == threadID else { throw CancellationError() }
+        // This request covers all hints that arrived before it started.
+        pendingHistoryNotice = nil
         #if DEBUG
         if readSession === URLSession.shared, ProcessInfo.processInfo.arguments.contains("--ui-cache-regression") {
             uiPageReads += 1
@@ -3864,39 +5524,51 @@ final class AppViewModel: ObservableObject {
         return page.detail
     }
 
+    // A before cursor belongs to one page window, even when the thread stays open.
+    private func cancelOlderTurnsRead() {
+        guard isLoadingOlderTurns else { return }
+        olderTurnsLoadGeneration += 1
+        olderTurnsPageTask?.cancel()
+        olderTurnsPageTask = nil
+        isLoadingOlderTurns = false
+    }
+
     func loadOlderTurns() async {
-        if !cachedOlderTurns.isEmpty, !isLoadingOlderTurns, let current = detail {
-            let generation = threadOpenGeneration
-            isLoadingOlderTurns = true
+        guard !Task.isCancelled, !isLoadingOlderTurns, let threadID = selectedThreadID,
+              let current = detail, current.thread.id == threadID, hasMoreHistory else { return }
+        olderTurnsLoadGeneration += 1
+        let generation = olderTurnsLoadGeneration
+        let openGeneration = threadOpenGeneration
+        isLoadingOlderTurns = true
+        defer {
+            if olderTurnsLoadGeneration == generation {
+                olderTurnsPageTask = nil
+                isLoadingOlderTurns = false
+            }
+        }
+        if !cachedOlderTurns.isEmpty {
             let count = min(12, cachedOlderTurns.count)
             let older = Array(cachedOlderTurns.suffix(count))
             cachedOlderTurns.removeLast(count)
             detail = ThreadDetail(thread: current.thread, turns: older + current.turns,
                                   hasMoreBefore: current.hasMoreBefore, nextBefore: current.nextBefore)
             await renderPreparationTask?.value
-            if threadOpenGeneration == generation { isLoadingOlderTurns = false }
             return
         }
-        guard let threadID = selectedThreadID,
-              let current = detail,
-              current.hasMoreBefore == true,
-              let before = current.nextBefore,
-              !isLoadingOlderTurns else { return }
-
-        olderTurnsLoadGeneration += 1
-        let generation = olderTurnsLoadGeneration
-        let openGeneration = threadOpenGeneration
-        isLoadingOlderTurns = true
-        defer {
-            if olderTurnsLoadGeneration == generation { isLoadingOlderTurns = false }
-        }
-
+        guard let before = current.nextBefore else { return }
+        let read = Task { try await olderTurnsPage(threadID: threadID, before: before) }
+        olderTurnsPageTask = read
         do {
-            let result = filteringRemovedItems(try await olderTurnsPage(threadID: threadID, before: before))
-            guard selectedThreadID == threadID, result.thread.id == threadID,
+            let page = try await withTaskCancellationHandler { try await read.value } onCancel: { read.cancel() }
+            guard !Task.isCancelled, selectedThreadID == threadID, page.thread.id == threadID,
                   threadOpenGeneration == openGeneration,
                   olderTurnsLoadGeneration == generation,
-                  let latest = detail else { return }
+                  let latest = detail, latest.nextBefore == before, latest.hasMoreBefore == true else { return }
+            guard page.thread.inheritedRevision == latest.thread.inheritedRevision,
+                  !page.turns.contains(where: { $0.id == before }) else {
+                throw APIClientError.server(status: 409, message: "")
+            }
+            let result = filteringRemovedItems(page)
             let existingIDs = Set(latest.turns.map(\.id))
             let older = result.turns.filter { !existingIDs.contains($0.id) }
             let updated = ThreadDetail(
@@ -3906,18 +5578,26 @@ final class AppViewModel: ObservableObject {
                 nextBefore: result.nextBefore
             )
             detail = updated
-            rebuildMessageIndex(from: updated, threadID: threadID)
             checkpointConversation()
             // Keep the loading boundary aligned with publication, not just the HTTP response.
             await renderPreparationTask?.value
         } catch {
-            guard selectedThreadID == threadID, threadOpenGeneration == openGeneration else { return }
-            status = cloudexLocalized("读取更早消息失败：%@", error.localizedDescription)
+            guard !Task.isCancelled, selectedThreadID == threadID, threadOpenGeneration == openGeneration,
+                  olderTurnsLoadGeneration == generation, detail?.nextBefore == before else { return }
+            if case APIClientError.server(409, _) = error {
+                status = cloudexLocalized("对话记录已变动，请重新查看更早的消息")
+                await loadThread(threadID, force: true)
+            } else {
+                status = cloudexLocalized("读取更早消息失败：%@", error.localizedDescription)
+            }
         }
     }
 
     private func olderTurnsPage(threadID: String, before: String) async throws -> ThreadDetail {
         #if DEBUG
+        if let uiBeforeRequests {
+            return try await withCheckedThrowingContinuation { request in uiBeforeRequests.yield(request) }
+        }
         if ProcessInfo.processInfo.arguments.contains("--ui-pagination-fixture"), let current = detail {
             try await Task.sleep(for: .milliseconds(300))
             let items: [[String: Any]] = [["id": "ui-older-turn", "status": "completed", "items": [
@@ -3932,44 +5612,148 @@ final class AppViewModel: ObservableObject {
         return try await routedGet(client.threadPath(threadID), query: pageQuery + [URLQueryItem(name: "before", value: before)])
     }
 
-    func loadMessageFromIndex(messageID: String, turnID: String) async -> Bool {
-        if renderedMessages.contains(where: { $0.id == messageID }) { return true }
+    // The folded timeline can promote the last commentary to a summary.
+    // Choose from the original items, then resolve the actual visible row ID.
+    private func unreadRowID(in turn: CloudexTurn, visible: [ChatMessage]? = nil) -> String? {
+        let items = turn.items ?? []
+        let final = turn.finalAnswerIndex
+        let running = isTurnInProgress(turn)
+        var question: String?
+        for (index, item) in items.enumerated() {
+            let answer = item.type == "agentMessage" && item.phase != "commentary"
+                && ((index == final && !running) || item.phase == "final_answer")
+            guard answer || (question == nil && item.type == "userMessage"),
+                  let row = timelineMessage(from: item, turnID: turn.id, fallbackIndex: index),
+                  row.role == (answer ? .assistant : .user), !wasRemoved(row.id, in: turn.id) else { continue }
+            let id: String
+            if let visible {
+                guard let match = visible.first(where: {
+                    $0.sourceTurnID == turn.id && $0.itemID == row.id && $0.role == row.role && $0.phase != "commentary"
+                }) else { continue }
+                id = match.id
+            } else { id = row.id }
+            if answer { return id }
+            question = id
+        }
+        return question
+    }
+
+    func displayedRowID(_ messageID: String?, turnID: String) -> String? {
+        guard let messageID else {
+            guard !isReadOnlyViewer, publishedRenderID == renderRequestID, let detail, detail.thread.id == selectedThreadID,
+                  !detail.thread.isSubagent else { return nil }
+            let visible = activityPreferences.visibleMessages(renderedMessages).filter { $0.sourceTurnID == turnID }
+            let indexed = detail.turns.first { $0.id == turnID }.flatMap { unreadRowID(in: $0, visible: visible) }
+            // A streamed final answer can precede even the first disk record for this turn.
+            guard !isViewingSearchWindow, !liveMessages.isEmpty else { return indexed }
+            for row in visible where row.role == .assistant {
+                if row.id == indexed { return row.id }
+                if row.phase == "final_answer", !row.text.isEmpty, !wasRemoved(row.itemID, in: turnID),
+                   liveMessages.contains(where: { $0.sourceTurnID == turnID && $0.id == row.itemID && $0.phase == "final_answer" }) {
+                    return row.id
+                }
+            }
+            return indexed
+        }
+        guard !wasRemoved(messageID, in: turnID),
+              let row = renderedMessages.first(where: { $0.itemID == messageID && $0.sourceTurnID == turnID }) else { return nil }
+        // An older window can still be onscreen while Markdown is preparing.
+        guard publishedRenderID == renderRequestID ||
+                detail?.turns.first(where: { $0.id == turnID })?.directoryMessages.contains(where: { $0.id == messageID }) == true
+        else { return nil }
+        return row.id
+    }
+
+    private func isDisplayingMessage(_ messageID: String?, turnID: String) -> Bool {
+        displayedRowID(messageID, turnID: turnID) != nil
+    }
+
+    func loadMessageFromIndex(messageID: String?, turnID: String) async -> Bool {
+        if messageID == nil, isReadOnlyViewer || selectedThread?.isSubagent == true { return false }
+        if isDisplayingMessage(messageID, turnID: turnID) { return true }
         guard let threadID = selectedThreadID else { return false }
         let generation = threadOpenGeneration
         let history = historyGeneration
-        if let index = cachedOlderTurns.firstIndex(where: { $0.id == turnID }), let current = detail {
+        let request = pendingMessageJump
+        func containsTarget(_ turn: CloudexTurn) -> Bool {
+            guard turn.id == turnID else { return false }
+            guard let messageID else { return unreadRowID(in: turn) != nil }
+            return turn.directoryMessages.contains { $0.id == messageID }
+        }
+        if renderPreparationTask != nil, messageID == nil || detail?.turns.contains(where: containsTarget) == true {
+            await renderPreparationTask?.value
+            guard !Task.isCancelled, threadOpenGeneration == generation, historyGeneration == history,
+                  pendingMessageJump == request else { return false }
+            if isDisplayingMessage(messageID, turnID: turnID) { return true }
+        }
+        if let latest = searchReturnDetail, let index = latest.turns.firstIndex(where: containsTarget) {
+            cancelOlderTurnsRead()
+            searchReturnDetail = nil
+            cachedOlderTurns = Array(latest.turns.prefix(index))
+            detail = ThreadDetail(thread: latest.thread, turns: Array(latest.turns[index...]),
+                hasMoreBefore: latest.hasMoreBefore, nextBefore: latest.nextBefore)
+            await renderPreparationTask?.value
+            return threadOpenGeneration == generation && historyGeneration == history
+                && pendingMessageJump == request && isDisplayingMessage(messageID, turnID: turnID)
+        }
+        if let index = cachedOlderTurns.firstIndex(where: containsTarget), let current = detail {
+            cancelOlderTurnsRead()
             let revealed = Array(cachedOlderTurns[index...])
             cachedOlderTurns.removeSubrange(index...)
             detail = ThreadDetail(thread: current.thread, turns: revealed + current.turns,
                 hasMoreBefore: current.hasMoreBefore, nextBefore: current.nextBefore)
             await renderPreparationTask?.value
-            return threadOpenGeneration == generation && renderedMessages.contains { $0.id == messageID }
+            return threadOpenGeneration == generation && historyGeneration == history
+                && pendingMessageJump == request && isDisplayingMessage(messageID, turnID: turnID)
         }
         do {
-            let page: ThreadDetail = try await routedGet(client.threadPath(threadID),
-                query: pageQuery + [URLQueryItem(name: "around", value: turnID)])
-            guard selectedThreadID == threadID, threadOpenGeneration == generation,
-                  history == historyGeneration, page.thread.id == threadID else { return false }
+            let response = try await aroundPage(threadID: threadID, turnID: turnID)
+            guard !Task.isCancelled, selectedThreadID == threadID, threadOpenGeneration == generation, pendingMessageJump == request,
+                  history == historyGeneration, response.thread.id == threadID else { return false }
+            if let messageID, wasRemoved(messageID, in: turnID) { return false }
+            if messageID == nil, response.thread.isSubagent { return false }
+            let page = filteringRemovedItems(response)
+            guard page.thread.inheritedRevision == (searchReturnDetail ?? detail)?.thread.inheritedRevision else {
+                await loadThread(threadID, force: true)
+                return false
+            }
+            guard page.turns.contains(where: containsTarget) else {
+                status = cloudexLocalized("目标消息已不可用，请刷新后重试")
+                return false
+            }
+            cancelOlderTurnsRead()
             if searchReturnDetail == nil, let current = detail {
                 searchReturnDetail = ThreadDetail(thread: current.thread, turns: cachedOlderTurns + current.turns,
                     hasMoreBefore: current.hasMoreBefore, nextBefore: current.nextBefore)
             }
             cachedOlderTurns = []
-            detail = filteringRemovedItems(page)
+            detail = page
             await renderPreparationTask?.value
-            guard selectedThreadID == threadID, threadOpenGeneration == generation else { return false }
-            let found = renderedMessages.contains { $0.id == messageID }
+            guard selectedThreadID == threadID, threadOpenGeneration == generation,
+                  pendingMessageJump == request, history == historyGeneration else { return false }
+            let found = isDisplayingMessage(messageID, turnID: turnID)
             if !found { status = cloudexLocalized("目标消息已不可用，请刷新后重试") }
             return found
         } catch {
-            guard selectedThreadID == threadID, threadOpenGeneration == generation else { return false }
+            guard !Task.isCancelled, selectedThreadID == threadID, threadOpenGeneration == generation,
+                  pendingMessageJump == request, history == historyGeneration else { return false }
             status = cloudexLocalized("跳转消息失败：%@", error.localizedDescription)
             return false
         }
     }
 
+    private func aroundPage(threadID: String, turnID: String) async throws -> ThreadDetail {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--ui-cache-regression"), let uiCachePage {
+            return uiCachePage
+        }
+        #endif
+        return try await routedGet(client.threadPath(threadID), query: pageQuery + [URLQueryItem(name: "around", value: turnID)])
+    }
+
     func restoreLatestWindow() async {
         guard let retained = searchReturnDetail else { return }
+        cancelOlderTurnsRead()
         searchReturnDetail = nil
         cachedOlderTurns = Array(retained.turns.dropLast(12))
         detail = ThreadDetail(thread: retained.thread, turns: Array(retained.turns.suffix(12)),
@@ -3982,7 +5766,7 @@ final class AppViewModel: ObservableObject {
         rebuildRenderedMessages()
     }
 
-    func loadTurnDetails(turnID: String, expanding summaryID: String) async -> Bool {
+    func loadTurnDetails(turnID: String, expanding summaryID: String, retry: Bool = true) async -> Bool {
         guard let threadID = selectedThreadID,
               let current = detail,
               let index = current.turns.firstIndex(where: { $0.id == turnID }) else { return false }
@@ -3992,19 +5776,28 @@ final class AppViewModel: ObservableObject {
         }
         let openGeneration = threadOpenGeneration
         let history = historyGeneration
+        let refreshing = expandedProcessIDs.contains(summaryID)
         do {
             let result = try await turnDetailsPage(threadID: threadID, turnID: turnID)
             guard selectedThreadID == threadID, threadOpenGeneration == openGeneration, history == historyGeneration,
+                  !Task.isCancelled, !refreshing || expandedProcessIDs.contains(summaryID),
                   result.turn.id == turnID, let latest = detail,
                   let latestIndex = latest.turns.firstIndex(where: { $0.id == turnID }) else { return false }
+            // The compact view may have advanced while the detail request was in flight.
+            if latest.turns[latestIndex] != current.turns[index] ||
+                (current.turns[index].processRevision == nil && !latest.thread.hasSameHistoryVersion(as: current.thread)) {
+                guard retry, !isTurnInProgress(latest.turns[latestIndex]) else { return false }
+                return await loadTurnDetails(turnID: turnID, expanding: summaryID, retry: false)
+            }
             var turns = latest.turns
             var loaded = result.turn
-            if !removedItemIDs.isEmpty { loaded.items?.removeAll { removedItemIDs.contains($0.id ?? "") } }
+            if !removedTurnsByItem.isEmpty { stripRemovedItems(&loaded) }
+            removePersistedLiveMessages(from: ThreadDetail(thread: latest.thread, turns: [loaded]))
             turns[latestIndex] = CloudexTurn(id: loaded.id, items: loaded.items, status: loaded.status,
                 error: loaded.error, startedAt: loaded.startedAt, completedAt: loaded.completedAt,
                 durationMs: loaded.durationMs, compressed: loaded.compressed, itemsView: "full",
                 processItemCount: max(latest.turns[latestIndex].processItemCount ?? 0, loaded.processItemCount ?? 0),
-                detailsLoaded: true)
+                detailsLoaded: true, processRevision: latest.turns[latestIndex].processRevision)
             // Publish content and expansion in the same row update, including an empty result.
             expandedProcessIDs.insert(summaryID)
             detail = ThreadDetail(
@@ -4017,7 +5810,8 @@ final class AppViewModel: ObservableObject {
             await renderPreparationTask?.value
             return selectedThreadID == threadID
         } catch {
-            guard selectedThreadID == threadID, threadOpenGeneration == openGeneration, history == historyGeneration else { return false }
+            guard !Task.isCancelled, selectedThreadID == threadID, threadOpenGeneration == openGeneration,
+                  history == historyGeneration else { return false }
             status = cloudexLocalized("读取过程详情失败：%@", error.localizedDescription)
             return false
         }
@@ -4043,17 +5837,24 @@ final class AppViewModel: ObservableObject {
         return try await routedGet(client.threadTurnPath(threadID, turnID: turnID))
     }
 
-    private func mergingLatestPage(_ latest: ThreadDetail, into current: ThreadDetail?) -> ThreadDetail {
-        guard let current, !current.turns.isEmpty else { return latest }
+    private func mergingLatestPage(_ input: ThreadDetail, into current: ThreadDetail?) -> ThreadDetail {
+        guard let current, current.thread.id == input.thread.id else { return input }
+        var latest = input
+        // Older controllers omit the origin even on a freshly created fork.
+        if latest.thread.isCodexMain, current.thread.isCodexMain, latest.thread.forkedFromId == nil {
+            latest.thread.forkedFromId = current.thread.forkedFromId
+        }
+        guard !current.turns.isEmpty else { return latest }
         let revisionChanged = latest.thread.syncRevision?.isEmpty == false && latest.thread.syncRevision != current.thread.syncRevision
         if !revisionChanged, let incoming = latest.thread.updatedAt, let known = current.thread.updatedAt, incoming < known {
             return current
         }
-        // A fresh page beyond the cached window has a gap. Its server cursor
-        // must remain authoritative so the intervening turns stay reachable.
-        if latest.hasMoreBefore == true, !latest.turns.isEmpty,
+        // When the new first turn is outside the loaded suffix, a rollback
+        // can shift the page backwards just as new work can advance past it.
+        // Neither case can safely reuse the previous ordering or cursor.
+        if latest.hasMoreBefore == true,
            revisionChanged || (latest.thread.updatedAt ?? 0) > (current.thread.updatedAt ?? 0),
-           Set(current.turns.map(\.id)).isDisjoint(with: latest.turns.map(\.id)) { return latest }
+           let first = latest.turns.first, !current.turns.contains(where: { $0.id == first.id }) { return latest }
         let currentByID = Dictionary(current.turns.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
         let turns = latest.turns.map { incomingTurn in
             guard let existing = currentByID[incomingTurn.id] else { return incomingTurn }
@@ -4068,11 +5869,7 @@ final class AppViewModel: ObservableObject {
                           known.renderedText.hasPrefix(item.renderedText) else { return item }
                     return known
                 }
-                compactTurn = CloudexTurn(id: incomingTurn.id, items: items, status: incomingTurn.status,
-                    error: incomingTurn.error, startedAt: incomingTurn.startedAt, completedAt: incomingTurn.completedAt,
-                    durationMs: incomingTurn.durationMs, compressed: incomingTurn.compressed,
-                    itemsView: incomingTurn.itemsView, processItemCount: incomingTurn.processItemCount,
-                    detailsLoaded: incomingTurn.detailsLoaded)
+                compactTurn.items = items
             }
             guard existing.processDetailsAreLoaded else { return compactTurn }
             // Active compact responses intentionally contain the complete,
@@ -4083,21 +5880,31 @@ final class AppViewModel: ObservableObject {
                 return compactTurn
             }
             guard !compactTurn.processDetailsAreLoaded else { return compactTurn }
-            // Keep loaded process rows, but replace visible user/final items with
-            // the current server version (completed replies can still be corrected).
-            let incomingIDs = Set((compactTurn.items ?? []).compactMap(\.id))
-            let existingItems = existing.items ?? []
-            let oldFinalIndex = existingItems.lastIndex { $0.type == "agentMessage" && $0.phase == "final_answer" }
-                ?? existingItems.lastIndex { $0.type == "agentMessage" }
-            let process = existingItems.enumerated().compactMap { index, item -> TurnItem? in
-                guard item.type != "userMessage", index != oldFinalIndex, !incomingIDs.contains(item.id ?? "") else { return nil }
-                return item
+            // The host can correct hidden items without changing their IDs or count.
+            // With a per-turn revision, unrelated updates don't collapse an open process.
+            guard compactTurn.processRevision == existing.processRevision,
+                  compactTurn.processRevision != nil || latest.thread.hasSameHistoryVersion(as: current.thread)
+            else { return compactTurn }
+            // Keep visible failures and approval receipts in their original positions.
+            let visible = compactTurn.items ?? []
+            var full = existing.items ?? []
+            guard let missing = compactTurn.processItemCount, missing > 0,
+                  full.count - visible.count == missing else { return compactTurn }
+            var next = 0
+            for index in full.indices {
+                if next < visible.count, full[index].type == visible[next].type,
+                   let id = full[index].id, id == visible[next].id {
+                    full[index] = visible[next]
+                    next += 1
+                } else if full[index].type == "userMessage" || full[index].phase == "final_answer"
+                            || full[index].attachments?.isEmpty == false || full[index].activity == "approval" {
+                    return compactTurn
+                }
             }
-            return CloudexTurn(id: compactTurn.id, items: process + (compactTurn.items ?? []),
-                status: compactTurn.status, error: compactTurn.error, startedAt: compactTurn.startedAt,
-                completedAt: compactTurn.completedAt, durationMs: compactTurn.durationMs,
-                compressed: compactTurn.compressed, itemsView: "full", processItemCount: compactTurn.processItemCount,
-                detailsLoaded: true)
+            guard next == visible.count else { return compactTurn }
+            compactTurn.items = full
+            compactTurn.detailsLoaded = true
+            return compactTurn
         }
         // A versioned latest page is the entire suffix, even when an older
         // prefix was paged in. A rollback can remove rows after its first ID.
@@ -4122,31 +5929,6 @@ final class AppViewModel: ObservableObject {
         )
     }
 
-    private func rebuildMessageIndex(from detail: ThreadDetail, threadID: String) {
-        let items = detail.turns.flatMap { turn in
-            let turnItems = turn.items ?? []
-            let finalAgentIndex = turnItems.lastIndex { $0.type == "agentMessage" && $0.phase == "final_answer" }
-                ?? turnItems.lastIndex { $0.type == "agentMessage" }
-            return turnItems.enumerated().compactMap { index, item -> MessageIndexItem? in
-                guard item.type == "userMessage" || index == finalAgentIndex else { return nil }
-                let text = item.renderedText
-                    .prefix(240)
-                    .split(whereSeparator: { $0.isWhitespace })
-                    .joined(separator: " ")
-                guard !text.isEmpty else { return nil }
-                return MessageIndexItem(
-                    id: item.id ?? "\(turn.id)-\(item.type)-\(index)",
-                    turnId: turn.id,
-                    role: item.type == "userMessage" ? "user" : "assistant",
-                    text: text,
-                    createdAt: item.createdAt ?? turn.startedAt
-                )
-            }
-        }
-        guard items != messageIndex else { return }
-        messageIndex = items
-    }
-
     func send() async {
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty || !attachedFiles.isEmpty else { return }
@@ -4169,7 +5951,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func queueSteerDraft() {
-        guard !isReadOnlyConversation else { return }
+        // A queued POST could reach an idle host ahead of the first direct send.
+        guard !isReadOnlyConversation, !isBusy, composerDraft.queueReview == nil else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty || !attachedFiles.isEmpty else { return }
         guard selectedThreadID != nil else {
@@ -4178,6 +5961,10 @@ final class AppViewModel: ObservableObject {
         }
         if planUnavailable {
             localError = cloudexLocalized("此主机尚未确认支持计划模式，请刷新模式列表"); return
+        }
+        guard draft.utf16.count <= 100_000 else {
+            localError = cloudexLocalized("消息太长，请缩短后再加入队列。")
+            return
         }
         let id = UUID().uuidString
         var body: [String: Any] = ["id": id, "message": prompt.isEmpty ? cloudexLocalized("请查看附件") : draft,
@@ -4189,12 +5976,12 @@ final class AppViewModel: ObservableObject {
               let display = try? JSONDecoder().decode(QueuedMessage.Body.self, from: data) else { return }
         let key = queueStorageKey
         var drafts = localQueueDrafts(key)
-        drafts.append(LocalQueueDraft(id: id, payload: data))
+        drafts.append(LocalQueueDraft(id: id, payload: data, directoryScope: directoryScope))
         UserDefaults.standard.set(try? JSONEncoder().encode(drafts), forKey: key)
         queueItems.append(QueuedMessage(id: id, body: display, status: "uploading"))
         draft = ""
         attachedFiles = []
-        Task { await uploadQueueDraft(id: id) }
+        Task { await uploadQueueDraft(id: id, automatic: true) }
     }
 
     private var queueStorageKey: String { "cloudex.outbox.\(selectedServerProfileID ?? serverURL).\(selectedThreadID ?? "new")" }
@@ -4205,100 +5992,180 @@ final class AppViewModel: ObservableObject {
     private func acceptQueue(_ snapshot: MessageQueueSnapshot, key: String) {
         guard key == queueStorageKey else { return }
         if queueScope != key { queueScope = key; queueRevision = -1 }
-        if let revision = snapshot.revision {
-            guard revision >= queueRevision else { return }
-            queueRevision = revision
+        // Older hosts omit the revision on the first, empty GET. It may
+        // finish after the first write has already arrived over the stream.
+        let revision = snapshot.revision ?? 0
+        guard revision >= queueRevision else { return }
+        queueRevision = revision
+        if let review = composerDraft.queueReview, let item = snapshot.items.first(where: { $0.id == review.id }) {
+            resolveQueueReview(review, item: item)
         }
-        let acknowledged = Set(snapshot.items.map(\.id))
-        let drafts = localQueueDrafts(key).filter { !acknowledged.contains($0.id) }
-        UserDefaults.standard.set(try? JSONEncoder().encode(drafts), forKey: key)
-        queueItems = snapshot.items.filter { !["completed", "cancelled"].contains($0.status) }
-        queueItems += drafts.compactMap { item in
+        let drafts = acknowledgeDrafts(key: key, ids: Set(snapshot.items.map(\.id)))
+        var visible = snapshot.items.filter { !["completed", "cancelled"].contains($0.status) }
+        visible += drafts.compactMap { item in
             guard let body = try? JSONDecoder().decode(QueuedMessage.Body.self, from: item.payload) else { return nil }
             return QueuedMessage(id: item.id, body: body, status: "uploading")
         }
-        queuePaused = snapshot.paused
+        if queueItems != visible { queueItems = visible }
+        if queuePaused != snapshot.paused { queuePaused = snapshot.paused }
+    }
+    @discardableResult
+    private func acknowledgeDrafts(key: String, ids: Set<String>) -> [LocalQueueDraft] {
+        let existing = localQueueDrafts(key)
+        let remaining = existing.filter { !ids.contains($0.id) }
+        if existing.count != remaining.count {
+            if remaining.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+            else if let data = try? JSONEncoder().encode(remaining) { UserDefaults.standard.set(data, forKey: key) }
+        }
+        return remaining
     }
     func loadMessageQueue() async {
         guard !isReadOnlyConversation else { return }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-fixture") && !ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture") { return }
         #endif
-        let key = queueStorageKey
+        let key = queueStorageKey, generation = connectionGeneration
         queueError = nil
         if queueScope != key { acceptQueue(MessageQueueSnapshot(paused: false, items: []), key: key) }
         guard let threadID = selectedThreadID else { return }
         do {
             let snapshot: MessageQueueSnapshot = try await client.get(client.threadPath(threadID, action: "queue"))
+            guard generation == connectionGeneration else { return }
             acceptQueue(snapshot, key: key)
         } catch {
-            if !Task.isCancelled && key == queueStorageKey { queueError = cloudexLocalized("无法同步队列：%@", error.localizedDescription) }
+            if !Task.isCancelled && generation == connectionGeneration && key == queueStorageKey { queueError = cloudexLocalized("无法同步队列：%@", error.localizedDescription) }
         }
     }
-    func uploadQueueDraft(id: String) async {
+    func uploadQueueDraft(id: String, automatic: Bool = false) async {
         guard !isReadOnlyConversation else { return }
         let key = queueStorageKey
         guard let threadID = selectedThreadID, localQueueDrafts(key).contains(where: { $0.id == id }),
               queueUploads.insert(key).inserted else { return }
-        let sourceClient = client
+        let sourceClient = client, scope = directoryScope, generation = connectionGeneration
         defer { queueUploads.remove(key) }
         // A slow first POST must not let a later tap overtake it on the server.
         // Bind the entire drain to its original host/thread, even after navigation.
         while let item = localQueueDrafts(key).first {
-            guard let body = (try? JSONSerialization.jsonObject(with: item.payload)) as? [String: Any] else { return }
+            // Adding another message must not retry an older account's outbox.
+            // An explicit retry only authorizes the reviewed item.
+            guard generation == connectionGeneration else { return }
+            guard item.directoryScope == scope || (!automatic && item.id == id) else {
+                if key == queueStorageKey {
+                    queueError = cloudexLocalized("主机目录已变化，请先核对上一条消息，再决定是否重试入队。")
+                }
+                return
+            }
+            guard var body = (try? JSONSerialization.jsonObject(with: item.payload)) as? [String: Any] else { return }
+            body["id"] = item.id
             do {
                 let snapshot: MessageQueueSnapshot = try await sourceClient.post(sourceClient.threadPath(threadID, action: "queue"), json: body)
-                let drafts = localQueueDrafts(key).filter { $0.id != item.id }
-                UserDefaults.standard.set(try? JSONEncoder().encode(drafts), forKey: key)
+                guard generation == connectionGeneration else { return }
+                guard snapshot.items.contains(where: { $0.id == item.id }) else { throw APIClientError.invalidResponse }
+                acknowledgeDrafts(key: key, ids: [item.id])
                 acceptQueue(snapshot, key: key)
                 if key == queueStorageKey { queueError = nil }
             } catch {
-                if key == queueStorageKey { queueError = cloudexLocalized("尚未确认入队，可用同一消息重试：%@", error.localizedDescription) }
+                if generation == connectionGeneration && key == queueStorageKey { queueError = cloudexLocalized("尚未确认入队，可用同一消息重试：%@", error.localizedDescription) }
                 return
             }
         }
     }
-    func changeQueue(_ action: String, id: String? = nil, message: String? = nil) async {
-        guard !isReadOnlyConversation else { return }
+    @discardableResult
+    func changeQueue(_ action: String, id: String? = nil, message: String? = nil,
+                     expectedMessage: String? = nil) async -> Result<Void, Error> {
+        guard !Task.isCancelled, !isReadOnlyConversation, let threadID = selectedThreadID else {
+            return .failure(CancellationError())
+        }
+        let generation = threadOpenGeneration
         let key = queueStorageKey
-        guard let threadID = selectedThreadID else { return }
+        var isCurrent: Bool { generation == threadOpenGeneration && key == queueStorageKey && !isReadOnlyConversation }
         var body: [String: Any] = ["action": action]
         if let id { body["id"] = id }
         if let message { body["message"] = message }
+        if let expectedMessage {
+            body["expectedMessageSHA256"] = SHA256.hash(data: Data(expectedMessage.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
         do {
             let snapshot: MessageQueueSnapshot = try await client.post(client.threadPath(threadID, action: "queue"), json: body)
+            guard isCurrent, !Task.isCancelled else { return .failure(CancellationError()) }
+            if action == "edit", !snapshot.items.contains(where: { $0.id == id && $0.body.message == message }) {
+                throw APIClientError.invalidResponse
+            }
             acceptQueue(snapshot, key: key)
-            if key == queueStorageKey { queueError = nil }
-        } catch { if key == queueStorageKey { queueError = error.localizedDescription } }
+            // A newer queue/changed may have replaced or retired the item
+            // while the POST was in flight. Keep the local edit for review.
+            if action == "edit", !queueItems.contains(where: { $0.id == id && $0.body.message == message }) {
+                throw APIClientError.server(status: 412, message: cloudexLocalized("队列中的消息已更新"))
+            }
+            queueError = nil
+            return .success(())
+        } catch {
+            if action != "edit", isCurrent, !Task.isCancelled { queueError = error.localizedDescription }
+            return .failure(error)
+        }
     }
 
     func cancelLocalQueueDraft(id: String) async {
-        let key = queueStorageKey
+        let key = queueStorageKey, generation = connectionGeneration
         guard let threadID = selectedThreadID, let item = localQueueDrafts(key).first(where: { $0.id == id }),
               let payload = (try? JSONSerialization.jsonObject(with: item.payload)) as? [String: Any] else { return }
         // The same ID is tombstoned server-side, including when an enqueue reply was lost.
         do {
-            let snapshot: MessageQueueSnapshot = try await client.post(client.threadPath(threadID, action: "queue"), json: ["action": "cancel", "id": id, "message": payload["message"] ?? ""])
+            let text = item.directoryScope == directoryScope ? payload["message"] as? String ?? "" : ""
+            let snapshot: MessageQueueSnapshot = try await client.post(client.threadPath(threadID, action: "queue"), json: ["action": "cancel", "id": id, "message": text])
+            guard generation == connectionGeneration else { return }
+            guard snapshot.items.contains(where: { $0.id == id }) else { throw APIClientError.invalidResponse }
             acceptQueue(snapshot, key: key)
-        } catch { if key == queueStorageKey { queueError = cloudexLocalized("尚未确认取消，请联网后重试：%@", error.localizedDescription) } }
+        } catch { if generation == connectionGeneration && key == queueStorageKey { queueError = cloudexLocalized("尚未确认取消，请联网后重试：%@", error.localizedDescription) } }
     }
 
     func recoverLocalQueueDraft(id: String) {
         let key = queueStorageKey
-        guard !queueUploads.contains(key), let item = localQueueDrafts(key).first(where: { $0.id == id }),
-              let body = (try? JSONSerialization.jsonObject(with: item.payload)) as? [String: Any] else { return }
-        // Restore for inspection only; the server may have accepted a timed-out enqueue.
-        draft = [draft, body["message"] as? String ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        for file in body["files"] as? [[String: Any]] ?? [] {
-            guard let path = file["path"] as? String, !attachedFiles.contains(where: { $0.path == path }) else { continue }
-            attachedFiles.append(RemoteFileEntry(name: (path as NSString).lastPathComponent, path: path, type: "file",
-                                                size: nil, modifiedAt: nil, selectable: true))
+        guard !isReadOnlyConversation, !isBusy, composerDraft.key != nil, composerDraft.queueReview == nil,
+              !queueUploads.contains(key), let item = localQueueDrafts(key).first(where: { $0.id == id }),
+              let body = try? JSONDecoder().decode(QueuedMessage.Body.self, from: item.payload) else { return }
+        let append = !body.message.isEmpty && draft != body.message && !draft.hasSuffix("\n\n" + body.message)
+        var paths = Set(attachedFiles.map(\.path))
+        let added = (body.files ?? []).map(\.path).filter { paths.insert($0).inserted }
+        composerDraft.setQueueReview(.init(id: id, prefixBytes: append ? draft.utf8.count : nil, addedPaths: added))
+        if append { draft += (draft.isEmpty ? "" : "\n\n") + body.message }
+        if !added.isEmpty {
+            attachedFiles += added.map { path in
+                RemoteFileEntry(name: (path as NSString).lastPathComponent, path: path, type: "file",
+                                size: nil, modifiedAt: nil, selectable: true)
+            }
         }
-        localError = cloudexLocalized("已恢复草稿。请先同步队列核对是否已接收，避免重复发送。")
     }
 
-    func sendDraftAsSteer() async {
-        guard active, selectedAgentProvider == .codex else { return }
+    private func resolveQueueReview(_ review: ComposerDraft.QueueReview, item: QueuedMessage) {
+        if item.status == "cancelled" {
+            composerDraft.setQueueReview(nil)
+            return
+        }
+        guard !review.received, ["pending", "dispatching", "running", "completed"].contains(item.status) else { return }
+        // A late receipt must never erase edits or text that was already in the composer.
+        let suffix = (review.prefixBytes == 0 ? "" : "\n\n") + item.body.message
+        let paths = Set(review.addedPaths)
+        guard let prefix = review.prefixBytes, prefix >= 0,
+              draft.utf8.dropFirst(prefix).elementsEqual(suffix.utf8),
+              paths.isSubset(of: (item.body.files ?? []).map(\.path)) else {
+            var received = review
+            received.received = true
+            composerDraft.setQueueReview(received)
+            return
+        }
+        draft = String(decoding: draft.utf8.prefix(prefix), as: UTF8.self)
+        if !paths.isEmpty { attachedFiles.removeAll { paths.contains($0.path) } }
+        if composerDraft.queueReview != nil { composerDraft.setQueueReview(nil) }
+    }
+
+    func sendDraftAsSteer(expectedTurnID: String?) async {
+        guard selectedAgentProvider == .codex else { return }
+        guard active, expectedTurnID == currentTurnID else {
+            localError = cloudexLocalized("任务已经切换，引导内容已保留")
+            return
+        }
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachedFiles.isEmpty else { return }
         _ = await submitPrompt(draft, steering: true)
     }
@@ -4350,7 +6217,10 @@ final class AppViewModel: ObservableObject {
     private enum PromptSource { case composer, command, pendingSteer }
 
     private func endWriting(_ requestID: UUID) {
-        if sendingRequestID == requestID { sendingRequestID = nil }
+        if sendingRequestID == requestID {
+            sendingRequestID = nil
+            resumeDeferredNavigation()
+        }
     }
 
     private var planUnavailable: Bool {
@@ -4358,7 +6228,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func submitPrompt(_ prompt: String, steering: Bool, source: PromptSource = .composer) async -> Bool {
-        guard !isReadOnlyConversation, !isBusy else { return false }
+        guard !isReadOnlyConversation, !isBusy, source != .composer || composerDraft.queueReview == nil else { return false }
         let steeringTarget = steering ? currentTurnID : nil
         if steering && steeringTarget == nil {
             localError = cloudexLocalized("无法确认当前回合，请刷新后再试")
@@ -4369,6 +6239,7 @@ final class AppViewModel: ObservableObject {
             let input = draft, files = attachedFiles, pending = pendingSteerDraft
             await restoreLatestWindow()
             guard generation == threadOpenGeneration, !isBusy, !isReadOnlyConversation,
+                  source != .composer || composerDraft.queueReview == nil,
                   input == draft, files == attachedFiles, pending == pendingSteerDraft else { return false }
         }
         if !steering, planUnavailable {
@@ -4452,6 +6323,7 @@ final class AppViewModel: ObservableObject {
                 if pendingOutgoing?.id == outgoingID {
                     pendingOutgoing?.sourceTurnID = turnID
                     pendingOutgoing?.executionStatus = "sent"
+                    reconcilePersistedOutgoing()
                 }
                 // Acknowledgement enables Stop and Steer even on a slow history connection.
                 endWriting(requestID)
@@ -4527,7 +6399,7 @@ final class AppViewModel: ObservableObject {
                 liveRunning = wasRunning
                 if let sourceThreadID { await loadThread(sourceThreadID, force: true) }
                 guard stillCurrent() else { return false }
-                if (detail?.turns ?? []).contains(where: { turn in
+                if (latestDetail?.turns ?? []).contains(where: { turn in
                     (turn.items ?? []).contains { $0.type == "userMessage" && $0.clientId == requestID.uuidString }
                 }) {
                     finishSend()
@@ -4568,12 +6440,12 @@ final class AppViewModel: ObservableObject {
 
     func canEditUserMessage(_ message: ChatMessage) -> Bool {
         guard !isReadOnlyConversation, selectedAgentProvider == .codex,
-              message.role == .user, !message.id.hasPrefix("outgoing-"),
+              message.role == .user, !message.sharesTurnWithAnotherInput, !message.id.hasPrefix("outgoing-"),
               let turnID = message.sourceTurnID, selectedThreadID != nil,
               let turn = detail?.turns.first(where: { $0.id == turnID }) else { return false }
         // Forking before a turn also excludes every steer inside that turn.
         let inputs = (turn.items ?? []).filter { $0.type == "userMessage" }
-        return inputs.count == 1 && inputs.first?.id == message.id
+        return inputs.count == 1 && inputs.first?.id == message.itemID
             && (inputs.first?.content ?? []).allSatisfy(\.canResend)
             && message.attachments.allSatisfy { !($0.path ?? "").isEmpty }
     }
@@ -4640,7 +6512,7 @@ final class AppViewModel: ObservableObject {
         payload.merge(agentModePayload) { _, new in new }
         if retryFork == nil {
             payload["turnId"] = context.turnID
-            payload["sourceItemId"] = context.message.id
+            payload["sourceItemId"] = context.message.itemID
             payload["position"] = "before"
         }
         do {
@@ -4649,7 +6521,7 @@ final class AppViewModel: ObservableObject {
             guard isCurrentEdit(context) else {
                 return .failed(message: cloudexLocalized("对话或连接已变化，新分支已保存在原服务器"), fork: result.thread, unconfirmed: true)
             }
-            rememberFork(result.thread)
+            insertConversation(result.thread, fallbackCWD: context.projectCWD)
             if let error = result.sendError {
                 return .failed(message: error, fork: result.thread, unconfirmed: result.sendUnconfirmed == true)
             }
@@ -4704,14 +6576,15 @@ final class AppViewModel: ObservableObject {
         return try await api.post(api.threadPath(context.sourceThreadID, action: "fork"), json: payload)
     }
 
-    private func rememberFork(_ thread: CloudexThread) {
-        let cwd = thread.cwd ?? selectedProjectCWD ?? ""
+    private func insertConversation(_ thread: CloudexThread, fallbackCWD: String? = nil) {
+        projectEventRevision += 1
+        let cwd = thread.cwd ?? fallbackCWD ?? ""
         if let index = projects.firstIndex(where: { $0.cwd == cwd }) {
             let project = projects[index]
             projects[index] = CloudexProject(id: project.id, name: project.name, cwd: project.cwd,
                 threads: [thread] + project.threads.filter { $0.id != thread.id }, updatedAt: thread.updatedAt)
         } else {
-            projects.append(CloudexProject(id: "fork-\(thread.id)", name: (cwd as NSString).lastPathComponent,
+            projects.append(CloudexProject(id: "conversation-\(thread.id)", name: (cwd as NSString).lastPathComponent,
                 cwd: cwd, threads: [thread], updatedAt: thread.updatedAt))
         }
     }
@@ -4719,7 +6592,9 @@ final class AppViewModel: ObservableObject {
     private func startForkConversation(_ thread: CloudexThread, turns: [CloudexTurn], outgoing: ChatMessage?,
                                        context: SentMessageEditContext) {
         clearMessageJumpRequest()
-        let snapshot = ThreadDetail(thread: thread, turns: turns)
+        var fork = thread
+        fork.forkedFromId = fork.forkedFromId ?? context.sourceThreadID
+        let snapshot = ThreadDetail(thread: fork, turns: turns)
         Task { [weak self] in
             guard let self, self.isCurrentEdit(context) else { return }
             await self.openThread(thread, projectCWD: context.projectCWD, initialDetail: snapshot, pendingMessage: outgoing)
@@ -4748,7 +6623,7 @@ final class AppViewModel: ObservableObject {
         do {
             let result: ForkThreadResponse = try await context.client.post(context.client.threadPath(threadID, action: "fork"), json: payload)
             guard isCurrentEdit(context) else { return false }
-            rememberFork(result.thread)
+            insertConversation(result.thread, fallbackCWD: context.projectCWD)
             let cutoff = (detail?.turns.firstIndex { $0.id == turnID }).map { $0 + 1 } ?? 0
             startForkConversation(result.thread, turns: Array((detail?.turns ?? []).prefix(cutoff)), outgoing: nil, context: context)
             status = cloudexLocalized("已分叉对话")
@@ -4766,12 +6641,19 @@ final class AppViewModel: ObservableObject {
 
     func stop() async {
         guard !isReadOnlyConversation else { return }
-        guard let selectedThreadID, !isBusy else { return }
-        let generation = threadOpenGeneration
+        guard let selectedThreadID, active, !isBusy else { return }
+        let generation = threadOpenGeneration, target = currentTurnID
+        stopping = (generation, target)
+        defer {
+            if stopping?.generation == generation, stopping?.turn == target {
+                stopping = nil
+                resumeDeferredNavigation()
+            }
+        }
         do {
             var body: [String: Any] = [:]
             if selectedAgentProvider == .codex {
-                guard let currentTurnID else {
+                guard let currentTurnID = target else {
                     localError = cloudexLocalized("无法确认当前回合，请刷新后再试")
                     await loadThread(selectedThreadID, force: true)
                     return
@@ -4779,28 +6661,205 @@ final class AppViewModel: ObservableObject {
                 body["expectedTurnId"] = currentTurnID
             }
             let _: EmptyResponse = try await client.post(client.threadPath(selectedThreadID, action: "stop"), json: body)
-            guard threadOpenGeneration == generation else { return }
+            guard threadOpenGeneration == generation, currentTurnID == target else { return }
             status = cloudexLocalized("已请求停止当前任务")
         } catch {
-            guard threadOpenGeneration == generation else { return }
+            guard threadOpenGeneration == generation, currentTurnID == target else { return }
             status = cloudexLocalized("停止失败：%@", error.localizedDescription)
         }
         await loadThread(selectedThreadID, force: true)
+        guard threadOpenGeneration == generation else { return }
         await refresh()
     }
 
-    func archive(_ threadID: String) async {
-        guard !isReadOnlyViewer else { return }
-        let generation = connectionGeneration
-        do {
-            let _: EmptyResponse = try await client.post(client.threadPath(threadID, action: "archive"))
-            guard generation == connectionGeneration else { return }
-            if selectedThreadID == threadID { startNewChat(projectCWD: selectedProjectCWD) }
-            await refresh()
-        } catch {
-            guard generation == connectionGeneration, !Task.isCancelled else { return }
-            status = cloudexLocalized("归档失败：%@", error.localizedDescription)
+    // A sheet can outlive the selected host. Capture this before presenting it,
+    // then recheck at dispatch and again before changing the local directory.
+    var directoryGeneration: Int { connectionGeneration }
+
+    func directoryDraftIDs() async -> Set<String> {
+        #if DEBUG
+        let suite = Self.usingLocalFixtures ? Self.fixtureDraftSuite : nil
+        #else
+        let suite: String? = nil
+        #endif
+        return await ComposerDraft.threadIDs(profile: selectedServerProfileID ?? temporaryProfileID, suite: suite)
+    }
+
+    #if DEBUG
+    private var fixtureReadStates = [String: ThreadReadState]()
+    private var uiArchivedThreads: [CloudexThread] = []
+    private var usesDirectoryFixture: Bool {
+        let args = ProcessInfo.processInfo.arguments
+        return Self.usingLocalFixtures && args.contains("--ui-workspace-fixture") && args.contains("--ui-thread-actions")
+    }
+    #endif
+
+    private func checkDirectory(_ generation: Int, provider: AgentProvider) throws {
+        guard !Task.isCancelled, !isReadOnlyViewer, generation == connectionGeneration,
+              provider == selectedAgentProvider else { throw CancellationError() }
+        guard isConnected else { throw URLError(.notConnectedToInternet) }
+    }
+
+    private func directoryThread(_ thread: CloudexThread, generation: Int) throws -> CloudexThread {
+        try checkDirectory(generation, provider: thread.agentProvider)
+        guard let current = allThreads.first(where: { $0.id == thread.id && $0.provider == thread.provider }),
+              current.canAcceptDirectInput != false, current.name == thread.name else {
+            throw APIClientError.server(status: 409, message: cloudexLocalized("对话已变化，请刷新后再试"))
         }
+        return current
+    }
+
+    private func updateDirectoryThread(_ thread: CloudexThread, name: String?) {
+        guard let index = projects.firstIndex(where: { $0.threads.contains(where: { $0.id == thread.id }) }) else { return }
+        let project = projects[index]
+        var rows = project.threads
+        guard let row = rows.firstIndex(where: { $0.id == thread.id && $0.provider == thread.provider }) else { return }
+        if let name {
+            guard rows[row].name == thread.name else { return }
+            rows[row].name = name
+        } else {
+            rows.remove(at: row)
+        }
+        var updated = projects
+        if rows.isEmpty { updated.remove(at: index) }
+        else {
+            updated[index] = CloudexProject(id: project.id, name: project.name, cwd: project.cwd,
+                                            threads: rows, updatedAt: project.updatedAt)
+        }
+        projectEventRevision += 1
+        #if DEBUG
+        if usesDirectoryFixture { projects = updated; return }
+        #endif
+        applyProjects(updated)
+    }
+
+    func fetchReadStates(generation: Int) async throws -> [String: ThreadReadState] {
+        try checkDirectory(generation, provider: .codex)
+        guard readStates.available else { throw CancellationError() }
+        #if DEBUG
+        if Self.usingLocalFixtures, ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
+            return fixtureReadStates
+        }
+        #endif
+        struct Snapshot: Decodable { let data: [String: ThreadReadState] }
+        let snapshot: Snapshot = try await routedGet("/api/read-states")
+        try checkDirectory(generation, provider: .codex)
+        let roots = Set(allThreads.lazy.filter(\.isCodexMain).map(\.id))
+        return snapshot.data.filter { roots.contains($0.key) && $0.value.valid }
+    }
+
+    func markReadState(_ thread: CloudexThread, observed: ThreadReadState, generation: Int) async throws -> ThreadReadState {
+        let current = try directoryThread(thread, generation: generation)
+        guard current.isCodexMain, readStates.available, observed.valid else { throw CancellationError() }
+        #if DEBUG
+        if Self.usingLocalFixtures, ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
+            guard fixtureReadStates[current.id] == observed else { throw APIClientError.invalidResponse }
+            let updated = ThreadReadState(revision: UUID().uuidString,
+                firstUnread: observed.isUnread ? nil : .init(type: .threadStart, turnId: nil))
+            fixtureReadStates[current.id] = updated
+            return updated
+        }
+        #endif
+        struct Updated: Decodable { let threadId: String; let readState: ThreadReadState }
+        let body = ["operation": observed.isUnread ? "read" : "unread", "expectedRevision": observed.revision]
+        let reply: Updated = try await client.post(client.threadPath(current.id, action: "read-state"), json: body)
+        try checkDirectory(generation, provider: .codex)
+        guard reply.threadId == current.id, reply.readState.valid,
+              reply.readState.isUnread != observed.isUnread else { throw APIClientError.invalidResponse }
+        return reply.readState
+    }
+
+    func renameThread(_ thread: CloudexThread, to name: String, generation: Int) async throws {
+        let current = try directoryThread(thread, generation: generation)
+        guard current.isCodexMain, supportsThreadRename, CloudexThread.validName(name) else {
+            throw APIClientError.invalidResponse
+        }
+        #if DEBUG
+        if usesDirectoryFixture { updateDirectoryThread(current, name: name); return }
+        #endif
+        struct Updated: Decodable { let threadId: String; let name: String }
+        let result: Updated = try await client.post(client.threadPath(thread.id, action: "rename"), json: ["name": name])
+        guard result.threadId == thread.id, result.name == name else { throw APIClientError.invalidResponse }
+        guard generation == connectionGeneration else { return }
+        updateDirectoryThread(current, name: name)
+    }
+
+    func archive(_ thread: CloudexThread, generation: Int, local: Bool) async throws {
+        let current = try directoryThread(thread, generation: generation)
+        let requests = pendingApprovals.compactMap(\.threadId) + pendingInputs.compactMap(\.threadId)
+        guard !current.isCodexMain || local == archivesLocally, current.canArchive,
+              !(selectedThreadID == current.id && (isBusy || active)),
+              !requests.contains(where: { current.descendant(withID: $0) != nil }) else {
+            throw APIClientError.server(status: 409, message: cloudexLocalized("对话已变化，请刷新后再试"))
+        }
+        let opening = threadOpenGeneration
+        try await submitArchive(current, local: local)
+        guard generation == connectionGeneration else { return }
+        if selectedThreadID == thread.id, opening == threadOpenGeneration, !isBusy {
+            startNewChat(projectCWD: selectedProjectCWD)
+        }
+        updateDirectoryThread(current, name: nil)
+    }
+
+    private func submitArchive(_ thread: CloudexThread, local: Bool) async throws {
+        #if DEBUG
+        if usesDirectoryFixture {
+            var archived = thread
+            archived.archiveScope = "cloudex"
+            uiArchivedThreads.insert(archived, at: 0)
+            return
+        }
+        #endif
+        let scope: [String: String] = thread.isCodexMain || supportsCLIThreadUnarchive
+            ? ["archiveScope": thread.isCodexMain && !local ? "codex" : "cloudex", "provider": thread.agentProvider.rawValue] : [:]
+        let _: EmptyResponse = try await client.post(client.threadPath(thread.id, action: "archive"), json: scope)
+    }
+
+    func archivedThreads(generation: Int) async throws -> [CloudexThread] {
+        let provider = selectedAgentProvider
+        try checkDirectory(generation, provider: provider)
+        guard canShowArchives else { throw APIClientError.invalidResponse }
+        #if DEBUG
+        if usesDirectoryFixture { return uiArchivedThreads.filter { $0.agentProvider == provider } }
+        #endif
+        struct Archived: Decodable { let data: [CloudexThread] }
+        let response: Archived = try await routedGet("/api/threads", query: [URLQueryItem(name: "archived", value: "true")])
+        try checkDirectory(generation, provider: provider)
+        return response.data.filter { $0.isRestorable && $0.agentProvider == provider }
+            .sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
+    }
+
+    func restoreThread(_ thread: CloudexThread, generation: Int) async throws {
+        try checkDirectory(generation, provider: thread.agentProvider)
+        guard canShowArchives, thread.isRestorable, let scope = thread.archiveScope else {
+            throw APIClientError.invalidResponse
+        }
+        #if DEBUG
+        if usesDirectoryFixture {
+            uiArchivedThreads.removeAll { $0.id == thread.id }
+            insertRestoredConversation(thread)
+            return
+        }
+        #endif
+        struct Restored: Decodable { let threadId: String; let archived: Bool }
+        let body = ["archiveScope": scope, "provider": thread.agentProvider.rawValue]
+        let result: Restored = try await client.post(client.threadPath(thread.id, action: "unarchive"), json: body)
+        guard result.threadId == thread.id, !result.archived else { throw APIClientError.invalidResponse }
+        guard generation == connectionGeneration else { return }
+        insertRestoredConversation(thread)
+        Task { [weak self] in
+            guard let self, generation == self.connectionGeneration else { return }
+            await self.refresh(synchronizeConversation: false)
+        }
+    }
+
+    // An older refresh may still own the request slot. Show the confirmed
+    // restore immediately, without replacing a newer row received over SSE.
+    private func insertRestoredConversation(_ thread: CloudexThread) {
+        guard thread.isRestorable, !allThreads.contains(where: { $0.id == thread.id }) else { return }
+        var restored = thread
+        restored.archiveScope = nil
+        insertConversation(restored)
     }
 
     func listFiles(path: String) async throws -> RemoteFilesResponse {
@@ -4818,6 +6877,59 @@ final class AppViewModel: ObservableObject {
         try await routedGet("/api/review", query: [URLQueryItem(name: "path", value: path)])
     }
 
+    // Only the open directory needs these pages. Keep indexing off the stream's render path.
+    let directoryChanged = PassthroughSubject<Void, Never>()
+    let searchHistoryChanged = PassthroughSubject<String, Never>()
+    var directoryHistoryGeneration: Int { historyGeneration }
+
+    // Compare only the searchable part of the latest turn, and only when a
+    // directory is visible. Tool events and streamed deltas don't reload the index.
+    struct DirectoryStamp: Equatable {
+        let loadedCount: Int
+        let latestCount: Int
+        let latestID: String?
+        let latestStatus: String?
+        let messages: [TurnItem]
+        let revision: String?
+        let updatedAt: Double?
+        let partial: Bool
+    }
+
+    var directoryStamp: DirectoryStamp? {
+        guard let detail, detail.thread.id == selectedThreadID else { return nil }
+        let latest = searchReturnDetail ?? detail
+        let last = latest.turns.last
+        let final = last?.finalAnswerIndex
+        let messages = (last?.items ?? []).enumerated().compactMap { index, item in
+            item.type == "userMessage" || index == final ? item : nil
+        }
+        let running = last.map(isTurnInProgress) ?? active
+        return DirectoryStamp(loadedCount: cachedOlderTurns.count + detail.turns.count,
+            latestCount: latest.turns.count, latestID: last?.id, latestStatus: last?.status, messages: messages,
+            revision: running ? nil : latest.thread.syncRevision,
+            updatedAt: running ? nil : latest.thread.updatedAt,
+            partial: searchReturnDetail != nil || detail.hasMoreBefore == true)
+    }
+    var directoryHistory: [CloudexTurn] {
+        guard let detail, detail.thread.id == selectedThreadID else { return [] }
+        let loaded = cachedOlderTurns + detail.turns
+        guard let latest = searchReturnDetail else { return loaded }
+        let ids = Set(latest.turns.map(\.id))
+        return loaded.filter { !ids.contains($0.id) } + latest.turns
+    }
+
+    func loadMessageIndex(threadID: String, query: String) async throws -> MessageIndexResponse {
+        guard threadID == selectedThreadID else { throw CancellationError() }
+        let generation = threadOpenGeneration
+        let history = historyGeneration
+        let params = query.isEmpty ? [] : [URLQueryItem(name: "q", value: query)]
+        let page: MessageIndexResponse = try await routedGet(client.threadPath(threadID, action: "message-index"), query: params)
+        guard threadID == selectedThreadID, generation == threadOpenGeneration, history == historyGeneration else {
+            throw CancellationError()
+        }
+        return MessageIndexResponse(data: page.data.filter { !wasRemoved($0.id, in: $0.turnId) }, query: page.query)
+    }
+
     func searchConversationMessages(_ query: String) async -> [ConversationSearchMatch] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -4825,7 +6937,7 @@ final class AppViewModel: ObservableObject {
         let response: ConversationSearchResponse? = try? await routedGet(
             "/api/search/messages", query: [URLQueryItem(name: "q", value: trimmed)])
         guard generation == connectionGeneration, !Task.isCancelled else { return [] }
-        return response?.data ?? []
+        return response?.data.filter { $0.threadId != selectedThreadID || !wasRemoved($0.messageId, in: $0.turnId) } ?? []
     }
 
     func requestMessageJump(threadID: String, messageID: String, turnID: String, query: String) {
@@ -4835,6 +6947,11 @@ final class AppViewModel: ObservableObject {
             turnID: turnID,
             query: query
         )
+    }
+
+    func requestUnreadJump(threadID: String, turnID: String) {
+        guard !isReadOnlyViewer, !threadID.isEmpty, !turnID.isEmpty else { return }
+        pendingMessageJump = PendingMessageJump(threadID: threadID, messageID: nil, turnID: turnID, query: "")
     }
 
     func clearMessageJumpRequest() {
@@ -4848,6 +6965,10 @@ final class AppViewModel: ObservableObject {
 
     func attachPhoneImage(_ data: Data) async -> Bool {
         guard !isReadOnlyConversation else { return false }
+        guard data.count <= CloudexPhoto.maximumBytes else {
+            status = cloudexLocalized("图片超过 10 MB")
+            return false
+        }
         let generation = connectionGeneration
         let open = threadOpenGeneration
         let uploadClient = client
@@ -4877,7 +6998,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func selectAgentProvider(_ provider: AgentProvider) {
-        guard provider != selectedAgentProvider else { return }
+        guard !isReadOnlyViewer, provider != selectedAgentProvider, hostAgentProviders?.contains(provider) != false else { return }
         selectedAgentProvider = provider
         UserDefaults.standard.set(provider.rawValue, forKey: "cloudex.agentProvider")
         if selectedThread?.agentProvider != provider {
@@ -4913,17 +7034,60 @@ final class AppViewModel: ObservableObject {
         UserDefaults.standard.set(mode.rawValue, forKey: "cloudex.claudeMode")
     }
 
+    private static let legacyPinKey = "cloudex.pinnedThreadIDs"
+    private static let pinDefaults: UserDefaults = {
+        #if DEBUG
+        if usingLocalFixtures {
+            let defaults = UserDefaults(suiteName: fixturePinSuite)!
+            defaults.removePersistentDomain(forName: fixturePinSuite)
+            return defaults
+        }
+        #endif
+        return .standard
+    }()
+    private var pinStorageKey: String? {
+        selectedServerProfileID.map { "\(Self.legacyPinKey).\($0)" }
+    }
+
+    private func restorePins() {
+        guard !isReadOnlyViewer else { return }
+        pinnedThreadIDs = Set(pinStorageKey.flatMap { Self.pinDefaults.stringArray(forKey: $0) } ?? [])
+        pendingLegacyPins = Set(Self.pinDefaults.stringArray(forKey: Self.legacyPinKey) ?? [])
+    }
+
+    private func storePins(_ ids: Set<String>, key: String) {
+        if ids.isEmpty { Self.pinDefaults.removeObject(forKey: key) }
+        else { Self.pinDefaults.set(ids.sorted(), forKey: key) }
+    }
+
+    // Old pins have no host. Claim each one once, when a directory for the
+    // selected host first supplies that root. Other hosts may still be offline.
+    private func migrateLegacyPins() {
+        guard !pendingLegacyPins.isEmpty, let key = pinStorageKey, !projects.isEmpty else { return }
+        let roots = projects.lazy.flatMap(\.threads).filter { !$0.isSubagent }.map(\.id)
+        let matched = pendingLegacyPins.intersection(roots)
+        guard !matched.isEmpty else { return }
+        pinnedThreadIDs.formUnion(matched)
+        storePins(pinnedThreadIDs, key: key)
+        guard Set(Self.pinDefaults.stringArray(forKey: key) ?? []) == pinnedThreadIDs else { return }
+        pendingLegacyPins.subtract(matched)
+        storePins(pendingLegacyPins, key: Self.legacyPinKey)
+    }
+
     func isPinned(_ threadID: String) -> Bool {
         pinnedThreadIDs.contains(threadID)
     }
 
-    func togglePinned(_ threadID: String) {
+    func togglePinned(_ threadID: String, generation: Int) {
+        guard !isReadOnlyViewer, generation == connectionGeneration,
+              selectedServerProfileID != nil || Self.usingLocalFixtures,
+              projects.lazy.flatMap(\.threads).contains(where: { $0.id == threadID && !$0.isSubagent }) else { return }
         if pinnedThreadIDs.contains(threadID) {
             pinnedThreadIDs.remove(threadID)
         } else {
             pinnedThreadIDs.insert(threadID)
         }
-        UserDefaults.standard.set(Array(pinnedThreadIDs).sorted(), forKey: "cloudex.pinnedThreadIDs")
+        if let key = pinStorageKey { storePins(pinnedThreadIDs, key: key) }
     }
 
     private var codexModePayload: [String: Any] {
@@ -4994,9 +7158,30 @@ final class AppViewModel: ObservableObject {
     }
 
     private var respondingApprovals: Set<String> = []
+    // A response can be lost after the host has already acted. Reconcile with a read,
+    // never replay the decision or transfer it to a replacement request.
+    func recheckApproval(_ request: ApprovalRequest) async {
+        guard ownsRequest(for: request.threadId), pendingApprovals.contains(request),
+              approvalFailures[request.id] != nil else { return }
+        let generation = connectionGeneration
+        let revision = approvalEventRevision
+        do {
+            let result: ApprovalsResponse = try await routedGet("/api/approvals")
+            guard generation == connectionGeneration, revision == approvalEventRevision,
+                  pendingApprovals.contains(request) else { return }
+            approvalEventRevision += 1
+            pendingApprovals = result.data
+            if pendingApprovals.contains(request) { approvalFailures[request.id] = nil }
+        } catch {
+            guard generation == connectionGeneration, pendingApprovals.contains(request) else { return }
+            approvalFailures[request.id] = cloudexLocalized("核对失败。%@", error.localizedDescription)
+        }
+    }
+
     func respondToApproval(_ approval: ApprovalRequest, decision: ApprovalDecision, fromNotification: Bool = false) async {
         guard !isReadOnlyConversation, pendingApprovals.contains(approval),
-              fromNotification || ownsRequest(for: approval.threadId) else { return }
+              approvalFailures[approval.id] == nil,
+              fromNotification ? approval.allowsQuickResponse : ownsRequest(for: approval.threadId) else { return }
         guard approval.supports(decision) else {
             status = cloudexLocalized("当前审批不支持这个选项")
             return
@@ -5008,7 +7193,8 @@ final class AppViewModel: ObservableObject {
         do {
             var response = ["decision": decision.rawValue]
             response["requestKey"] = approval.requestKey
-            let _: ApprovalResponse = try await client.post(client.approvalPath(approval.id), json: response)
+            let result: DecisionResponse = try await client.post(client.approvalPath(approval.id), json: response)
+            guard result.ok else { throw APIClientError.invalidResponse }
             guard generation == connectionGeneration, pendingApprovals.contains(approval) else { return }
             approvalEventRevision += 1
             pendingApprovals.removeAll { $0 == approval }
@@ -5023,13 +7209,16 @@ final class AppViewModel: ObservableObject {
         } catch {
             guard generation == connectionGeneration, pendingApprovals.contains(approval) else { return }
             if let apiError = error as? APIClientError,
-               case let .server(status, _) = apiError,
-               status == 409 {
+               case .server(409, _) = apiError {
                 approvalEventRevision += 1
                 pendingApprovals.removeAll { $0 == approval }
+                status = cloudexLocalized("审批失败：%@", error.localizedDescription)
+                if ownsRequest(for: approval.threadId) { localError = status }
+                return
             }
-            status = cloudexLocalized("审批失败：%@", error.localizedDescription)
-            if ownsRequest(for: approval.threadId) { localError = status }
+            status = cloudexLocalized("尚未确认审批结果。%@", error.localizedDescription)
+            approvalFailures[approval.id] = status
+            CloudexAppDelegate.notifications.removeApproval(approval.id)
         }
     }
 
@@ -5043,42 +7232,185 @@ final class AppViewModel: ObservableObject {
         defaults.set(taskFailure, forKey: "cloudex.notifyTaskFailure")
     }
 
-    func respondToApproval(id: String, requestKey: String, decision: ApprovalDecision) async {
-        guard await loadProfilesIfNeeded(), activeServerProfile != nil else { return }
-        let generation = connectionGeneration
-        let revision = approvalEventRevision
-        if let approval = pendingApprovals.first(where: { $0.id == id && $0.requestKey == requestKey }) {
-            await respondToApproval(approval, decision: decision, fromNotification: true)
-            return
+    private func approvalDestination(for approval: ApprovalRequest, in projects: [CloudexProject]) -> (CloudexThread, String?)? {
+        guard let id = approval.threadId else { return nil }
+        for project in projects {
+            if let root = project.threads.first(where: { !$0.isSubagent && ($0.id == id || $0.descendant(withID: id) != nil) }) {
+                return (root, project.isNoProjectLike ? nil : project.cwd)
+            }
         }
-        if let response: ApprovalsResponse = try? await client.get("/api/approvals"),
-           generation == connectionGeneration, revision == approvalEventRevision,
-           let approval = response.data.first(where: { $0.id == id && $0.requestKey == requestKey }) {
-            pendingApprovals = response.data
-            await respondToApproval(approval, decision: decision, fromNotification: true)
+        return nil
+    }
+
+    private var activeEditors = Set<UUID>()
+    private var deferredNavigation: (route: ConversationRoute, generation: Int, threadID: String?)?
+
+    func beginEditing(_ id: UUID) { activeEditors.insert(id) }
+
+    func endEditing(_ id: UUID) {
+        activeEditors.remove(id)
+        resumeDeferredNavigation()
+    }
+
+    private func resumeDeferredNavigation() {
+        guard activeEditors.isEmpty, !isBusy, let request = deferredNavigation else { return }
+        deferredNavigation = nil
+        let generation = connectionGeneration
+        Task { [weak self] in
+            guard let self, self.connectionGeneration == generation,
+                  self.threadOpenGeneration == request.generation, self.selectedThreadID == request.threadID,
+                  self.resolvingTask == nil, self.threadNavigationRequest == nil else { return }
+            await self.openFromSystem(request.route)
         }
     }
 
+    private func deferIfEditing(_ route: ConversationRoute) -> Bool {
+        guard isBusy || !activeEditors.isEmpty else { return false }
+        deferredNavigation = (route, threadOpenGeneration, selectedThreadID)
+        return true
+    }
+
+    private func freshApproval(id: String, key: String) async -> ApprovalRequest? {
+        // A different request can be replayed by SSE during a cold start.
+        // Recheck the list once if the two snapshots disagree. Never retry a decision.
+        for _ in 0..<2 {
+            let revision = approvalEventRevision
+            guard let response: ApprovalsResponse = try? await routedGet("/api/approvals") else { return nil }
+            if revision == approvalEventRevision {
+                approvalEventRevision += 1
+                pendingApprovals = response.data
+                return response.data.first { $0.id == id && $0.requestKey == key }
+            }
+            guard let approval = response.data.first(where: { $0.id == id && $0.requestKey == key }) else { return nil }
+            if pendingApprovals.contains(approval) { return approval }
+        }
+        return nil
+    }
+
+    // Only an explicit authenticated notification action enters this path.
+    func handleApprovalDecision(id: String, key: String, profileID: String?, decision: ApprovalDecision) async {
+        guard !isReadOnlyViewer, await loadProfilesIfNeeded(), let profile = activeServerProfile,
+              profileID == nil || profileID == profile.id,
+              let approval = await freshApproval(id: id, key: key) else { return }
+        await respondToApproval(approval, decision: decision, fromNotification: true)
+    }
+
+    func openFromSystem(_ route: ConversationRoute) async {
+        guard !isReadOnlyViewer else { return }
+        let token = UUID()
+        resolvingTask = token
+        defer { if resolvingTask == token { resolvingTask = nil } }
+        let opening = threadOpenGeneration
+        guard !deferIfEditing(route), await loadProfilesIfNeeded(), let profile = activeServerProfile,
+              route.profileID == nil || route.profileID == profile.id,
+              resolvingTask == token, opening == threadOpenGeneration else { return }
+        let generation = connectionGeneration
+        var pendingReview: ApprovalRequest?
+        if case let .review(id, key, _) = route {
+            guard let approval = await freshApproval(id: id, key: key), resolvingTask == token else { return }
+            pendingReview = approval
+        }
+        let revision = projectEventRevision
+        // A cached row can outlive an archive or a change of account. Use a
+        // fresh directory, or the newer push that arrived while reading it.
+        guard let response: ProjectsResponse = try? await routedGet("/api/projects"),
+              generation == connectionGeneration, opening == threadOpenGeneration,
+              resolvingTask == token, !Task.isCancelled, !deferIfEditing(route) else { return }
+        if revision == projectEventRevision, !acceptDirectoryScope(response.directoryScope) { return }
+        let current = revision == projectEventRevision ? response.data : projects
+        let destination: (CloudexThread, String?)?
+        switch route {
+        case .review:
+            guard let pendingReview, pendingApprovals.contains(pendingReview) else { return }
+            destination = approvalDestination(for: pendingReview, in: current)
+        case .task(let target):
+            destination = target.resolve(on: selectedServerProfileID, in: current)
+        }
+        guard let (root, cwd) = destination else { return }
+        clearMessageJumpRequest()
+        threadNavigationRequest = ThreadNavigationRequest(threadID: root.id, showLatest: true)
+        if selectedThreadID != root.id || selectedAgentProvider != root.agentProvider {
+            await openThread(root, projectCWD: cwd)
+        } else {
+            await restoreLatestWindow()
+        }
+    }
+
+    // An upstream account can change while the phone is asleep. The random
+    // directory scope is identical on HTTP and SSE, including a reconnect.
+    private func acceptDirectoryScope(_ scope: UUID?) -> Bool {
+        if directoryScope == scope { return true }
+        if directoryScope == nil, projects.isEmpty, taskSyncTime == nil, selectedThreadID == nil {
+            directoryScope = scope
+            return true
+        }
+        // Retire callbacks, open pages and menus together. Preserve drafts,
+        // pins and unsent messages using the existing profile switch path.
+        let profile = activeServerProfile
+        // Reconnect to the endpoint that supplied this scope. Resetting to a
+        // slower primary could bounce between two different controllers.
+        let address = serverURL
+        selectProfile(profile)
+        if connectionCandidates.contains(address) { serverURL = address }
+        directoryScope = scope
+        if !isReadOnlyViewer, let profile {
+            conversationCache.saveProjects([], profileID: profile.id, scope: scope)
+            if started && isForeground { startSelectedProfileInBackground() }
+        }
+        return false
+    }
+
     private func applyProjects(_ value: [CloudexProject]) {
-        if projects == value { return }
-        projects = value
+        let firstSnapshot = taskSyncTime == nil
+        taskSyncTime = Date()
+        scheduleTaskSnapshot()
+        if projects != value {
+            if readStates.monitoring {
+                // A separate desktop process can finish a turn through local
+                // history alone. Ignore token-sized updates to running roots.
+                let active = Set(projects.lazy.flatMap(\.threads).filter(\.isActive).map(\.id))
+                if projects.reduce(0, { $0 + $1.threads.count }) != value.reduce(0, { $0 + $1.threads.count })
+                    || value.lazy.flatMap(\.threads).contains(where: { !$0.isActive && active.contains($0.id) }) {
+                    readStates.invalidate()
+                }
+            }
+            projects = value
+        } else if !firstSnapshot { return }
         if !isReadOnlyViewer {
-            updateCurrentTaskSnapshot()
-            conversationCache.saveProjects(value, profileID: selectedServerProfileID ?? "default")
+            conversationCache.saveProjects(value, profileID: selectedServerProfileID ?? "default", scope: directoryScope)
         }
         if !isCreatingNew, let selectedProjectCWD, !value.contains(where: { $0.cwd == selectedProjectCWD }) {
             self.selectedProjectCWD = nil
         }
     }
 
+    private func scheduleTaskSnapshot() {
+        guard taskSyncTime != nil, !taskSnapshotScheduled, !isReadOnlyViewer, !Self.usingLocalFixtures else { return }
+        taskSnapshotScheduled = true
+        Task { [weak self] in
+            guard let self else { return }
+            self.taskSnapshotScheduled = false
+            self.updateCurrentTaskSnapshot()
+        }
+    }
+
+    private var currentWork: CurrentWork {
+        CurrentWork(projects: projects, requests: waitingThreadIDs, selected: selectedThreadID)
+    }
+
     private func updateCurrentTaskSnapshot() {
-        let activeThreads = projects.flatMap(\.threads).filter(\.isActive)
-        let title = activeThreads.first(where: { $0.id == selectedThreadID })?.title
-            ?? activeThreads.first?.title ?? cloudexLocalized("无运行任务")
-        if let existing = CurrentTaskSnapshot.load(), existing.title == title,
-           existing.hostName == serverProfileTitle, existing.activeCount == activeThreads.count { return }
+        // An offline navigation changes the preferred task, never the clock.
+        guard let profile = activeServerProfile, let taskSyncTime else { return }
+        let work = currentWork
+        let target = TaskDestination(profileID: profile.id, thread: work.preferred)
+        let url = target.flatMap { widgetLinks.url(for: $0) }
+        let title = String((work.preferred?.title ?? "").prefix(160))
+        if let existing = CurrentTaskSnapshot.load(), existing.title == title, existing.openURL == url,
+           existing.hostName == serverProfileTitle, existing.activeCount == work.running,
+           existing.waitingCount == work.waiting, abs(existing.updatedAt.timeIntervalSince(taskSyncTime)) < 900 { return }
         let snapshot = CurrentTaskSnapshot(hostName: serverProfileTitle, title: title,
-                                           activeCount: activeThreads.count, updatedAt: Date())
+                                           activeCount: work.running, updatedAt: taskSyncTime,
+                                           waitingCount: work.waiting, openURL: url)
         if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults(suiteName: CloudexShared.groupID)?.set(data, forKey: "currentTask")
             WidgetCenter.shared.reloadTimelines(ofKind: "CloudexCurrentTask")
@@ -5102,11 +7434,12 @@ final class AppViewModel: ObservableObject {
         guard isForeground else { return }
         do {
             let generation = connectionGeneration
-            let url = try client.makeURL(path: "/api/events", queryItems: [URLQueryItem(name: "view", value: "mobile")])
+            let request = try client.eventStreamRequest("/api/events", queryItems: [URLQueryItem(name: "view", value: "mobile")])
             globalSSE.onOpen = { [weak self] in
                 Task { @MainActor in
                     guard self?.connectionGeneration == generation else { return }
                     self?.status = cloudexLocalized("已连接 · 实时同步")
+                    self?.readStates.invalidate(reset: true)
                     if self?.isReadOnlyViewer != true { await self?.loadMessageQueue() }
                 }
             }
@@ -5119,10 +7452,11 @@ final class AppViewModel: ObservableObject {
             globalSSE.onDisconnect = { [weak self] message in
                 Task { @MainActor in
                     guard self?.connectionGeneration == generation else { return }
+                    self?.readStates.invalidate(reset: true)
                     self?.status = message.contains("401") ? cloudexLocalized("实时总线认证失败：请确认 Token") : cloudexLocalized("实时总线断开：%@", message)
                 }
             }
-            globalSSE.start(url: url, token: authToken)
+            globalSSE.start(request)
         } catch {
             status = cloudexLocalized("实时总线启动失败：%@", error.localizedDescription)
         }
@@ -5142,7 +7476,7 @@ final class AppViewModel: ObservableObject {
             let generation = connectionGeneration
             let openGeneration = threadOpenGeneration
             let lease = ThreadStreamLease(threadID: threadID)
-            let url = try lease.url(using: client)
+            let request = try lease.request(using: client)
             threadLease = lease
             threadSSE.onEvent = { [weak self] event in
                 MainActor.assumeIsolated {
@@ -5153,6 +7487,7 @@ final class AppViewModel: ObservableObject {
             threadSSE.onOpen = { [weak self] in
                 MainActor.assumeIsolated {
                     guard self?.connectionGeneration == generation, self?.threadOpenGeneration == openGeneration else { return }
+                    self?.syncDiagnostics.objectWillChange.send()
                     self?.threadStreamReplaying = true
                     self?.threadReplayIsIncremental = self?.threadSSE.lastEventID != nil
                     if self?.threadReplayIsIncremental != true { self?.replayedMessageText = [:] }
@@ -5167,15 +7502,30 @@ final class AppViewModel: ObservableObject {
                     self?.status = message.contains("401") ? cloudexLocalized("实时订阅认证失败：请确认 Token") : cloudexLocalized("实时连接断开：%@", message)
                 }
             }
-            threadSSE.start(url: url, token: authToken)
+            threadSSE.start(request)
         } catch {
             status = cloudexLocalized("实时订阅启动失败：%@", error.localizedDescription)
         }
     }
 
     private func handleGlobalEvent(_ event: SSEEvent) {
+        if event.name == "ready" {
+            struct Session: Decodable { var directoryScope: UUID? }
+            guard let session = try? JSONDecoder().decode(Session.self, from: event.data) else { return }
+            let first = directoryScope == nil && session.directoryScope != nil
+            if acceptDirectoryScope(session.directoryScope), first, !isReadOnlyViewer {
+                Task { [weak self] in await self?.restoreProjectsIfNeeded() }
+            }
+            return
+        }
+        if event.name == "readStates/changed" {
+            let value = try? JSONSerialization.jsonObject(with: event.data) as? [String: Bool]
+            let reset = value?["reset"] == true
+            if reset { projectEventRevision += 1 }
+            readStates.invalidate(reset: reset)
+            return
+        }
         if isReadOnlyViewer && (event.name.hasPrefix("approval/") || event.name.hasPrefix("input/") || event.name == "queue/changed") { return }
-        if event.name.hasPrefix("approval/") { approvalEventRevision += 1 }
         if event.name.hasPrefix("input/") { inputEventRevision += 1 }
         if event.name == "queue/changed",
            let object = (try? JSONSerialization.jsonObject(with: event.data)) as? [String: Any],
@@ -5186,9 +7536,14 @@ final class AppViewModel: ObservableObject {
         }
         if event.name == "input/requested",
            let input = try? JSONDecoder().decode(InputRequest.self, from: event.data) {
-            pendingInputs.removeAll { $0.id == input.id }
-            pendingInputs.append(input)
-            if ownsRequest(for: input.threadId), presentedInput == nil || presentedInput?.id == input.id { presentedInput = input }
+            // A replay must not reopen a question the user set aside. A replacement
+            // may belong to another thread even when it has the same RPC id.
+            guard !pendingInputs.contains(input) else { return }
+            pendingInputs = pendingInputs.filter { $0.id != input.id } + [input]
+            if presentedInput?.id == input.id { presentedInput = nil }
+            if input.blocksTask && presentedInput == nil && ownsRequest(for: input.threadId) {
+                presentedInput = input
+            }
             return
         }
         if event.name == "input/resolved",
@@ -5201,12 +7556,17 @@ final class AppViewModel: ObservableObject {
         }
         if event.name == "approval/requested",
            let approval = try? JSONDecoder().decode(ApprovalRequest.self, from: event.data) {
-            pendingApprovals.removeAll { $0.id == approval.id }
-            pendingApprovals.append(approval)
+            // Reconnect replays pending requests. Do not turn a lost receipt into a second decision.
+            if pendingApprovals.contains(approval) {
+                if approvalFailures[approval.id] != nil { return }
+            } else {
+                approvalEventRevision += 1
+                pendingApprovals = pendingApprovals.filter { $0.id != approval.id } + [approval]
+            }
             guard !isReadOnlyViewer else { return }
             // Auto-review is performed by Codex. A request reaching the
             // phone still needs a human decision, even after a mode change.
-            CloudexAppDelegate.notifications.scheduleApproval(approval)
+            CloudexAppDelegate.notifications.scheduleApproval(approval, profileID: selectedServerProfileID)
             status = cloudexLocalized("Codex 正在等待审批")
             return
         }
@@ -5214,6 +7574,7 @@ final class AppViewModel: ObservableObject {
            let resolved = try? JSONDecoder().decode(ApprovalResolvedEvent.self, from: event.data) {
             if let key = resolved.requestKey ?? resolved.approval?.requestKey,
                pendingApprovals.contains(where: { $0.id == resolved.id && $0.requestKey != key }) { return }
+            approvalEventRevision += 1
             let approval = resolved.approval ?? pendingApprovals.first { $0.id == resolved.id }
             let threadID = resolved.threadId ?? approval?.threadId
             if let rawDecision = resolved.decision,
@@ -5235,22 +7596,29 @@ final class AppViewModel: ObservableObject {
         }
         if event.name == "threads/changed",
            let snapshot = try? JSONDecoder().decode(ProjectSnapshot.self, from: event.data) {
+            guard acceptDirectoryScope(snapshot.directoryScope) else { return }
             if snapshot.reason != "replay" { projectEventRevision += 1 }
             applyProjects(snapshot.projects)
-            if let selectedThreadID, selectedThreadNeedsRefresh { reloadAfterEvent(selectedThreadID) }
+            if let selectedThreadID, selectedThreadNeedsRefresh { reloadAfterEvent(selectedThreadID, notice: .directory) }
         }
     }
 
+    private var respondingInputs: Set<String> = []
+
     func respondToInput(_ input: InputRequest, response: [String: Any]) async throws {
         guard ownsRequest(for: input.threadId), pendingInputs.contains(input) else { throw CancellationError() }
+        guard input.canRespond, let key = input.requestKey else { throw APIClientError.invalidResponse }
+        guard respondingInputs.insert(key).inserted else { throw CancellationError() }
+        defer { respondingInputs.remove(key) }
         let generation = connectionGeneration
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/")
         let encoded = input.id.addingPercentEncoding(withAllowedCharacters: allowed) ?? input.id
         var payload = response
-        payload["requestKey"] = input.requestKey
-        let _: EmptyResponse = try await client.post("/api/inputs/\(encoded)/respond", json: payload)
-        guard generation == connectionGeneration else { return }
+        payload["requestKey"] = key
+        let result: DecisionResponse = try await client.post("/api/inputs/\(encoded)/respond", json: payload)
+        guard result.ok else { throw APIClientError.invalidResponse }
+        guard generation == connectionGeneration, pendingInputs.contains(input) else { return }
         inputEventRevision += 1
         pendingInputs.removeAll { $0 == input }
         if presentedInput == input { presentedInput = nil }
@@ -5260,8 +7628,9 @@ final class AppViewModel: ObservableObject {
         guard let threadID = approval.threadId, !threadID.isEmpty else { return }
         let turnID = approval.turnId ?? activeTurnNotificationKeys[threadID]
         if approval.threadId == selectedThreadID, let turnID {
-            let id = "approval-\(approval.id)-\(decision.rawValue)"
-            let existingIndex = liveMessages.firstIndex { $0.id == id }
+            let id = approval.receiptId ?? "approval-\(approval.id)-\(decision.rawValue)"
+            guard !wasRemoved(id, in: turnID) else { return }
+            let existingIndex = liveIndex(id, turnID: turnID)
             let createdAt = existingIndex.flatMap { liveMessages[$0].createdAt } ?? nextLiveCreatedAt()
             let message = ChatMessage(
                 id: id,
@@ -5270,9 +7639,9 @@ final class AppViewModel: ObservableObject {
                 executionStatus: [.decline, .cancel].contains(decision) ? "declined" : "completed",
                 executionKind: "approval",
                 createdAt: createdAt,
-                threadID: approval.threadId
+                threadID: approval.threadId,
+                sourceTurnID: turnID
             )
-            liveMessageTurnIDs[id] = turnID
             systemMessages.removeAll { $0.id == id }
             if let existingIndex {
                 liveMessages[existingIndex] = message
@@ -5283,6 +7652,7 @@ final class AppViewModel: ObservableObject {
         }
         appendApprovalSystemMessage(
             approvalID: approval.id,
+            receiptID: approval.receiptId,
             threadID: approval.threadId,
             decision: decision,
             requestedAt: approval.requestedAt,
@@ -5292,19 +7662,20 @@ final class AppViewModel: ObservableObject {
 
     private func appendApprovalSystemMessage(
         approvalID: String,
+        receiptID: String? = nil,
         threadID: String?,
         decision: ApprovalDecision,
         requestedAt: Double?,
         text: String? = nil
     ) {
         guard let threadID, !threadID.isEmpty else { return }
-        let id = "approval-\(approvalID)-\(decision.rawValue)"
+        let id = receiptID ?? "approval-\(approvalID)-\(decision.rawValue)"
         systemMessages.removeAll { $0.id == id }
         systemMessages.append(ChatMessage(
             id: id,
             role: .execution,
             text: text ?? decision.systemTitle,
-            executionStatus: "completed",
+            executionStatus: [.decline, .cancel].contains(decision) ? "declined" : "completed",
             executionKind: "approval",
             createdAt: normalizedTimestamp(requestedAt) ?? Date().timeIntervalSince1970,
             threadID: threadID
@@ -5321,11 +7692,11 @@ final class AppViewModel: ObservableObject {
             let port = context.port.map { ":\($0)" } ?? ""
             details.append(cloudexLocalized("网络：%@", scheme + host + port))
         }
-        if let permissionSummary = approval.permissionSummary, !permissionSummary.isEmpty {
+        if let permissionSummary = approval.displayedPermissions, !permissionSummary.isEmpty {
             details.append(cloudexLocalized("权限：%@", permissionSummary))
         }
-        if let command = approval.command, !command.isEmpty {
-            details.append(cloudexLocalized("命令：%@", command))
+        if let command = approval.redactedCommand ?? approval.command, !command.isEmpty {
+            details.append(cloudexLocalized(approval.isTerminalInput ? "终端输入：%@" : "命令：%@", command))
         }
         if let path = approval.grantRoot ?? approval.cwd, !path.isEmpty {
             details.append(cloudexLocalized("路径：%@", path))
@@ -5359,8 +7730,9 @@ final class AppViewModel: ObservableObject {
             }
             threadStreamReplaying = false
             threadReplayIsIncremental = false
-            if let detail { removePersistedLiveMessages(from: detail) }
+            if let latestDetail { removePersistedLiveMessages(from: latestDetail) }
             rebuildRenderedMessages()
+            if supportsThreadGoal { threadGoalEvents.send(.refresh) }
             if replayNeedsRefresh || replay?["resetRequired"] as? Bool == true { reloadAfterEvent(expectedThreadID) }
             return
         }
@@ -5385,17 +7757,43 @@ final class AppViewModel: ObservableObject {
               let method = object["method"] as? String else { return }
         let params = object["params"] as? [String: Any] ?? [:]
         guard (params["threadId"] as? String ?? expectedThreadID) == expectedThreadID else { return }
+        let incomingItem = params["item"] as? [String: Any]
         let incomingTurn = params["turnId"] as? String ?? (params["turn"] as? [String: Any])?["id"] as? String
+            ?? incomingItem?["turnId"] as? String
         let terminal = ["turn/completed", "turn/failed", "turn/interrupted", "turn/cancelled", "turn/canceled"].contains(method)
-        if threadStreamReplaying && (terminal || method == "turn/started" || method == "thread/reverted") {
+        if threadStreamReplaying && (terminal || method == "turn/started") {
             replayNeedsRefresh = true
             return
         }
         if terminal, let incomingTurn, let current = currentTurnID, incomingTurn != current { return }
-        if let incomingTurn, incomingTurn == lastTerminalTurnID,
-           terminal || method == "turn/started" || method.hasSuffix("/delta") { return }
-        if let id = params["itemId"] as? String ?? (params["item"] as? [String: Any])?["id"] as? String,
-           removedItemIDs.contains(id) { return }
+        // Delayed final items and corrections still belong in the transcript.
+        // A delayed start or partial update must not resurrect their turn.
+        if let incomingTurn, finishedTurnIDs.contains(incomingTurn),
+           terminal || method == "turn/started" || method == "item/started" || method.hasSuffix("/delta") ||
+           method == "item/reasoning/summaryTextDelta" || method == "item/mcpToolCall/progress" { return }
+        if method == "item/removed" {
+            // The server sends a synthetic image notice for legacy clients,
+            // followed by the source removal. Only the latter can hide text.
+            if params["itemType"] as? String != "imageArtifact", let id = params["itemId"] as? String {
+                removeHiddenItem(id, from: expectedThreadID, turnID: incomingTurn)
+            }
+            return
+        }
+        if let id = params["itemId"] as? String, wasRemoved(id, in: incomingTurn) { return }
+        if let id = incomingItem?["id"] as? String,
+           wasRemoved(id, in: incomingTurn, imageArtifact: incomingItem?["type"] as? String == "imageArtifact") { return }
+        if method == "thread/goal/updated" || method == "thread/goal/cleared" {
+            guard !threadStreamReplaying, goalThreadID == expectedThreadID,
+                  params["threadId"] as? String == expectedThreadID else { return }
+            if method == "thread/goal/cleared" {
+                threadGoalEvents.send(.changed(nil))
+            } else if let raw = params["goal"] as? [String: Any],
+                      let data = try? JSONSerialization.data(withJSONObject: raw),
+                      let goal = try? JSONDecoder().decode(ThreadGoal.self, from: data), goal.valid(for: expectedThreadID) {
+                threadGoalEvents.send(.changed(goal))
+            }
+            return
+        }
         if method == "thread/tokenUsage/updated" {
             if let currentTurnID, let incomingTurn, currentTurnID != incomingTurn { return }
             if !threadStreamReplaying, let usage = params["tokenUsage"] as? [String: Any],
@@ -5405,10 +7803,6 @@ final class AppViewModel: ObservableObject {
             }
             return
         }
-        if method == "item/removed", let id = params["itemId"] as? String {
-            removeHiddenItem(id, from: expectedThreadID)
-            return
-        }
         if method == "item/mcpToolCall/progress" || method == "item/reasoning/summaryTextDelta" {
             guard let id = params["itemId"] as? String, !threadStreamReplaying else { return }
             let thinking = method == "item/reasoning/summaryTextDelta"
@@ -5416,10 +7810,11 @@ final class AppViewModel: ObservableObject {
             var text: String
             if thinking {
                 let part = params["summaryIndex"] as? Int ?? 0
-                let previous = liveMessages.last { $0.id == id }?.text ?? ""
-                let split = !previous.isEmpty && (summaryPartIndices[id] ?? 0) != part
+                let key = TurnItemKey(turnID: incomingTurn, id: id)
+                let previous = liveIndex(id, turnID: incomingTurn).map { liveMessages[$0].text } ?? ""
+                let split = !previous.isEmpty && (summaryPartIndices[key] ?? 0) != part
                 text = previous + (split ? "\n\n" : "") + update
-                summaryPartIndices[id] = part
+                summaryPartIndices[key] = part
             } else {
                 text = String(update.prefix(600))
             }
@@ -5429,7 +7824,8 @@ final class AppViewModel: ObservableObject {
         }
         if method == "thread/reverted" {
             invalidateHistory(of: expectedThreadID)
-            clearLiveMessages()
+            if pendingOutgoing?.executionStatus == "sent" { pendingOutgoing = nil }
+            clearLiveMessages(keepingRemovals: true)
             liveRunning = false
             expandedProcessIDs = []
             pendingMessageJump = nil
@@ -5437,8 +7833,8 @@ final class AppViewModel: ObservableObject {
             searchReturnDetail = nil
             if let thread = selectedThread { detail = ThreadDetail(thread: thread, turns: []) }
             conversationLoadState = .loading
-            messageIndex = []
-            reloadAfterEvent(expectedThreadID)
+            if threadStreamReplaying { replayNeedsRefresh = true }
+            else { reloadAfterEvent(expectedThreadID) }
             return
         }
         if ["thread/status/changed", "thread/metadata/updated", "thread/name/updated", "thread/archived",
@@ -5448,10 +7844,6 @@ final class AppViewModel: ObservableObject {
             return
         }
         if !threadStreamReplaying { threadEventRevision += 1 }
-        if terminal {
-            lastTerminalTurnID = incomingTurn ?? currentTurnID
-            activeTurnNotificationKeys.removeValue(forKey: expectedThreadID)
-        }
 
         if ["item/started", "item/completed", "item/updated"].contains(method),
            let item = params["item"] as? [String: Any], let raw = item["attachments"],
@@ -5459,9 +7851,20 @@ final class AppViewModel: ObservableObject {
            let attachments = try? JSONDecoder().decode([MessageAttachment].self, from: data), !attachments.isEmpty {
             let turnID = liveTurnID(from: params, item: item, threadID: expectedThreadID)
             let id = item["id"] as? String ?? "\(turnID ?? expectedThreadID)-images"
-            let message = ChatMessage(id: id, role: .assistant, text: "", sourceTurnID: turnID, attachments: attachments)
-            liveMessageTurnIDs[id] = turnID
-            if let index = liveMessages.firstIndex(where: { $0.id == id }) { liveMessages[index] = message }
+            let artifact = item["type"] as? String == "imageArtifact"
+            guard !wasRemoved(id, in: incomingTurn, imageArtifact: artifact) else { return }
+            // A tool starts as X and publishes its result as X-images. Finish
+            // the corresponding row even if the final event only carries media.
+            if method == "item/completed", artifact, id.hasSuffix("-images") {
+                let source = String(id.dropLast("-images".count))
+                if let index = liveIndex(source, turnID: turnID), liveMessages[index].role == .execution,
+                   liveMessages[index].executionState == .running {
+                    liveMessages[index].executionStatus = item["status"] as? String ?? "completed"
+                }
+            }
+            let message = ChatMessage(id: id, role: .assistant, text: "", sourceTurnID: turnID,
+                                      attachments: attachments, isImageArtifact: artifact)
+            if let index = liveIndex(id, turnID: turnID) { liveMessages[index] = message }
             else { liveMessages.append(message) }
             if threadStreamReplaying { replayNeedsRefresh = true } else { reloadAfterEvent(expectedThreadID) }
             return
@@ -5501,12 +7904,9 @@ final class AppViewModel: ObservableObject {
         } else if method == "item/agentMessage/delta" || method == "item/plan/delta" {
             if !threadStreamReplaying && !liveRunning { liveRunning = true }
             guard let itemID = params["itemId"] as? String else { return }
-            appendLiveDelta(
-                id: itemID,
-                turnID: liveTurnID(from: params, threadID: expectedThreadID),
-                delta: params["delta"] as? String ?? ""
-            )
-            if method == "item/plan/delta", let index = liveMessages.firstIndex(where: { $0.id == itemID }) {
+            let turnID = liveTurnID(from: params, threadID: expectedThreadID)
+            appendLiveDelta(id: itemID, turnID: turnID, delta: params["delta"] as? String ?? "")
+            if method == "item/plan/delta", let index = liveIndex(itemID, turnID: turnID) {
                 liveMessages[index].phase = "final_answer"
             }
         } else if method == "item/completed" || method == "item/updated" {
@@ -5534,70 +7934,54 @@ final class AppViewModel: ObservableObject {
             }
         } else if method.lowercased().contains("compact") || method.lowercased().contains("compress") {
             recordLiveCompaction(turnID: liveTurnID(from: params, threadID: expectedThreadID))
-        } else if ["turn/failed", "turn/interrupted", "turn/cancelled", "turn/canceled"].contains(method) {
-            liveRunning = false
-            if let errorText = notificationErrorText(params) {
-                localError = errorText
-                status = cloudexLocalized("任务失败：%@", errorText)
-                notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false, detail: errorText)
-            } else {
-                notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false)
-            }
-            reloadAfterEvent(expectedThreadID, waitForTerminalSnapshot: true)
-        } else if method == "turn/completed" {
+        } else if terminal {
+            let turnID = incomingTurn ?? currentTurnID
+            if let turnID { finishedTurnIDs.insert(turnID) }
+            activeTurnNotificationKeys.removeValue(forKey: expectedThreadID)
             liveRunning = false
             let turn = params["turn"] as? [String: Any]
-            let turnStatus = turn?["status"] as? String
+            let result = method == "turn/completed" ? turn?["status"] as? String : String(method.dropFirst("turn/".count))
             if let errorText = notificationErrorText(params) {
                 localError = errorText
                 status = cloudexLocalized("任务失败：%@", errorText)
                 notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false, detail: errorText)
-            } else if turnStatus == "failed" || turnStatus == "interrupted" {
-                let detail = turnStatus == "interrupted" ? cloudexLocalized("任务已中断") : cloudexLocalized("任务失败")
-                localError = detail
-                status = detail
-                notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false, detail: detail)
+            } else if let title = CloudexTurn.failureDescription(for: result) {
+                localError = result == "failed" ? title : nil
+                status = title
+                notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: false, detail: title)
             } else {
                 localError = nil
                 notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: true)
             }
-            reloadAfterEvent(expectedThreadID, waitForTerminalSnapshot: true)
+            reloadAfterTerminalEvent(expectedThreadID, turnID: turnID)
         }
     }
 
     private func invalidateHistory(of threadID: String) {
         historyGeneration += 1
-        olderTurnsLoadGeneration += 1
-        isLoadingOlderTurns = false
+        searchHistoryChanged.send(threadID)
         initialCacheLoadGeneration = nil
         cancelDetailRead()
         lastCachedConversation = nil
         conversationCache.invalidateThread(threadID: threadID, profileID: selectedServerProfileID ?? "default")
     }
 
-    private func removeHiddenItem(_ id: String, from threadID: String) {
+    private func removeHiddenItem(_ id: String, from threadID: String, turnID: String? = nil) {
+        guard removedTurnsByItem[id]?.contains(nil) != true,
+              removedTurnsByItem[id, default: []].insert(turnID).inserted else { return }
         invalidateHistory(of: threadID)
-        removedItemIDs.insert(id)
-        suppressedCompactionMessageIDs.insert(id)
-        replayedMessageText.removeValue(forKey: id)
-        summaryPartIndices.removeValue(forKey: id)
-        liveMessageTurnIDs.removeValue(forKey: id)
-        liveMessages.removeAll { $0.id == id }
-        func strip(_ turns: inout [CloudexTurn]) {
-            for index in turns.indices where turns[index].items?.contains(where: { $0.id == id }) == true {
-                turns[index].items?.removeAll { $0.id == id }
-            }
+        replayedMessageText = replayedMessageText.filter { !wasRemoved($0.key.id, in: $0.key.turnID) }
+        summaryPartIndices = summaryPartIndices.filter { !wasRemoved($0.key.id, in: $0.key.turnID) }
+        liveMessages.removeAll { message in
+            wasRemoved(message.id, in: message.sourceTurnID, imageArtifact: message.isLiveArtifact)
         }
-        strip(&cachedOlderTurns)
-        if var current = detail {
-            strip(&current.turns)
-            detail = current
+        if let jump = pendingMessageJump, jump.threadID == threadID, let messageID = jump.messageID,
+           wasRemoved(messageID, in: jump.turnID) {
+            pendingMessageJump = nil
         }
-        if var latest = searchReturnDetail {
-            strip(&latest.turns)
-            searchReturnDetail = latest
-        }
-        messageIndex.removeAll { $0.id == id }
+        for index in cachedOlderTurns.indices { stripRemovedItems(&cachedOlderTurns[index]) }
+        if let current = detail { detail = filteringRemovedItems(current) }
+        if let latest = searchReturnDetail { searchReturnDetail = filteringRemovedItems(latest) }
         checkpointConversation()
         if threadStreamReplaying { replayNeedsRefresh = true } else { reloadAfterEvent(threadID) }
     }
@@ -5626,64 +8010,82 @@ final class AppViewModel: ObservableObject {
             ?? activeTurnNotificationKeys[threadID]
             ?? "thread-\(threadID)"
         guard sentTaskResultNotificationKeys.insert("\(threadID):\(key)").inserted else { return }
+        guard let root = selectedThreadSnapshot ?? selectedThread, root.id == threadID,
+              let target = TaskDestination(profileID: selectedServerProfileID, thread: root) else { return }
         CloudexAppDelegate.notifications.scheduleTaskResult(
-            threadID: threadID,
-            title: selectedThread?.title ?? cloudexLocalized("当前对话"),
+            destination: target,
+            title: root.title,
             success: success,
             detail: detail
         )
     }
 
-    private func reloadAfterEvent(_ threadID: String, waitForTerminalSnapshot: Bool = false) {
-        if waitForTerminalSnapshot { checkpointConversation() } else { scheduleCacheCheckpoint() }
-        terminalReloadPending = terminalReloadPending || waitForTerminalSnapshot
-        guard eventReloadTask == nil else {
-            if detailRequestInFlight != nil { detailRefreshPending = true }
+    private func reloadAfterEvent(_ threadID: String, notice: HistoryNotice = .history) {
+        scheduleCacheCheckpoint()
+        // A directory snapshot can be checked against the completed GET. A
+        // history hint carries no revision and always needs a fresh request.
+        if pendingHistoryNotice == nil || notice == .history { pendingHistoryNotice = notice }
+        scheduleHistoryRead(threadID)
+    }
+
+    private func scheduleHistoryRead(_ threadID: String) {
+        guard let notice = pendingHistoryNotice, detailRequestInFlight == nil, eventReloadTask == nil else { return }
+        if notice == .directory && !selectedThreadNeedsRefresh {
+            pendingHistoryNotice = nil
             return
         }
         let openGeneration = threadOpenGeneration
         let connection = connectionGeneration
+        let now = ContinuousClock.now
+        // Coalesce near-simultaneous notices, then limit sustained bursts to ten reads per second.
+        let batch = max(Duration.milliseconds(2), now.duration(to: nextEventRead ?? now))
         eventReloadTask = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            let terminal = self.terminalReloadPending
-            let terminalTurnID = self.lastTerminalTurnID
-            self.terminalReloadPending = false
-            defer {
-                if !Task.isCancelled, self.threadOpenGeneration == openGeneration, self.connectionGeneration == connection {
-                    self.eventReloadTask = nil
-                    if self.terminalReloadPending { self.reloadAfterEvent(threadID, waitForTerminalSnapshot: true) }
-                }
-            }
-            // Merge the project and thread streams, with a short first read and
-            // bounded follow-ups during a burst of external writes.
-            let now = ContinuousClock.now
-            let batch = max(Duration.milliseconds(20), now.duration(to: self.nextEventRead ?? now))
-            let delays: [Duration] = terminal
-                ? [.milliseconds(100), .milliseconds(500), .seconds(1), .seconds(2)]
-                : [batch]
+            try? await Task.sleep(for: batch)
+            guard let self, !Task.isCancelled, self.selectedThreadID == threadID,
+                  self.threadOpenGeneration == openGeneration, self.connectionGeneration == connection else { return }
+            self.eventReloadTask = nil
+            guard self.pendingHistoryNotice != nil, self.detailRequestInFlight == nil else { return }
+            self.nextEventRead = ContinuousClock.now.advanced(by: .milliseconds(100))
+            await self.loadThread(threadID, force: true)
+        }
+    }
+
+    // Terminal persistence can lag by seconds. Its backoff must never hold
+    // the regular event stream or swallow a write from the following turn.
+    private func reloadAfterTerminalEvent(_ threadID: String, turnID terminalTurnID: String?) {
+        checkpointConversation()
+        terminalReloadTask?.cancel()
+        let openGeneration = threadOpenGeneration
+        let connection = connectionGeneration
+        let previousRead = detailLoadGeneration
+        terminalReloadTask = Task { [weak self] in
+            guard let self else { return }
+            let delays: [Duration] = [.milliseconds(100), .milliseconds(500), .seconds(1), .seconds(2)]
             for delay in delays {
                 try? await Task.sleep(for: delay)
                 guard !Task.isCancelled, self.selectedThreadID == threadID,
                       self.threadOpenGeneration == openGeneration, self.connectionGeneration == connection else { return }
-                if terminal, let running = self.currentTurnID, running != terminalTurnID { return }
-                self.nextEventRead = ContinuousClock.now.advanced(by: .milliseconds(100))
-                await self.loadThread(threadID, force: true)
-                if !terminal || self.hasTerminalSnapshot(for: threadID, turnID: terminalTurnID) {
-                    break
+                if let running = self.currentTurnID, running != terminalTurnID { return }
+                if self.detailLoadGeneration != previousRead {
+                    if self.hasTerminalSnapshot(for: threadID, turnID: terminalTurnID) { break }
+                    // Let a read started after completion finish before queuing another.
+                    if self.detailRequestInFlight != nil && delay != delays.last { continue }
                 }
+                await self.loadThread(threadID, force: true)
+                if self.hasTerminalSnapshot(for: threadID, turnID: terminalTurnID) { break }
             }
-            if terminal { await self.refresh() }
+            if !Task.isCancelled { await self.refresh() }
         }
     }
 
     private func hasTerminalSnapshot(for threadID: String, turnID: String?) -> Bool {
         guard selectedThreadID == threadID,
               !liveRunning,
-              selectedThread?.isActive != true,
-              let lastTurn = detail?.turns.last,
+              latestDetail?.thread.isActive != true,
+              let lastTurn = latestDetail?.turns.last,
               lastTurn.status != nil else { return false }
         return (turnID == nil || lastTurn.id == turnID) && !isTurnInProgress(lastTurn)
-            && !liveMessages.contains { $0.role == .assistant && $0.phase != "commentary" && liveMessageTurnIDs[$0.id] == lastTurn.id }
+            && !liveMessages.contains { $0.role == .assistant && $0.phase != "commentary" && $0.sourceTurnID == lastTurn.id }
     }
 
     private func startPolling(threadID: String) {

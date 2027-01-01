@@ -6,142 +6,75 @@ struct RemoteFilePickerView: View {
     let initialPath: String
     let onSelect: (RemoteFileEntry) -> Void
 
-    @State private var currentPath: String
-    @State private var history: [String] = []
-    @State private var entries: [RemoteFileEntry] = []
-    @State private var isLoading = false
-    @State private var errorText: String?
-
-    init(isPresented: Binding<Bool>, initialPath: String, onSelect: @escaping (RemoteFileEntry) -> Void) {
-        _isPresented = isPresented
-        self.initialPath = initialPath
-        self.onSelect = onSelect
-        _currentPath = State(initialValue: initialPath)
-    }
-
     var body: some View {
         NavigationStack {
-            GeometryReader { geometry in
-                Group {
-                    if isLoading && entries.isEmpty {
-                        ProgressView("读取电脑文件…")
-                    } else if let errorText, entries.isEmpty {
-                        ContentUnavailableView("无法读取目录", systemImage: "exclamationmark.triangle", description: Text(errorText))
-                    } else {
-                        List(entries) { entry in
-                            Button {
-                                open(entry)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: iconName(for: entry))
-                                        .foregroundStyle(entry.isDirectory ? CloudexTheme.accent : .secondary)
-                                        .frame(width: 36, height: 36)
-                                        .background(CloudexTheme.accent.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(entry.name)
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(2)
-                                        if !entry.isDirectory, let size = entry.size {
-                                            Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer(minLength: 8)
-                                    Image(systemName: entry.isDirectory ? "chevron.right" : "paperclip")
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .listStyle(.insetGrouped)
-                        .scrollContentBackground(.hidden)
-                        .background(CloudexTheme.canvas)
-                        .refreshable { await load() }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !initialPath.isEmpty {
-                        Color.clear
-                            .frame(height: max(0, 78 - geometry.safeAreaInsets.bottom))
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if !initialPath.isEmpty {
-                        WorkspacePathBar(
-                            rootPath: initialPath,
-                            currentPath: currentPath,
-                            canGoBack: !history.isEmpty,
-                            onBack: {
-                                if let previous = history.popLast() { currentPath = previous }
-                            },
-                            onSelectPath: jump(to:)
-                        )
-                        .padding(.horizontal, 30)
-                        .padding(.bottom, 30)
-                        .offset(y: geometry.safeAreaInsets.bottom)
-                    }
+            Group {
+                if !initialPath.isEmpty {
+                    files(in: initialPath)
+                } else {
+                    projectSources
                 }
             }
             .navigationTitle("选择电脑文件")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { isPresented = false }
                 }
             }
-            .task(id: currentPath) { await load() }
+        }
+        .id(viewModel.client.cacheScope)
+    }
+
+    @ViewBuilder
+    private var projectSources: some View {
+        let projects = viewModel.agentProjects.filter { !$0.isNoProjectLike }
+        if projects.isEmpty {
+            ContentUnavailableView("没有项目", systemImage: "folder.badge.questionmark",
+                                   description: Text("请先选择一个项目或打开带工作目录的对话。"))
+        } else {
+            List {
+                Section {
+                    ForEach(projects) { project in
+                        NavigationLink {
+                            files(in: project.cwd)
+                                .navigationTitle(project.displayName)
+                                .navigationBarTitleDisplayMode(.inline)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "folder")
+                                    .foregroundStyle(CloudexTheme.accent)
+                                    .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
+                                    .background(CloudexTheme.selectedFill, in: RoundedRectangle(cornerRadius: 10))
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(project.displayName).font(.body.weight(.semibold))
+                                    Text(project.cwd)
+                                        .font(.footnote)
+                                        .foregroundStyle(CloudexTheme.secondary)
+                                        .lineLimit(2)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            .frame(minHeight: CloudexTheme.actionSize)
+                        }
+                        .listRowBackground(CloudexTheme.surface)
+                    }
+                } header: {
+                    Text("请先选择一个项目").textCase(nil)
+                } footer: {
+                    Text("选取附件不会更改对话的工作目录。")
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(CloudexTheme.homeCanvas)
         }
     }
 
-    private func open(_ entry: RemoteFileEntry) {
-        if entry.isDirectory {
-            history.append(currentPath)
-            currentPath = entry.path
-        } else {
+    private func files(in path: String) -> some View {
+        WorkspaceFilesView(rootPath: path) { entry in
             onSelect(entry)
             isPresented = false
-        }
-    }
-
-    private func jump(to path: String) {
-        guard path != currentPath else { return }
-        history.append(currentPath)
-        currentPath = path
-    }
-
-    private func load() async {
-        guard !currentPath.isEmpty else {
-            errorText = cloudexLocalized("请先选择一个项目")
-            return
-        }
-        let requestedPath = currentPath
-        let scope = viewModel.client.cacheScope
-        isLoading = true
-        errorText = nil
-        do {
-            let result = try await viewModel.listFiles(path: requestedPath)
-            guard !Task.isCancelled, currentPath == requestedPath, viewModel.client.cacheScope == scope else { return }
-            currentPath = result.path
-            entries = result.entries
-        } catch {
-            guard !Task.isCancelled, currentPath == requestedPath, viewModel.client.cacheScope == scope else { return }
-            entries = []
-            errorText = error.localizedDescription
-        }
-        isLoading = false
-    }
-
-    private func iconName(for entry: RemoteFileEntry) -> String {
-        if entry.isDirectory { return "folder.fill" }
-        switch (entry.name as NSString).pathExtension.lowercased() {
-        case "png", "jpg", "jpeg", "gif", "webp", "svg": return "photo"
-        case "pdf": return "doc.richtext"
-        case "swift", "js", "ts", "json", "html", "css", "py", "sh": return "chevron.left.forwardslash.chevron.right"
-        default: return "doc"
         }
     }
 }

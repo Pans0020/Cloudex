@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { config } from "./config.js";
 import { commandActivity } from "./cli-sessions.js";
+import { localThreadPermissions } from "./cli-thread-archive.js";
 
 function shellWords(value) {
   // Environment configuration intentionally accepts only simple, whitespace
@@ -198,7 +199,7 @@ export class QwenProvider {
       source: "qwen-code",
       threadSource: "cloudex-qwen",
       status: thread.status || { type: "idle" },
-      canAcceptDirectInput: !(thread.status?.type === "active"),
+      ...localThreadPermissions(thread, "qwen"),
     };
   }
 
@@ -419,6 +420,9 @@ export class QwenProvider {
       const error = new Error("Qwen Code session was not found");
       error.status = 404;
       throw error;
+    }
+    if (this.children.has(threadId) || thread.status?.type === "active") {
+      throw Object.assign(new Error("A task is still in progress"), { status: 409 });
     }
     thread.archived = true;
     thread.updatedAt = now();

@@ -46,8 +46,8 @@ func highlightedAttributedString(_ source: AttributedString, query: String?) -> 
           ) {
         guard let lower = AttributedString.Index(match.lowerBound, within: result),
               let upper = AttributedString.Index(match.upperBound, within: result) else { break }
-        result[lower..<upper].foregroundColor = .white
-        result[lower..<upper].backgroundColor = .blue
+        result[lower..<upper].foregroundColor = CloudexTheme.onAction
+        result[lower..<upper].backgroundColor = CloudexTheme.accent
         searchStart = match.upperBound
     }
     return result
@@ -171,6 +171,18 @@ enum AgentProvider: String, CaseIterable, Identifiable, Codable {
     case qwen
     case claude
 
+    // Match the controller's provider groups and default order. A missing or
+    // unfamiliar group must not exclude providers discovered on older hosts.
+    static func options(for group: String?) -> [AgentProvider]? {
+        switch group {
+        case "all": allCases
+        case "both": [.codex, .qwen]
+        case "codex-claude": [.codex, .claude]
+        case "qwen-claude": [.qwen, .claude]
+        default: group.flatMap { AgentProvider(rawValue: $0) }.map { [$0] }
+        }
+    }
+
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -193,8 +205,57 @@ struct HealthResponse: Codable {
     let codexConnected: Bool?
     let pendingApprovalCount: Int?
     let pendingInputCount: Int?
+    var threadRename: Bool? = nil
+    var threadUnarchive: Bool? = nil
+    var cliThreadUnarchive: Bool? = nil
+    var historySource: String? = nil
+    var threadGoal: Bool? = nil
+    var threadReadState: Bool? = nil
+    var compressedHistory: Bool? = nil
+    var agentProvider: String? = nil
 
     var hasNoPendingRequests: Bool { pendingApprovalCount == 0 && pendingInputCount == 0 }
+}
+
+struct ThreadGoal: Decodable, Equatable, Sendable {
+    let threadId: String
+    let objective: String
+    let status: String
+    let tokenBudget: Int?
+    let tokensUsed: Int
+    let timeUsedSeconds: Int
+    let updatedAt: Int
+
+    var statusLabel: String {
+        switch status {
+        case "active": return cloudexLocalized("运行中")
+        case "paused": return cloudexLocalized("已暂停")
+        case "blocked": return cloudexLocalized("受阻")
+        case "usageLimited": return cloudexLocalized("已达用量上限")
+        case "budgetLimited": return cloudexLocalized("已达预算上限")
+        case "complete": return cloudexLocalized("已完成")
+        default: return cloudexLocalized("状态未知")
+        }
+    }
+
+    var budgetFraction: Double? {
+        guard let tokenBudget, tokenBudget > 0 else { return nil }
+        return min(1, Double(tokensUsed) / Double(tokenBudget))
+    }
+
+    func valid(for id: String) -> Bool {
+        threadId == id && tokensUsed >= 0 && (tokenBudget ?? 0) >= 0 && updatedAt >= 0
+            && timeUsedSeconds >= 0 && Double(timeUsedSeconds) < Double(Int.max)
+    }
+}
+
+struct ThreadGoalResponse: Decodable, Sendable {
+    let goal: ThreadGoal?
+}
+
+enum ThreadGoalEvent {
+    case changed(ThreadGoal?)
+    case refresh
 }
 
 struct CollaborationModesResponse: Decodable {
@@ -205,7 +266,7 @@ struct CollaborationModesResponse: Decodable {
 struct QueuedMessage: Codable, Identifiable, Equatable {
     struct Body: Codable, Equatable {
         struct File: Codable, Equatable { let path: String }
-        let message: String
+        var message: String
         var files: [File]?
         var model: String?
         var effort: String?
@@ -230,7 +291,11 @@ struct QueuedMessage: Codable, Identifiable, Equatable {
     }
 }
 struct MessageQueueSnapshot: Codable { let paused: Bool; let items: [QueuedMessage]; var revision: Int? = nil }
-struct LocalQueueDraft: Codable { let id: String; let payload: Data }
+struct LocalQueueDraft: Codable {
+    let id: String
+    let payload: Data
+    var directoryScope: UUID?
+}
 
 struct ConnectionHistoryItem: Codable, Identifiable, Equatable {
     let id: String
@@ -317,20 +382,20 @@ struct ServerProfile: Codable, Identifiable, Equatable {
 struct ServerOverview: Identifiable, Equatable {
     let id: String
     let isOnline: Bool
-    let projectCount: Int
-    let activeThreads: [String]
-    let pendingApprovalCount: Int
+    let work: CurrentWork
     let projects: [CloudexProject]
 }
 
 struct ProjectsResponse: Codable {
     let data: [CloudexProject]
     let total: Int?
+    var directoryScope: UUID? = nil
 }
 
 struct ProjectSnapshot: Codable {
     let projects: [CloudexProject]
     var reason: String? = nil
+    var directoryScope: UUID? = nil
 }
 
 struct ApprovalsResponse: Codable {
@@ -355,6 +420,21 @@ struct InputRequest: Codable, Identifiable, Equatable {
     let questions: [InputQuestion]?
     let fields: [InputField]?
     var requestKey: String? = nil
+    var isBlocking: Bool? = nil
+
+    // Elicitation requests and older Codex hosts omit this flag.
+    var blocksTask: Bool { isBlocking != false }
+    var waitingThreadID: String? { blocksTask ? threadId : nil }
+    var summary: String? { questions?.first?.question ?? title ?? message }
+    var isQuestion: Bool { method == "item/tool/requestUserInput" || method == "tool/requestUserInput" }
+    var canRespond: Bool {
+        guard requestKey?.isEmpty == false else { return false }
+        guard isQuestion else { return true }
+        // The answer dictionary must never bind a private and a public field to the same value.
+        guard let questions, !questions.isEmpty else { return false }
+        var ids = Set<String>()
+        return questions.allSatisfy { !$0.id.isEmpty && ids.insert($0.id).inserted }
+    }
 }
 
 struct InputQuestion: Codable, Equatable, Identifiable {
@@ -363,6 +443,7 @@ struct InputQuestion: Codable, Equatable, Identifiable {
     let question: String
     let options: [InputOption]?
     let isSecret: Bool?
+    var isOther: Bool? = nil
 }
 
 struct InputOption: Codable, Equatable {
@@ -404,6 +485,29 @@ enum ApprovalDecision: String, CaseIterable {
     }
 }
 
+struct ApprovalPermission: Codable, Equatable {
+    let access: String
+    var targets: [String]? = nil
+
+    var title: String? {
+        switch access {
+        case "network": return "访问网络"
+        case "offline": return "禁止网络访问"
+        case "read": return "读取"
+        case "write": return "写入"
+        case "deny": return "禁止访问"
+        case "depth": return "最大扫描深度"
+        default: return nil
+        }
+    }
+
+    var description: String {
+        let label = cloudexLocalized(title ?? "无法完整显示请求的权限")
+        guard let targets, !targets.isEmpty else { return label }
+        return targets.map { label + "  " + $0 }.joined(separator: "\n")
+    }
+}
+
 struct ApprovalRequest: Codable, Identifiable, Equatable {
     let id: String
     let method: String
@@ -419,16 +523,45 @@ struct ApprovalRequest: Codable, Identifiable, Equatable {
     let permissionSummary: String?
     let requestedAt: Double?
     var requestKey: String? = nil
+    var kind: String? = nil
+    var receiptId: String? = nil
+    var redactedCommand: String? = nil
+    var permissionDetails: [ApprovalPermission]? = nil
 
     var isFileChange: Bool { method == "item/fileChange/requestApproval" }
     var isPermissionRequest: Bool { method == "item/permissions/requestApproval" }
+    var isHumanCheckpoint: Bool { kind == "humanCommand" }
+    var isTerminalInput: Bool { kind == "writeStdin" }
+
+    var displayedPermissions: String? {
+        guard let permissionDetails, !permissionDetails.isEmpty else { return permissionSummary }
+        return permissionDetails.map(\.description).joined(separator: "\n")
+    }
+
+    var allowsQuickResponse: Bool {
+        requestKey != nil && method == "item/commandExecution/requestApproval"
+            && (kind == nil || kind == "command") && redactedCommand == nil
+            && displayedPermissions == nil && networkApprovalContext == nil && grantRoot == nil
+            && decisions == [.accept, .acceptForSession, .decline]
+    }
 
     func supports(_ decision: ApprovalDecision) -> Bool {
-        availableDecisions?.contains(decision.rawValue) ?? (decision != .cancel)
+        decisions.contains(decision)
     }
 
     var decisions: [ApprovalDecision] {
-        availableDecisions?.compactMap(ApprovalDecision.init(rawValue:)) ?? [.accept, .acceptForSession, .decline]
+        // The numeric RPC id alone can refer to a new request after a reconnect.
+        guard requestKey?.isEmpty == false else { return [] }
+        let defaults: [ApprovalDecision] = isHumanCheckpoint ? [.accept, .decline, .cancel] : [.accept, .acceptForSession, .decline]
+        let choices = availableDecisions?.compactMap(ApprovalDecision.init(rawValue:)) ?? defaults
+        let unknown = permissionDetails?.contains { $0.title == nil } == true
+        var seen = Set<ApprovalDecision>()
+        return choices.filter { decision in
+            if isHumanCheckpoint && decision == .acceptForSession { return false }
+            if isPermissionRequest && decision == .cancel { return false }
+            if unknown && (decision == .accept || decision == .acceptForSession) { return false }
+            return seen.insert(decision).inserted
+        }
     }
 }
 
@@ -473,7 +606,7 @@ struct CloudexProject: Codable, Identifiable, Equatable {
 
 struct CloudexThread: Codable, Identifiable, Equatable {
     let id: String
-    let name: String?
+    var name: String?
     let preview: String?
     let cwd: String?
     let status: ThreadStatus?
@@ -484,6 +617,7 @@ struct CloudexThread: Codable, Identifiable, Equatable {
     let provider: String?
     var reasoningEffort: String? = nil
     var syncRevision: String? = nil
+    var inheritedRevision: String? = nil
     var parentThreadId: String? = nil
     var agentNickname: String? = nil
     var agentRole: String? = nil
@@ -492,10 +626,12 @@ struct CloudexThread: Codable, Identifiable, Equatable {
     var threadSource: String? = nil
     var canAcceptDirectInput: Bool? = nil
     var subagents: [CloudexThread]? = nil
+    var archiveScope: String? = nil
+    var forkedFromId: String? = nil
 
     var title: String {
         let value = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let value, !value.isEmpty, !Self.isNoiseTitle(value) { return value }
+        if let value, !value.isEmpty { return value }
         let fallback = preview?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let fallback, !fallback.isEmpty { return fallback }
         return cloudexLocalized("未命名对话")
@@ -527,8 +663,10 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         }
         return isActive ? "active" : "unknown"
     }
-    var agentActivityTitle: String {
-        switch agentActivity {
+    static let activityOrder = ["active", "waiting", "pending", "completed", "failed", "interrupted", "closed", "unknown"]
+    var agentActivityTitle: String { Self.activityTitle(for: agentActivity) }
+    static func activityTitle(for status: String) -> String {
+        switch status {
         case "active": return cloudexLocalized("运行中")
         case "completed": return cloudexLocalized("已完成")
         case "failed": return cloudexLocalized("失败")
@@ -538,6 +676,22 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         case "closed": return cloudexLocalized("已关闭")
         default: return cloudexLocalized("状态未知")
         }
+    }
+
+    enum WorkStatus { case pending, running }
+
+    // A root counts once. A request at any depth outranks ongoing work.
+    func workStatus(requests: Set<String>) -> WorkStatus? {
+        if requests.contains(id) || awaitingAction || agentActivity == "waiting" { return .pending }
+        var running = isActive || agentActivity == "active"
+        for child in subagents ?? [] {
+            switch child.workStatus(requests: requests) {
+            case .pending: return .pending
+            case .running: running = true
+            case nil: break
+            }
+        }
+        return running ? .running : nil
     }
 
     var descendants: [CloudexThread] {
@@ -552,13 +706,62 @@ struct CloudexThread: Codable, Identifiable, Equatable {
         return nil
     }
 
+    // Older hosts and compact indexes may only version the whole conversation.
+    func hasSameHistoryVersion(as other: Self) -> Bool {
+        if syncRevision != other.syncRevision { return false }
+        return syncRevision?.isEmpty == false || updatedAt == other.updatedAt
+    }
+
     var agentProvider: AgentProvider {
         AgentProvider(rawValue: provider ?? "") ?? .codex
     }
 
-    private static func isNoiseTitle(_ value: String) -> Bool {
-        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["exec", "apply_patch", "tool", "command"].contains(normalized)
+}
+
+// Search only the selected conversation's metadata. A match never loads
+// the child transcript or promotes it into the main conversation list.
+struct SubagentDirectory {
+    enum Filter: Equatable {
+        case direct
+        case all
+        case status(String)
+    }
+
+    struct Entry: Identifiable {
+        let agent: CloudexThread
+        let path: String?
+        var id: String { agent.id }
+    }
+
+    let entries: [Entry]
+    let counts: [String: Int]
+
+    init(_ agents: [CloudexThread]) {
+        var rows = [Entry](), totals = [String: Int]()
+        var visited = Set<String>()
+        func append(_ list: [CloudexThread], path: String?) {
+            for agent in list where visited.insert(agent.id).inserted {
+                rows.append(Entry(agent: agent, path: path))
+                totals[agent.agentActivity, default: 0] += 1
+                if let children = agent.subagents, !children.isEmpty {
+                    append(children, path: path.map { $0 + " › " + agent.agentTitle } ?? agent.agentTitle)
+                }
+            }
+        }
+        append(agents, path: nil)
+        entries = rows
+        counts = totals
+    }
+
+    func results(_ filter: Filter, query: String) -> [Entry] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        return entries.filter { row in
+            let agent = row.agent
+            if case let .status(value) = filter, value != agent.agentActivity { return false }
+            if terms.isEmpty { return filter != .direct || row.path == nil }
+            let fields = [agent.agentNickname, agent.name, agent.agentRole, agent.agentPath, agent.preview, row.path]
+            return terms.allSatisfy { term in fields.contains { $0?.localizedStandardContains(term) == true } }
+        }
     }
 }
 
@@ -567,6 +770,11 @@ struct CloudexUsage: Codable, Equatable {
     let last: TokenUsage?
     let modelContextWindow: Int?
     let updatedAt: Double?
+
+    var contextRemaining: Int? {
+        guard let window = modelContextWindow, window > 0, let used = last?.totalTokens, used >= 0 else { return nil }
+        return max(0, window - used)
+    }
 
     private enum CodingKeys: String, CodingKey {
         case total
@@ -650,7 +858,7 @@ struct ThreadStatus: Codable, Equatable {
 }
 
 struct ThreadDetail: Codable, Equatable {
-    let thread: CloudexThread
+    var thread: CloudexThread
     var turns: [CloudexTurn]
     var hasMoreBefore: Bool? = nil
     var nextBefore: String? = nil
@@ -690,6 +898,7 @@ struct MobileHistoryPage: Decodable {
 
 struct MessageIndexResponse: Codable {
     let data: [MessageIndexItem]
+    var query: String? = nil
 }
 
 struct MessageIndexItem: Codable, Identifiable, Equatable {
@@ -713,11 +922,13 @@ struct ConversationSearchMatch: Codable, Identifiable, Equatable {
     let text: String
     let snippet: String
     let createdAt: Double?
+    var rowID: [String] { [threadId, turnId, messageId] }
 }
 
 struct PendingMessageJump: Equatable {
+    let id = UUID()
     let threadID: String
-    let messageID: String
+    let messageID: String? // A nil ID targets the first unread turn, not a specific indexed item.
     let turnID: String
     let query: String
 }
@@ -725,6 +936,7 @@ struct PendingMessageJump: Equatable {
 struct ThreadNavigationRequest: Equatable {
     let id = UUID()
     let threadID: String
+    var showLatest = false
 }
 
 struct CloudexTurn: Codable, Equatable {
@@ -739,6 +951,40 @@ struct CloudexTurn: Codable, Equatable {
     let itemsView: String?
     var processItemCount: Int? = nil
     var detailsLoaded: Bool? = nil
+    var processRevision: String? = nil
+
+    var failureDescription: String? { Self.failureDescription(for: status) }
+
+    static func failureDescription(for status: String?) -> String? {
+        switch status {
+        case "failed": return cloudexLocalized("任务失败")
+        case "interrupted", "aborted": return cloudexLocalized("任务已中断")
+        case "cancelled", "canceled": return cloudexLocalized("任务已取消")
+        default: return nil
+        }
+    }
+
+    var finalAnswerIndex: Int? {
+        guard let items else { return nil }
+        if let index = items.lastIndex(where: { $0.type == "agentMessage" && $0.phase == "final_answer" }) {
+            return index
+        }
+        // Older completed rollouts may not label their final answer.
+        let stopped = failureDescription != nil
+        return items.lastIndex { $0.type == "agentMessage" && (!stopped || $0.phase != "commentary") }
+    }
+
+    var directoryMessages: [MessageIndexItem] {
+        let last = finalAnswerIndex
+        return (items ?? []).enumerated().compactMap { position, item in
+            guard item.type == "userMessage" || position == last else { return nil }
+            let text = item.renderedText
+            guard !text.isEmpty else { return nil }
+            return MessageIndexItem(id: item.id ?? "\(id)-\(item.type)-\(position)", turnId: id,
+                role: item.type == "userMessage" ? "user" : "assistant", text: text,
+                createdAt: item.createdAt ?? startedAt)
+        }
+    }
 
     var processDetailsAreLoaded: Bool {
         if let detailsLoaded { return detailsLoaded }
@@ -771,6 +1017,13 @@ struct TurnItem: Codable, Equatable {
     let createdAt: Double?
     let compressed: Bool?
     let diff: [EditDiffPayload]?
+
+    // Older app-server snapshots gave images their tool ID, while SSE
+    // and local rollouts used the corresponding suffixed ID.
+    func matchesArtifact(_ liveID: String) -> Bool {
+        guard type == "imageArtifact", let id, attachments?.isEmpty == false else { return false }
+        return liveID == id || liveID == id + "-images"
+    }
 
     private enum CodingKeys: String, CodingKey {
         case attachments, summary, clientId, type, id, text, content, command, activity, status
@@ -1136,7 +1389,7 @@ enum SentMessageEditResult {
 
 struct EmptyResponse: Codable {}
 
-struct ApprovalResponse: Codable {
+struct DecisionResponse: Codable {
     let ok: Bool
 }
 
@@ -1160,6 +1413,7 @@ struct ProjectReviewFile: Codable, Identifiable, Equatable {
     let binary: Bool
     let oldLineCount: Int?
     let newLineCount: Int?
+    let newContentSHA256: String?
     let lines: [ProjectReviewLine]
 
     var id: String { path }
@@ -1216,7 +1470,11 @@ struct MessageAttachment: Identifiable, Equatable, Codable {
     let path: String?
     let kind: Kind
 
-    var id: String { "\(kind.rawValue):\(path?.hasPrefix("data:") == true ? name : (path ?? name))" }
+    var id: String {
+        // Inline images can have identical names. Keep their data out of UI identifiers.
+        if let path, path.hasPrefix("data:") { return "inline:\(path.hashValue)" }
+        return "\(kind.rawValue):\(path ?? name)"
+    }
     var systemImage: String { kind == .image ? "photo" : "doc" }
 }
 
@@ -1232,6 +1490,15 @@ struct ChatDetailPreferences: Codable, Equatable {
         guard let data = defaults.data(forKey: storageKey),
               let value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
         return value
+    }
+
+    // Opening activity is an explicit request. Keep the main timeline and optional summaries unchanged.
+    var inspectingActivity: Self {
+        guard process else { return self }
+        var details = self
+        details.tools = true
+        details.progress = true
+        return details
     }
 
     func includes(_ message: ChatMessage) -> Bool {
@@ -1254,8 +1521,9 @@ struct ChatDetailPreferences: Codable, Equatable {
     }
 
     func visibleMessages(_ messages: [ChatMessage]) -> [ChatMessage] {
-        messages.flatMap { message -> [ChatMessage] in
-            guard message.role == .processSummary, !process else {
+        if process { return messages.filter(includes) }
+        let visible = messages.flatMap { message -> [ChatMessage] in
+            guard message.role == .processSummary else {
                 return includes(message) ? [message] : []
             }
             // Keep the original row identity for artifacts; never change cached history.
@@ -1267,7 +1535,13 @@ struct ChatDetailPreferences: Codable, Equatable {
             rows += (message.processItems ?? []).filter { mustKeep($0) }
             return rows
         }
+        // Flattening can bring identical item IDs from different turns into one section.
+        return ChatMessage.uniquelyIdentified(visible)
     }
+}
+
+enum ChatExecutionState {
+    case running, completed, failed, declined, interrupted, unknown
 }
 
 struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
@@ -1283,12 +1557,16 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     }
 
     var id: String
+    // A repeated wire ID only needs a unique suffix in the rendered list.
+    var originalItemID: String? = nil
+    var itemID: String { originalItemID ?? id }
     let role: Role
     let text: String
     var executionStatus: String? = nil
     var executionDuration: String? = nil
     var executionExitCode: Int? = nil
     var executionKind: String? = nil
+    var executionCommand: String? = nil
     var editDiff: [EditDiffPayload]? = nil
     var processItems: [ChatMessage]? = nil
     var createdAt: Double? = nil
@@ -1298,15 +1576,45 @@ struct ChatMessage: Identifiable, Equatable, Codable, Sendable {
     var phase: String? = nil
     var processItemCount: Int? = nil
     var processDetailsLoaded: Bool = true
-    var processExpanded = false // Presentation only, never restored from disk.
+    // Presentation only, never restored from disk.
+    var processExpanded = false
+    var sharesTurnWithAnotherInput = false
     var attachments: [MessageAttachment] = []
+    var isImageArtifact: Bool? = nil // Older cached live rows did not record their item type.
     var markdown: PreparedMarkdown? = nil
+
+    var isLiveArtifact: Bool { isImageArtifact ?? (role == .assistant && !attachments.isEmpty) }
+
+    var executionState: ChatExecutionState {
+        if executionStatus == "declined" { return .declined }
+        if let executionExitCode, executionExitCode != 0 { return .failed }
+        switch executionStatus {
+        case "inProgress", "in_progress", "running": return .running
+        case "completed", "success", "succeeded": return .completed
+        case "failed", "error": return .failed
+        case "cancelled", "canceled", "interrupted", "aborted": return .interrupted
+        default: return executionExitCode == 0 ? .completed : .unknown
+        }
+    }
+
+    static func uniquelyIdentified(_ rows: [Self]) -> [Self] {
+        // Keep both rows if an older host reuses an item ID across turns.
+        var result = rows
+        var ids = Set<String>(minimumCapacity: rows.count)
+        for (index, message) in rows.enumerated() where !ids.insert(message.id).inserted {
+            var suffix = index
+            while !ids.insert("\(message.id)-duplicate-\(suffix)").inserted { suffix += 1 }
+            result[index].originalItemID = message.itemID
+            result[index].id = "\(message.id)-duplicate-\(suffix)"
+        }
+        return result
+    }
 
     // Persist content, never the in-memory Markdown rendering cache.
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, executionStatus, executionDuration, executionExitCode, executionKind
+        case id, role, text, executionStatus, executionDuration, executionExitCode, executionKind, executionCommand
         case editDiff, processItems, createdAt, isCompressed, threadID, sourceTurnID
-        case phase, processItemCount, processDetailsLoaded, attachments
+        case phase, processItemCount, processDetailsLoaded, attachments, isImageArtifact
     }
 }
 
@@ -1404,5 +1712,40 @@ enum DateFormatting {
 extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self
+    }
+}
+
+extension CloudexThread {
+    var isCodexMain: Bool {
+        (provider == nil || provider == AgentProvider.codex.rawValue) && !isSubagent && canAcceptDirectInput != false
+    }
+
+    var resumeCommand: String? {
+        guard isCodexMain, let session = UUID(uuidString: id) else { return nil }
+        return "codex resume " + session.uuidString.lowercased()
+    }
+
+    var isRestorable: Bool {
+        if isCodexMain { return archiveScope == "cloudex" || archiveScope == "codex" }
+        return (provider == AgentProvider.claude.rawValue || provider == AgentProvider.qwen.rawValue)
+            && archiveScope == "cloudex" && canArchive
+    }
+
+    var canArchive: Bool {
+        !isSubagent && canAcceptDirectInput != false && !hasUnfinishedWork
+    }
+
+    private var hasUnfinishedWork: Bool {
+        isActive || awaitingAction || ["active", "waiting", "pending"].contains(agentActivity)
+            || subagents?.contains(where: \.hasUnfinishedWork) == true
+    }
+
+    static func validName(_ name: String) -> Bool {
+        (1...200).contains(name.unicodeScalars.count) && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
+            && name.unicodeScalars.contains { !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint }
+            && !name.unicodeScalars.contains { scalar in
+                scalar.properties.generalCategory == .control || CharacterSet.newlines.contains(scalar)
+                    || (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
+            }
     }
 }

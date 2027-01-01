@@ -8,25 +8,36 @@ enum CloudexShared {
             .appendingPathComponent("Inbox", isDirectory: true)
     }
 
-    static func pendingItems() -> [SharedItem] {
-        guard let inboxURL,
-              let files = try? FileManager.default.contentsOfDirectory(at: inboxURL, includingPropertiesForKeys: nil) else { return [] }
-        return files.filter { $0.pathExtension == "json" }
-            .compactMap { try? JSONDecoder().decode(SharedItem.self, from: Data(contentsOf: $0)) }
-            .sorted { $0.createdAt < $1.createdAt }
+    static func pendingItems(in folder: URL) -> [SharedItem] {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return [] }
+        return files.compactMap { file -> SharedItem? in
+            guard file.pathExtension == "json",
+                  let attributes = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+                  let item = try? JSONDecoder().decode(SharedItem.self, from: Data(contentsOf: file)),
+                  UUID(uuidString: item.id) != nil, file.lastPathComponent == "\(item.id).json" else { return nil }
+            return item
+        }.sorted { $0.createdAt < $1.createdAt }
     }
 
-    static func imageData(for item: SharedItem) -> Data? {
-        guard let imageName = item.imageName, let inboxURL else { return nil }
-        return try? Data(contentsOf: inboxURL.appendingPathComponent(imageName))
+    static func imageData(for item: SharedItem, in folder: URL) -> Data? {
+        guard UUID(uuidString: item.id) != nil, item.imageName == "\(item.id).jpg" else { return nil }
+        let file = folder.appendingPathComponent("\(item.id).jpg")
+        guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink == false,
+              let size = info.fileSize, (1...10 * 1024 * 1024).contains(size) else { return nil }
+        return try? Data(contentsOf: file)
     }
 
-    static func remove(_ item: SharedItem) {
-        guard let inboxURL else { return }
-        try? FileManager.default.removeItem(at: inboxURL.appendingPathComponent("\(item.id).json"))
-        if let imageName = item.imageName {
-            try? FileManager.default.removeItem(at: inboxURL.appendingPathComponent(imageName))
+    static func remove(_ item: SharedItem, from folder: URL) -> Bool {
+        guard UUID(uuidString: item.id) != nil else { return false }
+        let metadata = folder.appendingPathComponent("\(item.id).json")
+        do { try FileManager.default.removeItem(at: metadata) }
+        catch { return false }
+        if item.imageName == "\(item.id).jpg" {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(item.id).jpg"))
         }
+        return true
     }
 }
 
@@ -42,6 +53,8 @@ struct CurrentTaskSnapshot: Codable {
     let title: String
     let activeCount: Int
     let updatedAt: Date
+    var waitingCount: Int? = nil
+    var openURL: URL? = nil
 
     static func load() -> CurrentTaskSnapshot? {
         guard let data = UserDefaults(suiteName: CloudexShared.groupID)?.data(forKey: "currentTask") else { return nil }

@@ -258,15 +258,41 @@ function reconcileItem(turn, item) {
   completedItems.add(item);
 }
 
+const hiddenImages = new WeakMap();
+function recordImages(state, turnId, item, createdAt, sourceId = item.id || item.call_id) {
+  const hidden = isHiddenAgentMessage(item);
+  const attachments = mediaAttachments(item);
+  if (!hidden && !attachments.length) return;
+  // An update for an older turn must not redirect subsequent untagged output.
+  const turn = state.turnMap.get(turnId) || getOrCreateTurn(state, turnId, Math.floor(createdAt));
+  const source = String(sourceId || turn.id);
+  const id = source.endsWith("-images") ? source : `${source}-images`;
+  const blocked = hiddenImages.get(turn);
+  if (!hidden && !blocked?.has(id)) {
+    addUniqueItem(turn, { type: "imageArtifact", id, attachments, createdAt });
+    return;
+  }
+  // An ID-only restriction must block later echoes. Invalidate pages only
+  // once the ID actually refers to an image, not for text-only tool output.
+  if (blocked?.get(id)) return;
+  const previous = turn.items.findIndex(other => other.type === "imageArtifact" && other.id === id);
+  if (previous >= 0) turn.items.splice(previous, 1);
+  const hasImage = previous >= 0 || attachments.length > 0;
+  hiddenImages.set(turn, (blocked || new Map()).set(id, hasImage));
+  if (hasImage) state.visibilityRevision = null;
+}
+
 const hiddenReplies = new WeakMap();
+const replyFingerprint = text => crypto.createHash("sha256").update(text?.trim() || "").digest("hex");
 function agentReply(state, turn, payload, item, completed = false) {
   const blocked = hiddenReplies.get(turn);
   const text = item.text?.trim();
-  const fingerprint = () => crypto.createHash("sha256").update(text || "").digest("hex");
+  const fingerprint = () => replyFingerprint(text);
   if (isHiddenAgentMessage(payload)) {
     // A following response_item or task_complete can repeat the original text
     // without its display policy. Never reconstruct it from those echoes.
     hiddenReplies.set(turn, (blocked || new Set()).add(item.id).add(fingerprint()));
+    state.visibilityRevision = null;
     turn.items = turn.items.filter(other => other.type !== "agentMessage" ||
       other.id !== item.id && other.text?.trim() !== text);
     if (state.agentPreview === text?.slice(0, 180)) state.agentPreview = null;
@@ -410,17 +436,15 @@ function parseSessionLine(state, record) {
   }
 
   if (record.type === "response_item") {
-    const attachments = mediaAttachments(payload);
-    if (attachments.length) {
-      const turn = getOrCreateTurn(state, state.currentTurnId || payload.internal_chat_message_metadata_passthrough?.turn_id, timestamp);
-      addUniqueItem(turn, { type: "imageArtifact", id: `${payload.call_id || payload.id || turn.id}-images`, attachments, createdAt });
-    }
     const metadataTurnId = payload.internal_chat_message_metadata_passthrough?.turn_id;
     // Model response metadata may carry an internal ID, not an app-server
     // turn ID. Keep those items in the task established by lifecycle events.
     const turnId = state.turnMap.has(metadataTurnId)
       ? metadataTurnId
       : state.currentTurnId || metadataTurnId;
+    if (payload.type !== "message") {
+      recordImages(state, payload.turn_id || payload.turnId || turnId, payload, createdAt, payload.call_id || payload.id);
+    }
     if (payload.type === "custom_tool_call" && ["exec", "exec_command"].includes(payload.name)) {
       const invocation = nestedExecInvocation(payload.input);
       if (invocation?.type === "command" && invocation.command) {
@@ -589,13 +613,10 @@ function parseSessionLine(state, record) {
       recordAgentStates(state.subagentStates, completed, updatedAt, config.activeStaleSeconds);
       return;
     }
-    const attachments = mediaAttachments(completed);
-    if (attachments.length) {
-      const turn = getOrCreateTurn(state, payload.turn_id, timestamp);
-      addUniqueItem(turn, { type: "imageArtifact", id: `${completed.id || turn.id}-images`, attachments, createdAt });
-    }
+    const turnId = payload.turn_id || payload.turnId;
+    recordImages(state, turnId, completed, createdAt);
     if (!["McpToolCall", "mcpToolCall", "FileChange", "fileChange"].includes(completed.type)) return;
-    const turn = getOrCreateTurn(state, payload.turn_id, timestamp);
+    const turn = state.turnMap.get(turnId) || getOrCreateTurn(state, turnId, timestamp);
     if (["McpToolCall", "mcpToolCall"].includes(completed.type)) {
       addUniqueItem(turn, {
         type: "commandExecution",
@@ -746,12 +767,23 @@ async function scanSessionFiles(root) {
       if (!byId.has(id)) byId.set(id, []);
       byId.get(id).push(file);
     }
-    sessionFileSnapshot = { version, scannedAt: Date.now(), files: new Set(files), byId };
+    const bySegment = new Map();
+    for (const file of files) {
+      const segment = segmentId(file);
+      bySegment.set(segment, bySegment.has(segment) ? null : file);
+    }
+    sessionFileSnapshot = { version, scannedAt: Date.now(), files: new Set(files), byId, bySegment };
   }
   return files;
 }
 
-export async function readCliThread(filePath, { includeTurns = true, indexedChild } = {}) {
+export async function readCliThread(filePath, { names, ...options } = {}) {
+  const result = await readRollout(filePath, options);
+  const name = (names === undefined ? await readSessionIndexNames() : names)?.get(result.thread.id);
+  return name ? { ...result, thread: { ...result.thread, name } } : result;
+}
+
+async function readRollout(filePath, { includeTurns = true, indexedChild } = {}) {
   const files = [...(Array.isArray(filePath) ? filePath : [filePath])].sort(segmentOrder);
   const reads = includeTurns ? detailReads : summaryReads;
   const key = files[0];
@@ -773,11 +805,11 @@ function parseSummaryLine(state, record) {
   if (record?.type === "response_item") {
     if (payload.type !== "message") return;
     if (payload.role === "user" && state.userPreview) return;
-    if (payload.role === "assistant" && (state.userPreview || state.agentPreview)) return;
+    if (payload.role === "assistant" && (state.userPreview || state.agentPreview) && !isHiddenAgentMessage(payload)) return;
   } else if (record?.type === "event_msg") {
     if (payload.type === "item_completed" && !summaryItems.has(payload.item?.type)) return;
     if (payload.type === "user_message" && state.userPreview) return;
-    if (payload.type === "agent_message" && (state.userPreview || state.agentPreview)) return;
+    if (payload.type === "agent_message" && (state.userPreview || state.agentPreview) && !isHiddenAgentMessage(payload)) return;
   }
   parseSessionLine(state, record);
   const turn = state.turnMap.get(state.currentTurnId);
@@ -815,12 +847,14 @@ async function appendMatches(filePath, previous) {
   } finally { await handle.close(); }
 }
 
-async function* sessionChunks(handle, compressed, start, size) {
-  const chunkSize = 256 * 1024;
+async function* sessionChunks(handle, compressed, start, size, chunkSize = 256 * 1024) {
   if (compressed) {
     if (!supportsCompressedHistory) throw new Error("Compressed Codex history needs Zstandard support. Use Node.js 24 LTS.");
     const input = handle.createReadStream({ autoClose: false, highWaterMark: chunkSize });
-    yield* input.compose(zlib.createZstdDecompress({ chunkSize }));
+    const output = input.pipe(zlib.createZstdDecompress({ chunkSize }));
+    input.on("error", error => output.destroy(error));
+    try { yield* output; }
+    finally { input.destroy(); }
     return;
   }
   const bytes = Buffer.allocUnsafe(Math.min(chunkSize, Math.max(1, size - start)));
@@ -832,7 +866,7 @@ async function* sessionChunks(handle, compressed, start, size) {
   }
 }
 
-async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
+async function parseSessionFile(state, filePath, stat, previous, includeTurns, endByte) {
   const start = previous?.position || 0;
   const handle = await fs.open(filePath, "r");
   try {
@@ -845,14 +879,17 @@ async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
     let tail = previous?.tail;
     let ordinal = previous?.ordinal || 0;
     let firstVisible = previous?.firstVisible || 0;
+    let header = previous?.header;
     const parse = record => {
       // The subagent header precedes an optional copy of its parent's context.
       const boundary = record?.payload?.subagent_history_start_ordinal;
+      if (!ordinal) header = forkHeader(filePath, record);
       if (!ordinal && record?.type === "session_meta" && Number.isSafeInteger(boundary) && boundary > 0) firstVisible = boundary;
       if (includeTurns) parseSessionLine(state, record);
       else parseSummaryLine(state, record);
     };
-    for await (const chunk of sessionChunks(handle, filePath.endsWith(".zst"), start, stat.size)) {
+    for await (const bytes of sessionChunks(handle, filePath.endsWith(".zst"), start, endByte ?? stat.size)) {
+      const chunk = endByte ? bytes.subarray(0, endByte - position) : bytes;
       position += chunk.length;
       head ||= Buffer.from(chunk.subarray(0, 4096));
       tail = Buffer.from(chunk.subarray(Math.max(0, chunk.length - 256)));
@@ -879,6 +916,7 @@ async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
           fragmentBytes += chunk.length - from;
         }
       }
+      if (position === endByte) break;
     }
     // Some complete rollouts omit the final newline. A partial JSON record
     // (including a split UTF-8 character) stays uncommitted until the next read.
@@ -892,11 +930,20 @@ async function parseSessionFile(state, filePath, stat, previous, includeTurns) {
         fragmentBytes = 0;
       }
     }
-    return { offset, position, fragments, fragmentBytes, skipping, ordinal, firstVisible,
+    return { offset, position, fragments, fragmentBytes, skipping, ordinal, firstVisible, header,
       head: head || Buffer.alloc(0), tail: tail || Buffer.alloc(0) };
   } finally {
     await handle.close();
   }
+}
+
+function sessionState(id, updatedAt) {
+  return {
+    id, cwd: null, cliVersion: null, source: "codex-cli", modelProvider: null, model: null,
+    historyMode: "legacy", threadSource: "cli-local", sessionId: id, createdAt: 0, updatedAt,
+    currentTurnId: null, turnMap: new Map(), toolCallMap: new Map(), sessionCommandMap: new Map(),
+    turns: [], usage: null,
+  };
 }
 
 async function readCliThreadUnqueued(files, includeTurns, indexedChild) {
@@ -905,7 +952,6 @@ async function readCliThreadUnqueued(files, includeTurns, indexedChild) {
     filePath, stat: await fs.stat(filePath),
   })));
   const latest = fileStats.at(-1);
-  const indexedNames = await readSessionIndexNames();
   const updatedAt = Math.max(...fileStats.map(({ stat }) => stat.mtimeMs / 1000));
   const syncRevision = fileStats.map(({ stat }) => `${stat.dev}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`).join("|");
   const detailCache = (includeTurns ? detailCaches : threadSummaryCache).get(files[0]);
@@ -920,25 +966,7 @@ async function readCliThreadUnqueued(files, includeTurns, indexedChild) {
     const growing = fileStats.find(({ stat }, index) => detailCache.files[index] && stat.size > detailCache.files[index].size);
     if (growing) reusable = await appendMatches(growing.filePath, detailCache.files[fileStats.indexOf(growing)]);
   }
-  const state = reusable ? detailCache.state : {
-    id: idFromPath,
-    cwd: null,
-    cliVersion: null,
-    source: "codex-cli",
-    modelProvider: null,
-    model: null,
-    historyMode: "legacy",
-    threadSource: "cli-local",
-    sessionId: idFromPath,
-    createdAt: 0,
-    updatedAt,
-    currentTurnId: null,
-    turnMap: new Map(),
-    toolCallMap: new Map(),
-    sessionCommandMap: new Map(),
-    turns: [],
-    usage: null,
-  };
+  const state = reusable ? detailCache.state : sessionState(idFromPath, updatedAt);
   const cachedFiles = [];
   for (const [index, { filePath, stat }] of fileStats.entries()) {
     const previous = reusable ? detailCache.files[index] : null;
@@ -1010,11 +1038,24 @@ async function readCliThreadUnqueued(files, includeTurns, indexedChild) {
     _subagentStates: state.subagentStates || {},
     _statusFromHistory: true,
     gitInfo: null,
-    name: indexedNames.get(state.id) || state.name || null,
+    name: state.name || null,
     usage: state.usage,
     ...(includeTurns ? { turns: state.turns } : {}),
   };
-  return { thread, turns: includeTurns ? state.turns : [] };
+  // Recompute only after a display restriction. Appending ordinary output
+  // must not invalidate earlier pages or require a scan of the whole thread.
+  if (includeTurns && state.visibilityRevision === null) {
+    const hidden = [];
+    for (const turn of state.turns) {
+      const replies = hiddenReplies.get(turn), images = hiddenImages.get(turn);
+      if (!replies && !images) continue;
+      const ids = [...images || []].filter(([, hasImage]) => hasImage).map(([id]) => id);
+      if (replies || ids.length) hidden.push([turn.id, [...replies || []].sort(), ids.sort()]);
+    }
+    state.visibilityRevision = crypto.hash("sha256", JSON.stringify(hidden), "base64url");
+  }
+  return { thread, turns: includeTurns ? state.turns : [],
+    ...(state.visibilityRevision ? { visibilityRevision: state.visibilityRevision } : {}) };
 }
 
 function historyBytes(value) {
@@ -1047,12 +1088,16 @@ export async function writeArchiveSet(archiveSet) {
   }
 }
 
-export async function archiveCliThread(threadId) {
+export async function archiveCliThread(threadId, archived = true) {
   const operation = archiveWrite.then(async () => {
     const archiveSet = await readArchiveSet();
-    archiveSet.add(threadId);
-    await writeArchiveSet(archiveSet);
-    return { archived: true, threadId };
+    if (archiveSet.has(threadId) !== archived) {
+      if (archived) archiveSet.add(threadId);
+      else archiveSet.delete(threadId);
+      await writeArchiveSet(archiveSet);
+    }
+    if (!archived) sessionInventoryVersion++;
+    return { archived, threadId };
   });
   archiveWrite = operation.catch(() => {});
   return operation;
@@ -1077,7 +1122,189 @@ function indexedRelationship(row) {
   return threadRelationship({ ...row, source: safeJson(row.source) || row.source });
 }
 
-async function readProjectedThread(files, index, names, options) {
+// A paginated fork stores only the new suffix. Its history_base can name
+// an older segment than forked_from_id when editing an inherited turn.
+// Never use metadata as a file path or import a subagent's copied context.
+const headers = new Map();
+function forkHeader(file, record) {
+  const p = record?.payload;
+  if (isContinuationPath(file) && ["event_msg", "response_item", "turn_context", "compacted"].includes(record?.type)) return {};
+  return record?.type === "session_meta" && (p?.id === threadIdFromPath(file) || p?.id === segmentId(file))
+    && !isInternalThread(p) && !p.attached_to_thread_id && !threadRelationship(p).isSubagent && !p.subagent_history_start_ordinal
+    ? { source: p.forked_from_id, ordinal: p.forked_from_ordinal_exclusive, base: p.history_base } : null;
+}
+
+const fileRevision = s => [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(":");
+async function sessionHeader(file, stat) {
+  const key = fileRevision(stat);
+  const parsed = (detailCaches.get(file) ?? threadSummaryCache.get(file))?.files[0];
+  if (parsed && fileRevision(parsed) === key) return parsed.header;
+  const cached = headers.get(file);
+  if (cached?.key === key) return cached.value;
+  const handle = await fs.open(file, "r");
+  try {
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of sessionChunks(handle, file.endsWith(".zst"), 0, stat.size, 32 * 1024)) {
+      const end = chunk.indexOf(10);
+      chunks.push(Buffer.from(end < 0 ? chunk : chunk.subarray(0, end)));
+      length += chunks.at(-1).length;
+      if (length > 4 * 1024 * 1024) return null;
+      if (end >= 0) break;
+    }
+    const value = forkHeader(file, safeJson(Buffer.concat(chunks).toString("utf8")));
+    headers.set(file, { key, value });
+    if (headers.size > 256) headers.delete(headers.keys().next().value);
+    return value;
+  } finally { await handle.close(); }
+}
+
+const sourceID = new RegExp(`^${UUID_RE}$`, "i");
+const prefixCache = new Map();
+
+export function clearForkHistory() {
+  headers.clear();
+  prefixCache.clear();
+}
+
+async function forkSegments(file, { bySegment, byId }, index) {
+  if (!file) return {};
+  let header = await sessionHeader(file, await fs.stat(file));
+  const forkedFromId = header?.source;
+  if (typeof forkedFromId !== "string" || !sourceID.test(forkedFromId)
+      || forkedFromId === threadIdFromPath(file)) return {};
+
+  // Walk *direct* parents first. A re-edit can point into a grandparent,
+  // but it may only shorten the history the immediate parent inherited.
+  const chain = [];
+  const seen = new Set([threadIdFromPath(file)]);
+  while (header.base) {
+    const source = header.source;
+    const root = bySegment.get(source);
+    const { thread_id: target, end_ordinal_exclusive: endOrdinal, end_byte_offset: endByte } = header.base;
+    if (!root || isContinuationPath(root) || seen.has(source) || !bySegment.get(target)
+        || !Number.isSafeInteger(endOrdinal) || endOrdinal <= 0
+        || !Number.isSafeInteger(endByte) || endByte <= 0
+        || (header.ordinal != null && header.ordinal !== endOrdinal)) return {};
+    seen.add(source);
+    const row = index?.threads.get(source) ?? indexedSessions(source, [source])?.threads.get(source);
+    if (row && (isInternalThread(row) || indexedRelationship(row).isSubagent)) return {};
+    const stat = await fs.stat(root);
+    header = await sessionHeader(root, stat);
+    if (!header) return {};
+    chain.push({ source, target, endOrdinal, endByte, root, stat });
+  }
+
+  const segments = [];
+  for (const { source, target, endOrdinal, endByte, root, stat } of chain.reverse()) {
+    if (threadIdFromPath(bySegment.get(target)) === source) {
+      const files = [...byId.get(source)].sort(segmentOrder);
+      for (const path of files) {
+        const id = segmentId(path);
+        if (bySegment.get(id) !== path) return {};
+        const info = path === root ? stat : await fs.stat(path);
+        const size = path.endsWith(".zst") ? null : info.size;
+        segments.push({ id, source, files, file: path, size, stat: info });
+        if (id === target) break;
+      }
+    } else {
+      const position = segments.findIndex(segment => segment.id === target);
+      if (position < 0) return {};
+      segments.length = position + 1;
+    }
+    const last = segments.at(-1);
+    if (last.id !== target || last.size !== null && endByte > last.size
+        || last.endOrdinal != null && (endOrdinal > last.endOrdinal || endByte > last.endByte
+          || (endOrdinal === last.endOrdinal) !== (endByte === last.endByte))
+        || endOrdinal <= (segments.at(-2)?.endOrdinal ?? 0)) return {};
+    Object.assign(last, { endOrdinal, endByte });
+  }
+  return { forkedFromId, segments, sources: chain.map(entry => entry.source),
+    base: segments.map(s => [s.id, s.endOrdinal, s.endByte]) };
+}
+
+async function parseForkPrefix(segments, hiddenIDs) {
+  const turns = [];
+  let state, ordinal = 0, offset = 0, previousID;
+  for (const segment of segments) {
+    const { file, id, source, stat, endByte, endOrdinal } = segment;
+    if (state?.id !== source) {
+      if (state?.turns.at(-1)?.status === "inProgress") return [];
+      state = sessionState(source, 0);
+    }
+    const parsed = await parseSessionFile(state, file, stat, null, true, endByte);
+    if (!parsed.header || isInternalThread(state) || state.isSubagent) return [];
+    const previous = parsed.header.base;
+    if (previous && (previous.thread_id !== previousID ||
+        previous.end_ordinal_exclusive !== ordinal || previous.end_byte_offset !== offset)) return [];
+    ordinal += parsed.ordinal;
+    offset = parsed.offset;
+    previousID = id;
+    if (offset !== parsed.position || endByte != null && (offset !== endByte || ordinal !== endOrdinal)) return [];
+    if (endByte != null) {
+      if (state.turns.at(-1)?.status === "inProgress") return [];
+      const visible = await visibleForkTurns(segment, state.turns, hiddenIDs);
+      if (!visible) return [];
+      turns.push(...visible);
+    }
+  }
+  return turns;
+}
+
+async function readForkPrefix(segments) {
+  if (!segments.length) return {};
+  // The filtered prefix also depends on restrictions written to continuations
+  // after the cut. Include their paths and revisions even when the cut is fixed.
+  const revisions = segments.map(s => [s.file, fileRevision(s.stat), s.endOrdinal, s.endByte]);
+  for (const { file, files, endByte } of segments) {
+    if (endByte == null || file === files.at(-1)) continue;
+    for (const tail of files.slice(files.indexOf(file) + 1)) revisions.push([tail, fileRevision(await fs.stat(tail))]);
+  }
+  const key = JSON.stringify(revisions);
+  const cached = prefixCache.get(key);
+  if (cached) return cached;
+  const hiddenIDs = [];
+  const turns = await parseForkPrefix(segments, hiddenIDs);
+  if (!turns.length) return {};
+  const bytes = historyBytes(turns) + historyBytes(hiddenIDs);
+  const entry = { turns, hiddenIDs, bytes };
+  if (bytes <= 16 * 1024 * 1024) {
+    prefixCache.set(key, entry);
+    let total = [...prefixCache.values()].reduce((sum, entry) => sum + entry.bytes, 0);
+    while (prefixCache.size > 4 || total > 16 * 1024 * 1024) {
+      const oldest = prefixCache.keys().next().value;
+      total -= prefixCache.get(oldest).bytes;
+      prefixCache.delete(oldest);
+    }
+  }
+  return entry;
+}
+
+async function visibleForkTurns(segment, turns, hiddenIDs) {
+  // Late display restrictions apply to inherited items, even though
+  // ordinary edits and tool output must stop at the original fork point.
+  if (segment.endByte === segment.size && segment.file === segment.files.at(-1)) return turns;
+  const hasImages = turns.some(t => t.items.some(item => item.type === "imageArtifact"));
+  if (!hasImages && !turns.some(t => t.items.some(item => item.type === "agentMessage"))) return turns;
+  // Summaries skip entire tool outputs, including trailing moderation.
+  await readRollout(segment.files, { includeTurns: hasImages });
+  const state = (hasImages ? detailCaches : threadSummaryCache).get(segment.files[0])?.state;
+  if (!state || state.isSubagent || isInternalThread(state)) return null;
+  return turns.map(turn => {
+    const source = state.turnMap.get(turn.id);
+    const replies = hiddenReplies.get(source), images = hiddenImages.get(source);
+    if (!replies && !images) return turn;
+    return { ...turn, items: turn.items.filter(item => {
+      if (item.type === "agentMessage") {
+        if (!replies?.has(item.id) && !replies?.has(replyFingerprint(item.text))) return true;
+      } else if (item.type !== "imageArtifact" || !images?.has(item.id)) return true;
+      hiddenIDs.push([turn.id, item.id]);
+      return false;
+    }) };
+  });
+}
+
+async function readProjectedThread(files, index, names, options, fork) {
   if (!index) return null;
   const id = threadIdFromPath(files[0]);
   const row = index.threads.get(id);
@@ -1104,7 +1331,7 @@ async function readProjectedThread(files, index, names, options) {
   const thread = {
     id, sessionId: row.session_id || id, ...relationship, historyMode: row.history_mode, modelProvider: row.model_provider,
     model: row.model, reasoningEffort: row.reasoning_effort, cliVersion: row.cli_version,
-    name: row.name || names.get(id) || null, preview: row.preview || relationship.agentNickname || "未命名对话",
+    name: row.name || names?.get(id) || null, preview: row.preview || relationship.agentNickname || "未命名对话",
     createdAt: row.created_at_ms / 1000, updatedAt, recencyAt: row.recency_at_ms / 1000 || updatedAt,
     isPinned: Boolean(row.is_pinned), cwd: row.cwd || "未指定项目目录", path: files.at(-1), status,
     syncRevision: segments.map(({ stat, projected }) => [stat.ino, stat.mtimeMs, stat.size, projected.items_revision].join(":")).join("|"),
@@ -1115,38 +1342,71 @@ async function readProjectedThread(files, index, names, options) {
       _agentStatusUpdatedAt: lifecycleTime(latest.completed_at || latest.started_at, row.updated_at_ms / 1000 || updatedAt) } : {}),
   };
   if (!options.includeTurns) return { thread, turns: [] };
-  const page = indexedTurns(segments, options, nativeItem);
+  // A continuation may finish an open turn in its previous segment. Use
+  // the streaming parser unless every inherited boundary is independent.
+  if (fork.segments?.some(segment => segment.endByte == null || segment.file !== segment.files.at(-1))) return null;
+  const page = indexedTurns(fork.segments?.length ? [...fork.segments, ...segments] : segments, options, nativeItem);
   if (!page) return null;
   if (!options.messagesOnly && last.size) thread.usage = await latestUsage(thread.path, last.size).catch(() => null) || thread.usage;
   return { thread, ...page };
 }
 
-async function readSessionGroup(files, index, names, options) {
+async function readSessionGroup(files, index, names, options, inventory) {
   const row = index?.threads.get(threadIdFromPath(files[0]));
   if (row && isInternalThread(row)) return null;
-  const projected = await readProjectedThread(files, index, names, options);
-  if (projected) return projected;
+  const relation = row && indexedRelationship(row);
+  const fork = options.includeTurns && !relation?.isSubagent && inventory
+    ? await forkSegments(files.find(file => !isContinuationPath(file)), inventory, index).catch(() => ({})) : {};
+  const projected = await readProjectedThread(files, index, names, options, fork);
+  if (projected) {
+    if (fork.forkedFromId) {
+      projected.thread.forkedFromId = fork.forkedFromId;
+      projected.inheritedSources = fork.sources;
+      projected.historyBase = fork.base;
+    }
+    return projected;
+  }
   // The item projection may lag while state_5 still knows the spawn source
   // or parent edge. Apply it to the result, never to the cached JSONL state.
-  const relation = row && indexedRelationship(row);
   const indexedChild = relation?.isSubagent ? { ...relation, sessionId: row.session_id } : undefined;
-  const detail = await readCliThread(files, { ...options, indexedChild });
+  const detail = await readCliThread(files, { ...options, indexedChild, names });
   if (isInternalThread(detail.thread)) return null;
+  if (fork.forkedFromId && detail.thread.canAcceptDirectInput) {
+    const { turns: prefix = [], hiddenIDs = [] } = await readForkPrefix(fork.segments).catch(() => ({}));
+    const turns = [...prefix, ...detail.turns];
+    if (new Set(turns.map(turn => turn.id)).size === turns.length) {
+      return { ...detail, thread: { ...detail.thread, forkedFromId: fork.forkedFromId, turns }, turns, inheritedSources: fork.sources,
+        historyBase: prefix.length ? [...fork.base, ...hiddenIDs] : [] };
+    }
+  }
   return detail;
 }
 
-export async function listCliThreads({ archived = false, includeSubagents = config.includeSubagents, includeArchivedSubagents = false } = {}) {
-  const archiveSet = await readArchiveSet();
-  const files = await findSessionFiles();
-  const groups = Map.groupBy(files, threadIdFromPath);
-  const index = indexedSessions();
+function isNativeArchive(group, index, id) {
   const inArchive = file => {
     const relative = path.relative(ARCHIVED_SESSION_DIR, file);
     return relative && !relative.startsWith("..") && !path.isAbsolute(relative);
   };
+  // An archived segment alone cannot hide an active continuation.
+  return group.every(inArchive) || group.some(inArchive) && index?.threads.get(id)?.archived;
+}
+
+export async function listCliThreads({ archived = false, fresh = false, includeSubagents = config.includeSubagents, includeArchivedSubagents = false } = {}) {
+  if (archived || fresh) {
+    // A new child or native restore can precede the matching file watch event.
+    await sessionScan;
+    sessionInventoryVersion++;
+  }
+  const archiveSet = await readArchiveSet();
+  const nativeArchives = new Set();
+  const files = await findSessionFiles();
+  const groups = Map.groupBy(files, threadIdFromPath);
+  const index = indexedSessions();
   for (const [id, group] of groups) {
-    // An archived segment alone cannot hide an active continuation.
-    if (group.every(inArchive) || group.some(inArchive) && index?.threads.get(id)?.archived) archiveSet.add(id);
+    if (isNativeArchive(group, index, id)) {
+      archiveSet.add(id);
+      nativeArchives.add(id);
+    }
   }
   const presentFiles = new Set(files);
   for (const key of threadSummaryCache.keys()) if (!presentFiles.has(key)) threadSummaryCache.delete(key);
@@ -1154,27 +1414,36 @@ export async function listCliThreads({ archived = false, includeSubagents = conf
     .filter(([id]) => archived === null || includeArchivedSubagents || (archived ? archiveSet.has(id) : !archiveSet.has(id)))
     .map(([, group]) => group);
   const settled = [];
-  const names = await readSessionIndexNames();
   // Bound concurrent buffers when histories contain large inline images.
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(4, groupedFiles.length) }, async () => {
     while (next < groupedFiles.length) {
       const group = groupedFiles[next++];
       try {
-        const row = index?.threads.get(threadIdFromPath(group[0]));
-        const result = await readSessionGroup(group, index, names, { includeTurns: false });
-        if (!result) continue;
-        if (row && !row.thread_source && result.thread.canAcceptDirectInput && !result.thread.name && result.thread.preview === "未命名对话"
-            && result.thread.status.type !== "active") continue;
-        settled.push(result.thread);
+        const result = await readSessionGroup(group, index, null, { includeTurns: false });
+        if (result) settled.push(result.thread);
       } catch { /* A file may have rotated between the directory scan and stat. */ }
     }
   }));
-  const visible = settled
+  // Read one title snapshot after scanning. A rename arriving mid-scan
+  // applies to the entire list, without an index stat per rollout.
+  const names = await readSessionIndexNames();
+  const visible = settled.flatMap(thread => {
+    const row = index?.threads.get(thread.id);
+    const name = row?.name || names.get(thread.id) || thread.name;
+    if (row && !row.thread_source && thread.canAcceptDirectInput && !name && thread.preview === "未命名对话"
+        && thread.status.type !== "active") return [];
+    return [name === thread.name ? thread : { ...thread, name }];
+  })
     .filter((thread) => includeSubagents || !threadRelationship(thread).isSubagent)
     .filter((thread) => archived === null || includeArchivedSubagents && threadRelationship(thread).isSubagent || (archived ? archiveSet.has(thread.id) : !archiveSet.has(thread.id)))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   if (index && includeSubagents) addIndexedAgentStates(visible, id => groups.get(id).map(segmentId));
+  if (archived) {
+    for (const thread of visible) if (thread.canAcceptDirectInput !== false && !threadRelationship(thread).isSubagent) {
+      thread.archiveScope = nativeArchives.has(thread.id) ? "codex" : "cloudex";
+    }
+  }
   return visible;
 }
 
@@ -1183,6 +1452,7 @@ export function watchCliSessions(onChange, {
   onMetadataChange,
 } = {}) {
   const watchers = new Map();
+  const observations = new Map();
   const sessionDir = path.resolve(config.codexSessionsDir);
   let stopped = false;
   let inventoryTimer;
@@ -1220,13 +1490,47 @@ export function watchCliSessions(onChange, {
     watchers.delete(watcher);
     watcher.close();
   }
+  // A native notification and the fallback poll often see the same append.
+  // Take the signature *before* publishing. Sampling afterwards could mark
+  // the next, silent write as already delivered.
+  const signature = stat => stat ? `${stat.dev}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}` : "missing";
+  async function sample(candidate, state, native = false) {
+    if (state.reading) {
+      if (native) state.again = true;
+      return;
+    }
+    state.reading = true;
+    const stat = await fs.stat(candidate).catch(() => null);
+    state.reading = false;
+    if (stopped) return;
+    const previous = state.signature;
+    state.signature = signature(stat);
+    if ((native && (!state.notified || !stat)) || (previous !== undefined && previous !== state.signature)) {
+      state.notified = true;
+      changed(!stat || stat.isDirectory() ? "rename" : "change", candidate);
+    }
+    // A signal received during stat can refer to a later version. Recheck
+    // without waiting for the next poll or blocking other paths.
+    if (state.again) {
+      state.again = false;
+      void sample(candidate, state, true);
+    }
+  }
+  function sessionChanged(event, candidate) {
+    const state = observations.get(candidate);
+    if (!state || !threadIdFromPath(candidate)) return changed(event, candidate);
+    // A macOS append may be reported as a rename. Invalidate discovery
+    // immediately as for a rotation, but publish the sampled version once.
+    if (event === "rename") sessionInventoryVersion += 1;
+    void sample(candidate, state, true);
+  }
   let sessionWatcher;
   let archiveSessionWatcher;
   function attachSessions() {
     if (sessionWatcher) close(sessionWatcher);
     if (archiveSessionWatcher) close(archiveSessionWatcher);
-    if (!stopped) sessionWatcher = attach(sessionDir, true, changed);
-    if (!stopped) archiveSessionWatcher = attach(ARCHIVED_SESSION_DIR, true, changed);
+    if (!stopped) sessionWatcher = attach(sessionDir, true, sessionChanged);
+    if (!stopped) archiveSessionWatcher = attach(ARCHIVED_SESSION_DIR, true, sessionChanged);
   }
   sessionInventoryVersion += 1;
   attachSessions();
@@ -1247,8 +1551,6 @@ export function watchCliSessions(onChange, {
     while (!attach(parent, parent !== directory, listener) && path.dirname(parent) !== parent) parent = path.dirname(parent);
   }
   let pollInFlight = false;
-  let signatures = new Map();
-  const signature = (stat) => stat ? `${stat.dev}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}` : "missing";
   async function pollObservedFiles() {
     if (stopped || pollInFlight) return;
     pollInFlight = true;
@@ -1275,17 +1577,11 @@ export function watchCliSessions(onChange, {
           candidates.add(directory);
         }
       }
-      const next = new Map();
-      await Promise.all([...candidates].map(async candidate => {
-        const stat = await fs.stat(candidate).catch(() => null);
-        const current = signature(stat);
-        next.set(candidate, current);
-        const previous = signatures.get(candidate) ?? known.get(candidate);
-        if (previous !== undefined && previous !== current && !stopped) {
-          changed(stat?.isDirectory() || !stat ? "rename" : "change", candidate);
-        }
+      for (const file of observations.keys()) if (!candidates.has(file)) observations.delete(file);
+      await Promise.all([...candidates].map(candidate => {
+        if (!observations.has(candidate)) observations.set(candidate, { signature: known.get(candidate) });
+        return sample(candidate, observations.get(candidate));
       }));
-      signatures = next;
     } finally { pollInFlight = false; }
   }
   // Recursive fs.watch can silently stall on existing macOS session trees.
@@ -1302,15 +1598,29 @@ export function watchCliSessions(onChange, {
   };
 }
 
-export async function cliMessageReader() {
+// SSE can reconnect from a disk snapshot before the first detail request.
+// Read only the lineage headers, never the entire chat, on that path.
+export async function cliForkSources(threadId) {
+  if (!sourceID.test(threadId)) return [];
+  await findSessionFiles();
+  const inventory = sessionFileSnapshot;
+  const file = inventory.bySegment.get(threadId);
+  if (!file || isContinuationPath(file)) return null;
+  const header = await sessionHeader(file, await fs.stat(file));
+  if (!header?.source) return [];
+  const fork = await forkSegments(file, inventory);
+  return fork.sources ?? null;
+}
+
+export async function cliMessageReader(filterTurns) {
   const byId = Map.groupBy(await findSessionFiles(), threadIdFromPath);
+  const inventory = sessionFileSnapshot;
   const index = indexedSessions();
-  const names = await readSessionIndexNames();
   return async id => {
     const files = byId.get(id);
     if (!files) return [];
-    const detail = await readSessionGroup(files, index, names, { includeTurns: true, messagesOnly: true });
-    return detail?.turns || [];
+    const detail = await readSessionGroup(files, index, null, { includeTurns: true, messagesOnly: true }, inventory);
+    return filterTurns && detail ? filterTurns(id, detail.turns, detail.inheritedSources) : detail?.turns || [];
   };
 }
 
@@ -1323,7 +1633,11 @@ export async function readCliThreadById(threadId, options = {}) {
     throw error;
   }
   const index = indexedSessions(threadId, matches.map(segmentId));
-  const result = await readSessionGroup(matches, index, await readSessionIndexNames(), { includeTurns: true, ...options });
+  if (options.requireUnarchived && (isNativeArchive(matches, index, threadId) || (await readArchiveSet()).has(threadId))) {
+    throw Object.assign(new Error("请先恢复已归档的会话，再继续队列"), { status: 409 });
+  }
+  const inventory = sessionFileSnapshot;
+  const result = await readSessionGroup(matches, index, await readSessionIndexNames(), { includeTurns: true, ...options }, inventory);
   if (!result) throw Object.assign(new Error("Internal Codex thread"), { status: 403 });
   return result;
 }

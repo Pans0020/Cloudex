@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { config } from "./config.js";
 import { commandActivity } from "./cli-sessions.js";
+import { localThreadPermissions } from "./cli-thread-archive.js";
 
 function now() { return Date.now() / 1000; }
 function words(value) { return String(value || "").trim().split(/\s+/).filter(Boolean); }
@@ -443,7 +444,11 @@ export class ClaudeProvider {
   }
 
   summary(thread) {
-    return { id: thread.id, name: thread.name || null, preview: preview(thread.turns || []), cwd: thread.cwd, model: thread.model || null, usage: thread.usage || null, provider: "claude", modelProvider: "claude", createdAt: thread.createdAt, updatedAt: thread.updatedAt, syncRevision: String(thread.updatedAt || 0), source: "claude-code", threadSource: "cloudex-claude", status: thread.status || { type: "idle" }, canAcceptDirectInput: thread.status?.type !== "active" };
+    return { id: thread.id, name: thread.name || null, preview: preview(thread.turns || []), cwd: thread.cwd,
+      model: thread.model || null, usage: thread.usage || null, provider: "claude", modelProvider: "claude",
+      createdAt: thread.createdAt, updatedAt: thread.updatedAt, syncRevision: String(thread.updatedAt || 0),
+      source: "claude-code", threadSource: "cloudex-claude", status: thread.status || { type: "idle" },
+      ...localThreadPermissions(thread, "claude") };
   }
 
   async listThreads({ archived = false } = {}) {
@@ -520,6 +525,16 @@ export class ClaudeProvider {
   }
 
   async stopThread(id) { const child = this.children.get(id); if (!child) return false; child.kill("SIGTERM"); return true; }
-  async archiveThread(id) { const thread = (await this.load()).threads.find((candidate) => candidate.id === id); if (!thread) { const error = new Error("Claude Code session was not found"); error.status = 404; throw error; } thread.archived = true; thread.updatedAt = now(); await this.persist(); return { archived: true, threadId: id }; }
+  async archiveThread(id) {
+    const thread = (await this.load()).threads.find(candidate => candidate.id === id);
+    if (!thread) throw Object.assign(new Error("Claude Code session was not found"), { status: 404 });
+    if (this.children.has(id) || thread.status?.type === "active") {
+      throw Object.assign(new Error("A task is still in progress"), { status: 409 });
+    }
+    thread.archived = true;
+    thread.updatedAt = now();
+    await this.persist();
+    return { archived: true, threadId: id };
+  }
   async stop() { for (const child of this.children.values()) child.kill("SIGTERM"); this.children.clear(); }
 }

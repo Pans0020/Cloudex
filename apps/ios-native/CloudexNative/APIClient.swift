@@ -44,15 +44,28 @@ final class CloudexRedirectPolicy: NSObject, URLSessionTaskDelegate {
 struct APIClient {
     let serverURL: String
     let token: String
+    private let profileID: String
+    var profileScope: String { "profile:" + profileID }
     let cacheScope: String
+    private let directoryScope: UUID?
     private let session: URLSession
 
-    init(serverURL: String, token: String, profileID: String? = nil, session: URLSession = .shared) {
+    init(serverURL: String, token: String, profileID: String? = nil, directoryScope: UUID? = nil,
+         session: URLSession = .shared) {
         self.serverURL = serverURL
         self.token = token
+        self.directoryScope = directoryScope
         // Never key cached files by a shared URL or include a credential in the key.
-        cacheScope = "profile:" + (profileID ?? UUID().uuidString)
+        let id = profileID ?? UUID().uuidString
+        self.profileID = id
+        let profile = "profile:" + id
+        cacheScope = directoryScope.map { "directory:\($0.uuidString.lowercased())|\(profile)" } ?? profile
         self.session = session
+    }
+
+    func scoped(to scope: UUID?) -> APIClient {
+        if directoryScope == scope { return self }
+        return APIClient(serverURL: serverURL, token: token, profileID: profileID, directoryScope: scope, session: session)
     }
 
     private var normalizedBaseURL: String {
@@ -69,7 +82,11 @@ struct APIClient {
               var components = URLComponents(string: normalizedBaseURL + path) else {
             throw APIClientError.invalidServerURL
         }
-        if !queryItems.isEmpty { components.queryItems = queryItems }
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+            // URLSearchParams on the controller treats a literal '+' as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         guard let url = components.url else { throw APIClientError.invalidServerURL }
         return url
     }
@@ -95,15 +112,34 @@ struct APIClient {
         return "/api/approvals/\(encoded)/respond"
     }
 
-    func get<T: Decodable>(_ path: String, queryItems: [URLQueryItem] = [], timeout: TimeInterval = 15) async throws -> T {
+    private func makeRequest(_ path: String, method: String, queryItems: [URLQueryItem] = []) throws -> URLRequest {
         var request = URLRequest(url: try makeURL(path: path, queryItems: queryItems))
-        request.httpMethod = "GET"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpMethod = method
+        if method == "GET" { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        // Discovery must still work after the server switches directories.
+        let discovery = method == "GET" && (path == "/api/projects" || path == "/api/health" || path == "/api/events")
+        if let directoryScope, !discovery {
+            request.setValue(directoryScope.uuidString.lowercased(), forHTTPHeaderField: "X-Cloudex-Directory-Scope")
+        }
+        return request
+    }
+
+    func eventStreamRequest(_ path: String, queryItems: [URLQueryItem] = []) throws -> URLRequest {
+        var request = try makeRequest(path, method: "GET", queryItems: queryItems)
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        return request
+    }
+
+    func get<T: Decodable>(_ path: String, queryItems: [URLQueryItem] = [], timeout: TimeInterval = 15) async throws -> T {
+        let request = try makeRequest(path, method: "GET", queryItems: queryItems)
         return try await send(request, timeout: timeout)
     }
 
     // Reads can race routes safely; a dead LAN must not delay a working VPN.
     static func getFirstAvailable<T: Decodable>(_ path: String, servers: [String], token: String,
+                                                directoryScope: UUID? = nil,
                                                 queryItems: [URLQueryItem] = [],
                                                 timeout: TimeInterval = 15, session: URLSession = .shared) async throws -> (APIClient, T) {
         try await withThrowingTaskGroup(of: (APIClient, Result<T, Error>).self) { group in
@@ -112,7 +148,7 @@ struct APIClient {
             defer { headStart?.cancel() }
             for (index, server) in servers.enumerated() {
                 group.addTask {
-                    let client = APIClient(serverURL: server, token: token, session: session)
+                    let client = APIClient(serverURL: server, token: token, directoryScope: directoryScope, session: session)
                     do {
                         if index > 0 { try? await headStart?.value }
                         try Task.checkCancellation()
@@ -139,21 +175,15 @@ struct APIClient {
 
     func post<T: Decodable>(_ path: String, json: [String: Any] = [:],
                             queryItems: [URLQueryItem] = []) async throws -> T {
-        var request = URLRequest(url: try makeURL(path: path, queryItems: queryItems))
-        request.httpMethod = "POST"
+        var request = try makeRequest(path, method: "POST", queryItems: queryItems)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: json)
         return try await send(request)
     }
 
     func download(_ path: String, queryItems: [URLQueryItem] = []) async throws -> Data {
-        var request = URLRequest(url: try makeURL(path: path, queryItems: queryItems))
-        request.httpMethod = "GET"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        var request = try makeRequest(path, method: "GET", queryItems: queryItems)
         request.timeoutInterval = 30
-        if !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
         let (data, response) = try await session.data(for: request, delegate: CloudexRedirectPolicy.shared)
         guard let http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
@@ -165,11 +195,9 @@ struct APIClient {
     }
 
     func uploadImage(_ data: Data) async throws -> RemoteFileEntry {
-        var request = URLRequest(url: try makeURL(path: "/api/uploads/image"))
-        request.httpMethod = "POST"
+        var request = try makeRequest("/api/uploads/image", method: "POST")
         request.timeoutInterval = 30
         request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let (responseData, response) = try await session.upload(for: request, from: data, delegate: CloudexRedirectPolicy.shared)
         guard let http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
         guard http.statusCode == 201 else {
@@ -184,14 +212,14 @@ struct APIClient {
         // A cold history read and the server's 30-second write RPC can exceed 6s.
         request.timeoutInterval = timeout ?? (request.httpMethod == "GET" ? 15 : 45)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
         let (data, response) = try await session.data(for: request, delegate: CloudexRedirectPolicy.shared)
         guard let http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let message = object?["error"] as? String ?? String(data: data, encoding: .utf8) ?? ""
+            var message = object?["error"] as? String ?? String(data: data, encoding: .utf8) ?? ""
+            if object?["queuePaused"] as? Bool == true {
+                message += "\n" + cloudexLocalized("队列已暂停，请刷新核对归档结果，确认后再继续队列。")
+            }
             if let unconfirmed = object?["sendUnconfirmed"] as? Bool {
                 throw APIClientError.submission(message: message, unconfirmed: unconfirmed)
             }
@@ -211,8 +239,8 @@ struct ThreadStreamLease {
     private let id = UUID().uuidString
     private var queryItem: URLQueryItem { URLQueryItem(name: "leaseId", value: id) }
 
-    func url(using client: APIClient) throws -> URL {
-        try client.makeURL(path: client.threadPath(threadID, action: "stream"),
+    func request(using client: APIClient) throws -> URLRequest {
+        try client.eventStreamRequest(client.threadPath(threadID, action: "stream"),
             queryItems: [URLQueryItem(name: "lease", value: "1"), queryItem, URLQueryItem(name: "view", value: "mobile")])
     }
 
@@ -224,19 +252,38 @@ struct ThreadStreamLease {
 #if DEBUG
 // Local-only transport for the profile handoff test. No DNS or sockets.
 final class RouteHandoffFixture: URLProtocol {
+    static let directoryScope = UUID()
     static let events = AsyncStream.makeStream(of: URLRequest.self)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.events.continuation.yield(request)
+        if request.url?.host == "sleeping.invalid" { return } // Hangs until the page cancels it.
         guard let url = request.url, url.host == "alternate.invalid" else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
-        let reply = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let scoped = ["Bearer cold-route", "Bearer fast-test"].contains(request.value(forHTTPHeaderField: "Authorization") ?? "")
+        let scope = request.value(forHTTPHeaderField: "X-Cloudex-Directory-Scope")
+        let mismatch = scoped && ["/api/inputs", "/api/approvals"].contains(url.path)
+            && scope != Self.directoryScope.uuidString.lowercased()
+        let reply = HTTPURLResponse(url: url, statusCode: mismatch ? 409 : 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
-        let body = url.path == "/api/threads/route-thread"
-            ? #"{"thread":{"id":"route-thread"},"turns":[],"syncToken":"home"}"# : #"{"data":[]}"#
+        let body: String
+        switch url.path {
+        case "/api/threads/route-thread":
+            body = #"{"thread":{"id":"route-thread"},"turns":[],"syncToken":"home"}"#
+        case "/api/health":
+            body = #"{"ok":true,"pendingApprovalCount":1,"pendingInputCount":1}"#
+        case "/api/projects":
+            let scope = scoped ? #""directoryScope":"\#(Self.directoryScope)","# : ""
+            body = #"{\#(scope)"data":[{"id":"one","name":"First","cwd":"/sample","threads":[{"id":"route-thread","subagents":[{"id":"worker","parentThreadId":"route-thread"}]},{"id":"question-thread","subagents":[{"id":"helper","parentThreadId":"question-thread"}]}]}]}"#
+        case "/api/inputs":
+            body = #"{"data":[{"id":"question","method":"item/tool/requestUserInput","threadId":"helper"}]}"#
+        case "/api/approvals":
+            body = #"{"data":[{"id":"approval","method":"item/commandExecution/requestApproval","kind":"humanCommand","threadId":"worker","requestKey":"new-key"}]}"#
+        default: body = #"{"data":[]}"#
+        }
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }

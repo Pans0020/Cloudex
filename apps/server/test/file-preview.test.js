@@ -1,5 +1,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -49,6 +51,55 @@ test("file preview verifies auth, canonical roots, HTML boundary and size", asyn
   const large = path.join(allowed, "large.bin"); const file = await fs.open(large, "w");
   await file.truncate(50 * 1024 * 1024 + 1); await file.close();
   assert.equal((await get(large)).code, 413);
+});
+
+test("review identifies the raw working file when hidden lines change without changing the line count", async t => {
+  const repo = path.join(allowed, "review");
+  const file = path.join(repo, "map.txt");
+  await fs.mkdir(repo);
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "core.autocrlf=false", ...args], { cwd: repo });
+  git("init", "-b", "main");
+  const contents = "旧标题\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n";
+  await fs.writeFile(file, contents);
+  await fs.writeFile(path.join(repo, "deleted.txt"), "old");
+  git("add", ".");
+  git("commit", "-m", "base");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  await fs.unlink(path.join(repo, "deleted.txt"));
+  await fs.writeFile(path.join(repo, "empty.txt"), "");
+  await fs.writeFile(path.join(repo, "image.bin"), Buffer.from([0, 1]));
+  const outside = path.join(root, "outside.txt");
+  await fs.writeFile(outside, "outside");
+  await fs.symlink(outside, path.join(repo, "link"));
+  const reads = t.mock.method(fs, "readFile");
+  assert.equal((await request("/api/review", { file: repo, auth: false })).code, 401);
+  async function review(bytes) {
+    await fs.writeFile(file, bytes);
+    const result = await request("/api/review", { file: repo });
+    assert.equal(result.code, 200);
+    const { files } = JSON.parse(result.data);
+    const map = files.find(item => item.path === "map.txt");
+    assert.equal(map.oldLineCount, 8);
+    assert.equal(map.newLineCount, 8);
+    assert.equal(map.newContentSHA256, createHash("sha256").update(bytes).digest("hex"));
+    const empty = files.find(item => item.path === "empty.txt");
+    assert.equal(empty.newLineCount, 0);
+    assert.equal(empty.newContentSHA256, createHash("sha256").digest("hex"));
+    for (const name of ["deleted.txt", "image.bin", "link"]) {
+      const entry = files.find(item => item.path === name);
+      assert.equal(entry.newLineCount, null);
+      assert.equal(entry.newContentSHA256, undefined);
+    }
+    return map;
+  }
+  const next = contents.replace("旧", "新");
+  const before = await review(next);
+  assert.ok(!before.lines.some(line => line.lineNumber === 8));
+  const after = await review(next.replace("8\r\n", "9"));
+  assert.notEqual(before.newContentSHA256, after.newContentSHA256);
+  assert.equal(reads.mock.calls.filter(call => path.basename(call.arguments[0]) === "map.txt").length, 2);
+  assert.ok(!reads.mock.calls.some(call => ["link", "outside.txt"].includes(path.basename(call.arguments[0]))));
 });
 
 test("listing, review, cwd and all providers reject links outside file roots before any write", async t => {

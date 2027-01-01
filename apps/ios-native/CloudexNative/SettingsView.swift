@@ -23,16 +23,16 @@ struct SettingsView: View {
                         .accessibilityLabel("显示历史过程入口")
                     Toggle("思考摘要", isOn: $viewModel.chatDetails.thinking)
                         .accessibilityLabel("显示思考摘要")
-                    Toggle("工具调用与文件改动", isOn: $viewModel.chatDetails.tools)
+                    Toggle("对话中的工具与改动", isOn: $viewModel.chatDetails.tools)
                         .accessibilityLabel("显示工具调用与文件改动")
-                    Toggle("中间进展", isOn: $viewModel.chatDetails.progress)
+                    Toggle("对话中的中间进展", isOn: $viewModel.chatDetails.progress)
                         .accessibilityLabel("显示中间进展")
                     Toggle("时间与 Token 用量", isOn: $viewModel.chatDetails.statistics)
                         .accessibilityLabel("显示时间与 Token 用量")
                 } header: {
                     Text("对话显示").foregroundStyle(CloudexTheme.secondary)
                 } footer: {
-                    Text("只影响本机。回复、附件、错误和确认请求始终可见。")
+                    Text("开启历史过程入口后，点开过程或子智能体即可看到工具和进展。关闭后，子智能体沿用主对话的显示设置。")
                         .foregroundStyle(CloudexTheme.secondary)
                 }
                 .listRowInsets(toggleInsets)
@@ -115,46 +115,60 @@ struct SettingsView: View {
         }
     }
 
-    private let toggleInsets = EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 14)
+    private let toggleInsets = EdgeInsets(top: 8, leading: CloudexTheme.inset, bottom: 8, trailing: CloudexTheme.inset)
+
+    private func connectionIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.title3.weight(.medium))
+            .foregroundStyle(CloudexTheme.accent)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .frame(width: CloudexTheme.iconSize, height: CloudexTheme.iconSize)
+            .accessibilityHidden(true)
+    }
 
     private var connectionSection: some View {
         let others = viewModel.serverProfiles.filter { $0.id != viewModel.selectedServerProfileID }
-        let iconSize: CGFloat = 44
         return Section {
+            if viewModel.activeServerProfile != nil || viewModel.isConnected {
+                NavigationLink {
+                    SyncStatusView(diagnostics: viewModel.syncDiagnostics)
+                } label: {
+                    HStack(spacing: 12) {
+                        connectionIcon("waveform.path.ecg")
+                        Text("同步状态")
+                    }
+                }
+                .accessibilityIdentifier("sync-diagnostics")
+            }
             Button {
                 showingQRCodeScanner = true
             } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(CloudexTheme.onAction)
-                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                        .frame(width: iconSize, height: iconSize)
-                        .background(CloudexTheme.accent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .accessibilityHidden(true)
+                HStack(spacing: 12) {
+                    connectionIcon("qrcode.viewfinder")
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("扫描服务器二维码").font(.headline)
+                        Text("扫描服务器二维码")
                         Text("在电脑终端运行 cloudex pair")
                             .font(.footnote)
                             .foregroundStyle(CloudexTheme.secondary)
                     }
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
                 }
-                .padding(.vertical, 6)
+                .frame(minHeight: CloudexTheme.actionSize)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CloudexPressStyle())
             .disabled(isConnecting)
             Button {
                 showingNewProfile = true
             } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: "plus").dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                        .frame(width: iconSize).accessibilityHidden(true)
+                HStack(spacing: 12) {
+                    connectionIcon("plus")
                     Text("手动添加服务器")
                 }
             }
@@ -171,23 +185,24 @@ struct SettingsView: View {
                                     Text(profile.name).fontWeight(.medium)
                                     Text(profile.preferredURL)
                                         .font(.footnote)
-                                        .lineLimit(1)
+                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                                         .truncationMode(.middle)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(CloudexTheme.secondary)
                                 }
                                 Spacer(minLength: 0)
                                 Image(systemName: "pencil").foregroundStyle(.secondary).accessibilityHidden(true)
                             }
+                            .multilineTextAlignment(.leading)
+                            .frame(minHeight: CloudexTheme.actionSize)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(CloudexPressStyle())
                         .disabled(isConnecting)
                         .accessibilityHint("编辑服务器")
                     }
                 } label: {
-                    HStack(spacing: 14) {
-                        Image(systemName: "server.rack").dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                            .frame(width: iconSize).accessibilityHidden(true)
+                    HStack(spacing: 12) {
+                        connectionIcon("server.rack")
                         Text("其他服务器")
                     }
                 }
@@ -209,13 +224,16 @@ struct SettingsView: View {
                         Spacer(minLength: 0)
                         Image(systemName: "square.and.pencil")
                             .font(.title3)
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .foregroundStyle(CloudexTheme.accent)
+                            .frame(width: CloudexTheme.actionSize, height: CloudexTheme.actionSize)
+                            .background(CloudexTheme.surface, in: Circle())
                             .accessibilityHidden(true)
                     }
                     .multilineTextAlignment(.leading)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 .textCase(nil)
                 .disabled(isConnecting)
                 .accessibilityHint("编辑服务器")
@@ -243,13 +261,121 @@ struct SettingsView: View {
             if isConnecting || (!viewModel.isConnected && viewModel.isRefreshing) {
                 Label("正在连接…", systemImage: "clock").foregroundStyle(CloudexTheme.secondary)
             } else if viewModel.isConnected {
-                Label(cloudexLocalized("已连接 · %@", viewModel.activeConnectionTitle), systemImage: "checkmark.circle.fill")
+                Label(cloudexLocalized("主机可达 · %@", viewModel.activeConnectionTitle), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(CloudexTheme.accent)
             } else {
                 Label("未连接", systemImage: "exclamationmark.circle").foregroundStyle(CloudexTheme.attention)
             }
         }
         .font(.subheadline.weight(.medium))
+    }
+}
+
+private struct SyncStatusView: View {
+    @EnvironmentObject private var viewModel: AppViewModel
+    @ObservedObject var diagnostics: SyncDiagnostics
+
+    var body: some View {
+        Form {
+            Section {
+                status("当前连接", viewModel.isConnected, yes: "已连接", no: "未连接", id: "sync-connection")
+                status("最近一次健康检查", diagnostics.reachability, yes: "可达", no: "检查失败",
+                       unknown: "尚未检查", id: "sync-host")
+                row("当前线路", viewModel.activeConnectionTitle, id: "sync-route")
+                if diagnostics.checkedAt != nil { row("上次检查", checkedAt, id: "sync-checked-at") }
+                if let elapsed = diagnostics.elapsedMs {
+                    row("检查耗时", cloudexLocalized("%lld 毫秒", Int64(elapsed)), id: "sync-elapsed")
+                }
+            } header: {
+                if viewModel.activeServerProfile != nil {
+                    Text(viewModel.serverProfileTitle).textCase(nil).foregroundStyle(CloudexTheme.secondary)
+                }
+            } footer: {
+                if diagnostics.elapsedMs != nil {
+                    Text("检查耗时包括网络请求和切换线路的时间。").foregroundStyle(CloudexTheme.secondary)
+                }
+            }
+            .listRowBackground(CloudexTheme.surface)
+
+            Section {
+                status("全局事件", viewModel.globalStreamOpen, yes: "已订阅", no: "未订阅", id: "sync-global-stream")
+                status("当前对话", viewModel.selectedThreadStreamOpen, yes: "已订阅", no: "未订阅",
+                       unknown: "未选择对话", id: "sync-thread-stream")
+            } header: {
+                Text("事件订阅").foregroundStyle(CloudexTheme.secondary)
+            } footer: {
+                Text("主机收到新内容后才会推送。桌面版和 CLI 的回复可能分批显示。")
+                    .foregroundStyle(CloudexTheme.secondary)
+            }
+            .listRowBackground(CloudexTheme.surface)
+
+            if viewModel.selectedAgentProvider == .codex {
+                Section {
+                    status("控制通道", diagnostics.codexConnected, yes: "已连接", no: "未连接", id: "sync-codex")
+                    row("历史来源", historySource, id: "sync-history")
+                    if diagnostics.historySource == "cli-local" {
+                        status("读取压缩记录", diagnostics.compressedHistory, yes: "支持", no: "不支持",
+                               id: "sync-compressed")
+                    }
+                } header: {
+                    Text(verbatim: "Codex").textCase(nil).foregroundStyle(CloudexTheme.secondary)
+                } footer: {
+                    if diagnostics.historySource == "cli-local" {
+                        Text("读取主机本地记录不依赖 Codex 控制通道。").foregroundStyle(CloudexTheme.secondary)
+                    }
+                }
+                .listRowBackground(CloudexTheme.surface)
+            }
+        }
+        .listSectionSpacing(12)
+        .scrollContentBackground(.hidden)
+        .background(CloudexTheme.homeCanvas)
+        .navigationTitle("同步状态")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var checkedAt: String {
+        guard let date = diagnostics.checkedAt else { return cloudexLocalized("尚未检查") }
+        return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .standard)
+    }
+
+    private var historySource: String {
+        switch diagnostics.historySource {
+        case "cli-local": cloudexLocalized("主机本地记录")
+        case "api-only": "Codex app-server"
+        default: cloudexLocalized("未知")
+        }
+    }
+
+    private func status(_ title: String, _ state: Bool?, yes: String, no: String,
+                        unknown: String = "未知", id: String) -> some View {
+        let value = state.map { $0 ? yes : no } ?? unknown
+        return row(title, cloudexLocalized(value), state: state, id: id)
+    }
+
+    private func row(_ title: String, _ value: String, state: Bool? = nil, id: String) -> some View {
+        let label = cloudexLocalized(title)
+        return LabeledContent {
+            if let state {
+                HStack(spacing: 6) {
+                    Image(systemName: state ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .accessibilityHidden(true)
+                    Text(value).fontWeight(.medium)
+                }
+                .foregroundStyle(state ? CloudexTheme.accent : CloudexTheme.attention)
+            } else {
+                Text(value).monospacedDigit().foregroundStyle(CloudexTheme.secondary)
+            }
+        } label: {
+            Text(label)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(value)
+        .accessibilityAddTraits(.isStaticText)
+        .accessibilityIdentifier(id)
     }
 }
 
@@ -321,75 +447,101 @@ private struct ServerPairingSheets: ViewModifier {
 }
 
 struct FirstConnectionView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var showingNewProfile = false
     @State private var showingQRCodeScanner = false
     @State private var isConnecting = false
     @State private var copiedCommand = false
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 24) {
             Image(systemName: "laptopcomputer.and.iphone")
-                .font(.system(size: 55, weight: .light))
+                .font(.system(size: 48, weight: .regular))
+                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(CloudexTheme.accent)
-                .frame(height: 88)
+                .frame(width: 104, height: 104)
+                .background(CloudexTheme.selectedFill, in: Circle())
                 .accessibilityHidden(true)
 
-            Text("连接电脑")
-                .font(.title2.bold())
-                .accessibilityAddTraits(.isHeader)
-            Text("在电脑终端运行以下命令，然后扫描显示的二维码。")
-                .font(.body)
-                .foregroundStyle(CloudexTheme.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 8) {
+                Text("连接电脑")
+                    .font(.title.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text("在电脑终端运行以下命令，然后扫描显示的二维码。")
+                    .font(.body)
+                    .foregroundStyle(CloudexTheme.secondary)
+            }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
 
             Button {
                 UIPasteboard.general.string = "cloudex pair"
                 copiedCommand = true
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "chevron.right").font(.footnote.bold())
-                    Text(verbatim: "cloudex pair").font(.body.monospaced()).foregroundStyle(.primary)
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(CloudexTheme.accent)
+                    }
+                    Text(verbatim: "cloudex pair")
+                        .font(.body.monospaced().weight(.medium))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
+                        .foregroundStyle(CloudexTheme.accent)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 }
-                .foregroundStyle(CloudexTheme.accent)
-                .padding(.horizontal, 16).padding(.vertical, 14)
-                .background(CloudexTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                .padding(CloudexTheme.inset)
+                .cloudexSurface(radius: CloudexTheme.inset)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CloudexPressStyle())
             .accessibilityLabel(cloudexLocalized(copiedCommand ? "已复制" : "复制命令"))
             .accessibilityValue("cloudex pair")
+            .sensoryFeedback(.success, trigger: copiedCommand) { _, new in new }
             .task(id: copiedCommand) {
                 guard copiedCommand else { return }
                 try? await Task.sleep(for: .seconds(2))
                 if !Task.isCancelled { copiedCommand = false }
             }
 
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 Button {
                     showingQRCodeScanner = true
                 } label: {
-                    Label("扫描服务器二维码", systemImage: "qrcode.viewfinder")
-                        .font(.headline)
-                        .foregroundStyle(CloudexTheme.onAction)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                        .frame(maxWidth: .infinity)
-                        .background(CloudexTheme.accent, in: Capsule())
+                    Group {
+                        if isConnecting {
+                            HStack {
+                                ProgressView().tint(CloudexTheme.onAction)
+                                Text("正在连接…")
+                            }
+                        } else {
+                            Label("扫描服务器二维码", systemImage: "qrcode.viewfinder")
+                        }
+                    }
+                    .font(.headline)
+                    .foregroundStyle(CloudexTheme.onAction)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(CloudexTheme.inset)
+                    .frame(maxWidth: .infinity)
+                    .background(CloudexTheme.accent, in: RoundedRectangle(cornerRadius: CloudexTheme.panelRadius))
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CloudexPressStyle())
                 Button { showingNewProfile = true } label: {
-                    Text("手动添加服务器").font(.body.weight(.medium)).frame(minHeight: 44)
+                    Text("手动添加服务器")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(CloudexTheme.accent)
+                        .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(CloudexPressStyle())
             }
-            .padding(.top, 12)
             .disabled(isConnecting)
         }
         .frame(maxWidth: 350)
-        .padding(.vertical, 34)
+        .padding(.vertical, 32)
         .modifier(ServerPairingSheets(showingNewProfile: $showingNewProfile,
                                       showingQRCodeScanner: $showingQRCodeScanner, isConnecting: $isConnecting))
     }
@@ -434,12 +586,14 @@ private struct ServerProfileEditorView: View {
         NavigationStack {
             Form {
                 Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("主机名称").font(.subheadline.weight(.medium)).accessibilityHidden(true)
-                        TextField("主机名称", text: $name, prompt: Text("留空时使用主机地址"))
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("主机名称").font(.subheadline.weight(.medium)).foregroundStyle(CloudexTheme.secondary)
+                            .accessibilityHidden(true)
+                        TextField("主机名称", text: $name, prompt: Text("留空时使用主机地址").foregroundStyle(CloudexTheme.secondary))
                             .autocorrectionDisabled()
+                            .frame(minHeight: CloudexTheme.actionSize)
                     }
-                    .padding(.vertical, 3)
+                    .listRowInsets(fieldInsets)
                     Picker("连接方式", selection: $mode) {
                         ForEach(ConnectionMode.allCases) { Text($0.title).tag($0) }
                     }
@@ -453,7 +607,7 @@ private struct ServerProfileEditorView: View {
                     Text("服务器地址").foregroundStyle(CloudexTheme.secondary)
                 } footer: {
                     if let addressError {
-                        Label(addressError, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                        Label(addressError, systemImage: "exclamationmark.circle").foregroundStyle(CloudexTheme.failure)
                     } else if mode == .automatic {
                         Text("至少填写一个地址。自动模式优先尝试局域网，也可通过 Tailscale 连接。")
                             .foregroundStyle(CloudexTheme.secondary)
@@ -462,7 +616,7 @@ private struct ServerProfileEditorView: View {
                 .listRowBackground(CloudexTheme.surface)
 
                 Section {
-                    SecureField("AUTH_TOKEN", text: $token)
+                    SecureField("AUTH_TOKEN", text: $token, prompt: Text(verbatim: "AUTH_TOKEN").foregroundStyle(CloudexTheme.secondary))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .privacySensitive()
@@ -486,7 +640,8 @@ private struct ServerProfileEditorView: View {
                     .listRowBackground(CloudexTheme.surface)
                 }
             }
-            .listSectionSpacing(18)
+            .listSectionSpacing(CloudexTheme.inset)
+            .contentMargins(.top, 16, for: .scrollContent)
             .scrollDismissesKeyboard(.interactively)
             .scrollContentBackground(.hidden)
             .background(CloudexTheme.homeCanvas)
@@ -540,15 +695,19 @@ private struct ServerProfileEditorView: View {
         }
     }
 
+    private let fieldInsets = EdgeInsets(top: 12, leading: CloudexTheme.inset, bottom: 4, trailing: CloudexTheme.inset)
+
     private func addressField(_ title: LocalizedStringKey, value: Binding<String>, example: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.subheadline.weight(.medium)).accessibilityHidden(true)
-            TextField(title, text: value, prompt: Text(verbatim: example))
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(CloudexTheme.secondary)
+                .accessibilityHidden(true)
+            TextField(title, text: value, prompt: Text(verbatim: example).foregroundStyle(CloudexTheme.secondary))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
+                .frame(minHeight: CloudexTheme.actionSize)
         }
-        .padding(.vertical, 3)
+        .listRowInsets(fieldInsets)
     }
 }
 

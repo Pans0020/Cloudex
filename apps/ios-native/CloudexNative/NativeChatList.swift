@@ -19,7 +19,7 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
     let loadingOlder: Bool
     let presentationKey: String
     let actions: ChatListActions
-    let onFollowingChanged: (Bool) -> Void
+    let onLatestVisibilityChanged: (Bool) -> Void
     let onLoadOlder: () -> Void
     @ViewBuilder let rowContent: (Row) -> RowView
 
@@ -31,8 +31,9 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             let item = NSCollectionLayoutItem(layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .estimated(120)))
             let group = NSCollectionLayoutGroup.vertical(layoutSize: item.layoutSize, subitems: [item])
             let section = NSCollectionLayoutSection(group: group)
-            section.interGroupSpacing = largeText ? 12 : 18
-            section.contentInsets = .init(top: largeText ? 12 : 16, leading: 16, bottom: largeText ? 6 : 12, trailing: 16)
+            section.interGroupSpacing = largeText ? 12 : 16
+            section.contentInsets = .init(top: largeText ? 12 : 16, leading: CloudexTheme.edge,
+                                          bottom: largeText ? 6 : 12, trailing: CloudexTheme.edge)
             return section
         }
         let view = ChatCollectionView(frame: .zero, collectionViewLayout: layout)
@@ -66,12 +67,17 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         var conversationID = ""
         var presentationKey = ""
         var following = true
+        private var latestVisible = true
         var positioned = false
         var applying = false
         var pendingUpdate: NativeChatList?
         var adjusting = false
         var requestedOlder = false
-        var pendingTarget: String?
+        private enum ScrollTarget {
+            case latest
+            case message(String)
+        }
+        private var pendingTarget: ScrollTarget?
         var anchor: (id: String, distance: CGFloat)?
 
         init(_ parent: NativeChatList) { self.parent = parent }
@@ -106,9 +112,8 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
             if switched {
                 conversationID = next.conversationID
                 positioned = false
-                let wasFollowing = following
                 following = true
-                if !wasFollowing { reportFollowing() }
+                reportLatestVisibility()
                 anchor = nil
                 pendingTarget = nil
                 requestedOlder = false
@@ -171,17 +176,17 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         func preservePosition() {
             following = false
             anchor = visibleAnchor()
-            reportFollowing()
+            reportLatestVisibility()
         }
 
         func scroll(to id: String?) {
             anchor = nil
-            pendingTarget = id
+            pendingTarget = id.map(ScrollTarget.message) ?? .latest
             following = id == nil
             view?.setContentOffset(view?.contentOffset ?? .zero, animated: false)
             if let pendingUpdate { update(pendingUpdate) }
             else { settlePosition() }
-            reportFollowing()
+            reportLatestVisibility()
         }
 
         func settlePosition() {
@@ -190,40 +195,48 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
                   !view.isDragging, !view.isDecelerating else { return }
             adjusting = true
             defer { adjusting = false }
-            if let target = pendingTarget, let path = dataSource.indexPath(for: target) {
+            if case .latest? = pendingTarget {
+                pendingTarget = nil
+                following = true
+                anchor = nil
+            } else if case .message(let target)? = pendingTarget, let path = dataSource.indexPath(for: target) {
+                following = false
                 view.scrollToItem(at: path, at: .top, animated: false)
                 pendingTarget = nil
                 positioned = true
-                anchor = visibleAnchor()
-            } else if !positioned {
+                // The first layout still uses estimated heights. Anchor the
+                // requested row, even if another cell is temporarily on top.
+                anchor = (target, view.adjustedContentInset.top + 8)
+                view.layoutIfNeeded()
+            }
+            if !positioned {
                 view.scrollToItem(at: IndexPath(item: ordered.count - 1, section: 0), at: .bottom, animated: false)
                 positioned = true
                 anchor = nil
             } else if following {
-                let bottom = max(-view.adjustedContentInset.top,
-                    view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+                let bottom = view.bottomOffset
                 if abs(bottom - view.contentOffset.y) > 0.5 {
                     view.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
                 }
             } else if let anchor, let path = dataSource.indexPath(for: anchor.id),
                       let attributes = view.layoutAttributesForItem(at: path) {
                 let minimum = -view.adjustedContentInset.top
-                let maximum = max(minimum, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
-                let y = min(maximum, max(minimum, attributes.frame.minY - anchor.distance))
+                let y = min(view.bottomOffset, max(minimum, attributes.frame.minY - anchor.distance))
                 if abs(y - view.contentOffset.y) > 0.5 { view.setContentOffset(CGPoint(x: 0, y: y), animated: false) }
             }
+            reportLatestVisibility()
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
             following = false
             pendingTarget = nil
             anchor = nil
-            reportFollowing()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard positioned, !adjusting, scrollView.isDragging || scrollView.isDecelerating else { return }
             anchor = nil
+            reportLatestVisibility()
             if scrollView.contentOffset.y + scrollView.adjustedContentInset.top < 180,
                parent.hasMore, !parent.loadingOlder, !requestedOlder {
                 requestedOlder = true
@@ -232,24 +245,38 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
         }
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-            if !decelerate { finishGesture(scrollView) }
+            if !decelerate { finishGesture() }
         }
-        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { finishGesture(scrollView) }
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { finishGesture() }
+        func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+            following = false
+            anchor = nil
+            pendingTarget = nil
+            return true
+        }
+        func scrollViewDidScrollToTop(_ scrollView: UIScrollView) { finishGesture() }
 
-        func finishGesture(_ scrollView: UIScrollView) {
-            let bottom = max(-scrollView.adjustedContentInset.top,
-                scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
-            following = bottom - scrollView.contentOffset.y <= 24
-            anchor = following ? nil : visibleAnchor()
+        func finishGesture() {
+            guard let view else { return }
+            // An explicit jump can arrive while UIKit is still tracking a drag.
+            if pendingTarget == nil {
+                following = view.nearBottom
+                anchor = following ? nil : visibleAnchor()
+            }
             if let pendingUpdate { update(pendingUpdate) }
-            reportFollowing()
+            else if pendingTarget != nil { settlePosition() }
+            reportLatestVisibility()
         }
 
-        func reportFollowing() {
-            let value = following
+        // Preserving a row during expansion need not move the last message out of view.
+        func reportLatestVisibility() {
+            guard let view else { return }
+            let value = following || view.nearBottom
+            guard latestVisible != value else { return }
+            latestVisible = value
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.following == value else { return }
-                self.parent.onFollowingChanged(value)
+                guard let self, self.latestVisible == value else { return }
+                self.parent.onLatestVisibilityChanged(value)
             }
         }
     }
@@ -257,6 +284,11 @@ struct NativeChatList<Row: Identifiable & Equatable, RowView: View>: UIViewRepre
 
 final class ChatCollectionView: UICollectionView {
     var afterLayout: (() -> Void)?
+    var bottomOffset: CGFloat {
+        max(-adjustedContentInset.top, contentSize.height - bounds.height + adjustedContentInset.bottom)
+    }
+    var nearBottom: Bool { bottomOffset - max(-adjustedContentInset.top, contentOffset.y) <= 24 }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         afterLayout?()

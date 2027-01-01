@@ -120,7 +120,10 @@ export function addIndexedAgentStates(threads, segmentsFor) {
 export function turnWindow(turns, { before, around, limit = Number.MAX_SAFE_INTEGER }) {
   const aroundIndex = around ? turns.findIndex(turn => turn.id === around) : -1;
   const beforeIndex = before ? turns.findIndex(turn => turn.id === before) : turns.length;
-  let end = beforeIndex >= 0 ? beforeIndex : turns.length;
+  if (beforeIndex < 0) {
+    throw Object.assign(new Error("History cursor expired. Refresh the conversation."), { status: 409 });
+  }
+  let end = beforeIndex;
   let start = Math.max(0, end - limit);
   if (aroundIndex >= 0) {
     start = Math.max(0, aroundIndex - Math.floor((limit - 1) / 2));
@@ -133,18 +136,56 @@ export function turnWindow(turns, { before, around, limit = Number.MAX_SAFE_INTE
 export function indexedTurns(segments, options, normalize) {
   return readIndex("thread_history_1.sqlite", db => {
     const projection = db.prepare("SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id = ?");
-    const metadata = db.prepare(`
+    const columns = `
       SELECT thread_id, turn_id AS id, status, started_at AS startedAt, completed_at AS completedAt,
-        duration_ms AS durationMs, error_json FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal
-    `);
+        duration_ms AS durationMs, error_json FROM thread_turns WHERE thread_id = ?`;
+    const metadata = db.prepare(columns + " ORDER BY rollout_ordinal");
+    // On current schemas one covering-index lookup per closed turn detects
+    // late updates outside this page. Never scan the omitted item bodies.
+    const revisedTurns = [];
+    const revisionQuery = !options.messagesOnly && db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_thread_items_by_turn_updated_page'"
+    ).get() && db.prepare(`SELECT turn_id,
+      (SELECT max(updated_at_ordinal) FROM thread_items i
+       WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id) AS revised
+      FROM thread_turns t WHERE thread_id=? AND rollout_end_ordinal IS NOT NULL
+      AND revised > rollout_end_ordinal ORDER BY rollout_ordinal`);
     const turns = [];
-    for (const { id, size } of segments) {
+    for (const { id, size, endByte, endOrdinal } of segments) {
       const row = projection.get(id);
       if (!row || (size !== null && row.next_rollout_byte_offset !== size)) return null;
-      turns.push(...metadata.all(id));
+      if (!endOrdinal) {
+        turns.push(...metadata.all(id));
+        if (revisionQuery) revisedTurns.push(...revisionQuery.all(id));
+        continue;
+      }
+      // A fork starts before or just after a turn. Verify both coordinates
+      // in the same snapshot. Unfamiliar schemas fall back to bounded JSONL.
+      const cut = db.prepare(`SELECT 1 FROM thread_turns WHERE thread_id = ? AND (
+        (rollout_ordinal = ? AND rollout_byte_offset = ?) OR
+        (rollout_end_ordinal = ? AND rollout_end_byte_offset = ?)) LIMIT 1`);
+      if (row.next_rollout_byte_offset < endByte || !cut.get(id, endOrdinal, endByte, endOrdinal - 1, endByte)) return null;
+      // A next-turn anchor alone does not prove every preceding turn
+      // has already reached the projection. Never silently skip a partial row.
+      const incomplete = db.prepare(`SELECT 1 FROM thread_turns WHERE thread_id=? AND rollout_ordinal < ?
+        AND (rollout_end_ordinal IS NULL OR rollout_end_byte_offset IS NULL OR rollout_end_ordinal >= ?
+          OR rollout_end_byte_offset > ? OR status = 'inProgress') LIMIT 1`);
+      if (incomplete.get(id, endOrdinal, endOrdinal, endByte)) return null;
+      // A late tool result can revise an otherwise completed earlier turn.
+      // Its current projection cannot stand in for the historic prefix.
+      const revised = db.prepare(`SELECT 1 FROM thread_turns t JOIN thread_items i
+        ON i.thread_id=t.thread_id AND i.turn_id=t.turn_id
+        WHERE t.thread_id=? AND t.rollout_end_ordinal < ?
+        AND (i.rollout_ordinal >= ? OR i.updated_at_ordinal >= ?) LIMIT 1`);
+      if (revised.get(id, endOrdinal, endOrdinal, endOrdinal)) return null;
+      const inherited = db.prepare(columns + ` AND rollout_end_ordinal < ? AND rollout_end_byte_offset <= ?
+        ORDER BY rollout_ordinal`).all(id, endOrdinal, endByte);
+      if (!inherited.length || inherited.at(-1).status === "inProgress") return null;
+      turns.push(...inherited);
     }
     if (!turns.length || new Set(turns.map(t => t.id)).size !== turns.length) return null;
     const page = turnWindow(turns, options);
+    if (revisedTurns.length) page.visibilityRevision = hash("sha256", JSON.stringify(revisedTurns), "base64url");
     // Return all user messages (including steers), plans, answers and image
     // sources. A compact page never materializes command output or full diffs.
     const items = db.prepare(`

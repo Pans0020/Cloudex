@@ -8,7 +8,7 @@ extension Notification.Name {
 @main
 struct CloudexNativeApp: App {
     @UIApplicationDelegateAdaptor(CloudexAppDelegate.self) private var appDelegate
-    @StateObject private var viewModel = AppViewModel()
+    @StateObject private var viewModel = CloudexAppDelegate.applicationModel
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -19,8 +19,12 @@ struct CloudexNativeApp: App {
                 .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--ui-dark-fixture") ? .dark : nil)
                 #endif
                 .environmentObject(viewModel)
+                .onOpenURL { url in
+                    if let target = viewModel.widgetLinks.destination(for: url) {
+                        CloudexAppDelegate.notifications.navigate(to: target)
+                    }
+                }
                 .onAppear {
-                    CloudexAppDelegate.notifications.attach(viewModel: viewModel)
                     CloudexAppDelegate.notifications.setAppIsInForeground(scenePhase == .active)
                 }
                 .onChange(of: scenePhase) { _, phase in
@@ -29,8 +33,8 @@ struct CloudexNativeApp: App {
                         Task { await viewModel.resumeFromForeground() }
                     } else if phase == .background {
                         viewModel.suspendForBackground()
-                        for approval in viewModel.pendingApprovals {
-                            CloudexAppDelegate.notifications.scheduleApproval(approval)
+                        for approval in viewModel.pendingApprovals where viewModel.approvalFailures[approval.id] == nil {
+                            CloudexAppDelegate.notifications.scheduleApproval(approval, profileID: viewModel.selectedServerProfileID)
                         }
                     }
                 }
@@ -39,12 +43,15 @@ struct CloudexNativeApp: App {
 }
 
 final class CloudexAppDelegate: NSObject, UIApplicationDelegate {
+    // An authenticated action can launch the app before a scene appears.
+    static let applicationModel = AppViewModel()
     static let notifications = CloudexNotificationManager()
 
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        Self.notifications.attach(viewModel: Self.applicationModel)
         Self.notifications.configure()
         return true
     }
@@ -57,7 +64,8 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
     static let denyAction = "CLOUDEX_APPROVAL_DENY"
 
     private weak var viewModel: AppViewModel?
-    private var appIsInForeground = true
+    private var appIsInForeground = false
+    private var pendingRoute: ConversationRoute?
 
     func configure() {
         #if DEBUG
@@ -71,7 +79,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
                 actions: [
                     UNNotificationAction(identifier: Self.allowAction, title: cloudexLocalized("允许"), options: [.authenticationRequired]),
                     UNNotificationAction(identifier: Self.sessionAction, title: cloudexLocalized("本会话允许"), options: [.authenticationRequired]),
-                    UNNotificationAction(identifier: Self.denyAction, title: cloudexLocalized("禁止"), options: [.destructive])
+                    UNNotificationAction(identifier: Self.denyAction, title: cloudexLocalized("拒绝本次"), options: [.destructive, .authenticationRequired])
                 ],
                 intentIdentifiers: [],
                 options: [.customDismissAction]
@@ -80,23 +88,37 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         center.requestAuthorization(options: [.alert, .sound, .badge, .providesAppNotificationSettings]) { _, _ in }
     }
 
-    func attach(viewModel: AppViewModel) {
+    @MainActor func attach(viewModel: AppViewModel) {
         self.viewModel = viewModel
+        openPendingRoute()
     }
 
-    func setAppIsInForeground(_ value: Bool) {
+    @MainActor func setAppIsInForeground(_ value: Bool) {
         appIsInForeground = value
+        if value { openPendingRoute() }
     }
 
-    func scheduleApproval(_ approval: ApprovalRequest) {
+    @MainActor func navigate(to target: TaskDestination) {
+        pendingRoute = .task(target)
+        openPendingRoute()
+    }
+
+    @MainActor private func openPendingRoute() {
+        guard appIsInForeground, let viewModel, let route = pendingRoute else { return }
+        pendingRoute = nil
+        Task { await viewModel.openFromSystem(route) }
+    }
+
+    func scheduleApproval(_ approval: ApprovalRequest, profileID: String?) {
         guard UserDefaults.standard.object(forKey: "cloudex.notifyApprovals") as? Bool ?? true else { return }
         let content = UNMutableNotificationContent()
         content.title = cloudexLocalized("Cloudex 需要你的确认")
         content.body = approval.notificationSummary
         content.sound = .default
-        if let requestKey = approval.requestKey, approval.decisions == [.accept, .acceptForSession, .decline] {
-            content.categoryIdentifier = Self.approvalCategory
+        if let requestKey = approval.requestKey {
+            if approval.allowsQuickResponse { content.categoryIdentifier = Self.approvalCategory }
             content.userInfo = ["approvalID": approval.id, "requestKey": requestKey]
+            if let profileID { content.userInfo["profileID"] = profileID }
         }
         let request = UNNotificationRequest(
             identifier: "approval-\(approval.id)",
@@ -112,7 +134,7 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         center.removeDeliveredNotifications(withIdentifiers: ["approval-\(approvalID)"])
     }
 
-    func scheduleTaskResult(threadID: String, title: String, success: Bool, detail: String? = nil) {
+    func scheduleTaskResult(destination: TaskDestination, title: String, success: Bool, detail: String? = nil) {
         let enabled = UserDefaults.standard.object(
             forKey: success ? "cloudex.notifyTaskSuccess" : "cloudex.notifyTaskFailure"
         ) as? Bool ?? true
@@ -121,9 +143,10 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         content.title = cloudexLocalized(success ? "任务已完成" : "任务失败")
         content.body = detail?.isEmpty == false ? "\(title)\n\(detail!)" : title
         content.sound = .default
-        content.userInfo = ["threadID": threadID]
+        guard let data = try? JSONEncoder().encode(destination) else { return }
+        content.userInfo = ["taskDestination": data]
         let request = UNNotificationRequest(
-            identifier: "task-result-\(threadID)-\(UUID().uuidString)",
+            identifier: "task-result-\(UUID().uuidString)",
             content: content,
             trigger: nil
         )
@@ -152,10 +175,28 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        guard response.notification.request.content.categoryIdentifier == Self.approvalCategory,
-              let approvalID = response.notification.request.content.userInfo["approvalID"] as? String,
-              let requestKey = response.notification.request.content.userInfo["requestKey"] as? String else {
+        let content = response.notification.request.content
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+           let data = content.userInfo["taskDestination"] as? Data,
+           let target = try? JSONDecoder().decode(TaskDestination.self, from: data) {
+            Task { @MainActor [weak self] in
+                self?.navigate(to: target)
+                completionHandler()
+            }
+            return
+        }
+        guard let approvalID = content.userInfo["approvalID"] as? String,
+              let requestKey = content.userInfo["requestKey"] as? String else {
             completionHandler()
+            return
+        }
+        let profileID = content.userInfo["profileID"] as? String
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            Task { @MainActor [weak self] in
+                self?.pendingRoute = .review(id: approvalID, key: requestKey, profileID: profileID)
+                self?.openPendingRoute()
+                completionHandler()
+            }
             return
         }
         let decision: ApprovalDecision?
@@ -165,12 +206,12 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
         case Self.denyAction: decision = .decline
         default: decision = nil
         }
-        guard let decision else {
+        guard let decision, response.notification.request.content.categoryIdentifier == Self.approvalCategory else {
             completionHandler()
             return
         }
         Task { @MainActor [weak self] in
-            await self?.viewModel?.respondToApproval(id: approvalID, requestKey: requestKey, decision: decision)
+            await self?.viewModel?.handleApprovalDecision(id: approvalID, key: requestKey, profileID: profileID, decision: decision)
             completionHandler()
         }
     }
@@ -178,12 +219,8 @@ final class CloudexNotificationManager: NSObject, UNUserNotificationCenterDelega
 
 private extension ApprovalRequest {
     var notificationSummary: String {
+        if !allowsQuickResponse { return cloudexLocalized("请在 Cloudex 中查看完整请求") }
         if let command, !command.isEmpty { return cloudexLocalized("命令：%@", command) }
-        if let permissionSummary, !permissionSummary.isEmpty { return cloudexLocalized("权限：%@", permissionSummary) }
-        if let context = networkApprovalContext, let host = context.host, !host.isEmpty {
-            let address = "\(context.protocolName.map { "\($0)://" } ?? "")\(host)\(context.port.map { ":\($0)" } ?? "")"
-            return cloudexLocalized("网络：%@", address)
-        }
         if let reason, !reason.isEmpty { return reason }
         return cloudexLocalized("有一项操作等待确认")
     }

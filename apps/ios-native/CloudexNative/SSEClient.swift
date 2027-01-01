@@ -51,8 +51,7 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
     private var task: URLSessionDataTask?
     private let parsingQueue = DispatchQueue(label: "cloudex.sse-parser", qos: .userInitiated)
     private var parser = SSEParser()
-    private var endpoint: URL?
-    private var token = ""
+    private var streamRequest: URLRequest?
     private var intentionallyStopped = true
     private var reconnectScheduled = false
     private var reportedStatusError: String?
@@ -68,10 +67,9 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         super.init()
     }
 
-    func start(url: URL, token: String) {
+    func start(_ request: URLRequest) {
         stop()
-        endpoint = url
-        self.token = token
+        streamRequest = request
         intentionallyStopped = false
         reconnectAttempt = 0
         lastEventID = nil
@@ -87,11 +85,13 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         session?.invalidateAndCancel()
         task = nil
         session = nil
+        streamRequest = nil
         parser = SSEParser()
     }
 
     private func connect() {
-        guard !intentionallyStopped, let endpoint else { return }
+        // Keep the original scope and lease on every reconnect. Only the cursor advances.
+        guard !intentionallyStopped, var request = streamRequest else { return }
         parser = SSEParser()
         reportedStatusError = nil
         let configuration = configuration
@@ -100,10 +100,6 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
         self.session = session
-        var request = URLRequest(url: endpoint)
-        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let lastEventID, !lastEventID.isEmpty {
             request.setValue(lastEventID, forHTTPHeaderField: "Last-Event-ID")
         }
@@ -223,7 +219,8 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         let oldGeneration = client.connectionGeneration
         client.stop()
         client.intentionallyStopped = false
-        client.endpoint = URL(string: "https://alternate.invalid/live")!
+        let api = APIClient(serverURL: "https://alternate.invalid", token: "test", directoryScope: RouteHandoffFixture.directoryScope)
+        client.streamRequest = try! ThreadStreamLease(threadID: "one").request(using: api)
         client.reconnect(ifCurrent: oldGeneration)
         precondition(client.task == nil, "A stale retry replaced a newer connection")
         client.resume(after: "cursor:23")
@@ -231,8 +228,13 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         client.networkRecovered()
         let replacement = client.task
         precondition(replacement?.originalRequest?.value(forHTTPHeaderField: "Last-Event-ID") == "cursor:23")
+        precondition(replacement?.originalRequest?.value(forHTTPHeaderField: "X-Cloudex-Directory-Scope")
+                     == RouteHandoffFixture.directoryScope.uuidString.lowercased())
         client.reconnect(ifCurrent: interrupted)
         precondition(replacement === client.task, "An old backoff reset a recovered stream")
+        client.start(try! api.eventStreamRequest("/api/events"))
+        precondition(client.task?.originalRequest?.value(forHTTPHeaderField: "Last-Event-ID") == nil
+                     && client.task?.originalRequest?.value(forHTTPHeaderField: "X-Cloudex-Directory-Scope") == nil)
         client.stop()
         client.networkRecovered()
         precondition(client.task == nil, "A background stream reopened while stopped")

@@ -182,6 +182,8 @@ test('generated and tool images survive history normalization in the original tu
     ].map(JSON.stringify).join('\n'));
     const result = await readCliThread(file);
     assert.equal(result.turns.length, 1);
+    assert.deepEqual(result.turns[0].items.map(({ type, id }) => [type, id]),
+      [['imageArtifact', 'gen-images'], ['imageArtifact', 'mcp-images'], ['commandExecution', 'mcp']]);
     assert.deepEqual(result.turns[0].items.flatMap(item => item.attachments || []).map(item => item.path), ['/output/picture.png', 'data:image/png;base64,aGVsbG8=']);
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });

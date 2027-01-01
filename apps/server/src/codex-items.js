@@ -3,8 +3,8 @@ import { mediaAttachments } from "./media-attachments.js";
 
 export function redactCommand(command) {
   return String(command || "")
-    .replace(/(Authorization:\s*Bearer\s+)[^'"\s]+/gi, "$1[REDACTED]")
-    .replace(/\b(OPENAI_API_KEY|AUTH_TOKEN|CODEX_API_KEY)=(["'])?(?!\$\()[^\s"']+\2/gi, "$1=[REDACTED]");
+    .replace(/(Authorization:\s*(?:Bearer|Basic)\s+)[^'"\s]+/gi, "$1[REDACTED]")
+    .replace(/\b(OPENAI_API_KEY|AUTH_TOKEN|CODEX_API_KEY|GITHUB_TOKEN|GH_TOKEN)=(?!\$\()(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"';&|]+)/gi, "$1=[REDACTED]");
 }
 
 export function commandActivity(command) {
@@ -127,6 +127,16 @@ export function isHiddenAgentMessage(item) {
   return mode != null ? mode !== "show" : item?.moderation?.moderated === true;
 }
 
+// JSONL can contain both a tool invocation and its image result. Keep their
+// IDs distinct across all transports, including already normalized replay.
+export function imageArtifact(item, startedAtMs = item.startedAtMs) {
+  const images = mediaAttachments(item);
+  if (!images.length) return null;
+  const id = typeof item.id === "string" && item.id && !item.id.endsWith("-images") ? `${item.id}-images` : item.id;
+  return { type: "imageArtifact", id, createdAt: startedAtMs != null ? startedAtMs / 1000 : item.createdAt,
+    attachments: images };
+}
+
 // The history projection, app-server pages and live notifications carry the
 // same ThreadItem. Keep user-visible content without retaining raw tool output.
 export function nativeItem(item, startedAtMs, completedAtMs) {
@@ -134,8 +144,13 @@ export function nativeItem(item, startedAtMs, completedAtMs) {
   const { id, type, status, exitCode } = item;
   const createdAt = startedAtMs != null ? startedAtMs / 1000 : item.createdAt;
   const basic = { type, id, createdAt };
-  const images = mediaAttachments(item);
-  if (images.length) return { ...basic, type: "imageArtifact", attachments: images };
+  const artifact = imageArtifact(item, startedAtMs);
+  if (artifact) return artifact;
+  if (Array.isArray(item.attachments)) {
+    const attachments = item.attachments.filter(a => typeof a?.name === "string" && typeof a.kind === "string"
+      && (a.path == null || typeof a.path === "string")).map(({ name, kind, path }) => ({ name, kind, path }));
+    if (attachments.length) basic.attachments = attachments;
+  }
   if (type === "userMessage") return { ...basic, clientId: item.clientId ?? item.client_id, content: item.content || [] };
   if (type === "agentMessage" || type === "plan") return { ...basic, text: item.text, phase: item.phase };
   if (type === "contextCompaction") return { ...basic, compressed: true };
@@ -165,5 +180,5 @@ export function nativeItem(item, startedAtMs, completedAtMs) {
   if (type === "webSearch") return { ...operation, command: item.query || "Web search", activity: "explored" };
   if (type === "sleep") return { ...operation, command: "sleep" };
   if (type === "imageGeneration") return { ...operation, command: "image generation" };
-  return null;
+  return basic.attachments ? basic : null;
 }

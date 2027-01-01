@@ -293,10 +293,15 @@ export class CodexClient extends EventEmitter {
         if (attempt === 1) await bootstrapManagedAppServer();
         if (this.stopped) throw new CodexError("Controller shutting down");
         await this.connectProxy();
-        await this.sendRequest("initialize", {
-          clientInfo: { name: "cloudex-codex-control", title: "Cloudex local controller", version: "0.2.0" },
-          capabilities: { experimentalApi: true },
-        });
+        const clientInfo = { name: "cloudex-codex-control", title: "Cloudex local controller", version: "0.2.0" };
+        try {
+          await this.sendRequest("initialize", { clientInfo, capabilities: { experimentalApi: true, requiredHumanApproval: true } });
+        } catch (error) {
+          // Older peers may reject an unknown initialize capability. Never
+          // repeat a request on a timeout or an ambiguous transport failure.
+          if (error.code !== -32602) throw error;
+          await this.sendRequest("initialize", { clientInfo, capabilities: { experimentalApi: true } });
+        }
         this.notify("initialized", {});
         this.emit("ready");
         return;
@@ -388,8 +393,15 @@ export class CodexClient extends EventEmitter {
     }
   }
 
-  request(method, params = {}) {
-    return this.ensureConnected().then(() => this.sendRequest(method, params));
+  request(method, params = {}, beforeSend) {
+    return this.ensureConnected().then(() => {
+      beforeSend?.();
+      return this.sendRequest(method, params);
+    }, error => {
+      // No method was dispatched if the connection itself failed. Errors
+      // from sendRequest still need reconciliation before a write can retry.
+      throw Object.assign(error, { sendUnconfirmed: false });
+    });
   }
 
   sendRequest(method, params = {}) {
@@ -427,13 +439,16 @@ export class CodexClient extends EventEmitter {
     this.pendingServerRequests.delete(key);
   }
 
-  async subscribeThread(threadId) {
+  async subscribeThread(threadId, checkCurrent) {
     await this.ensureConnected();
     await this.unsubscribeRequests.get(threadId)?.catch(() => {});
+    checkCurrent?.();
     if (this.subscribedThreads.has(threadId)) return;
     if (this.subscriptionRequests.has(threadId)) return this.subscriptionRequests.get(threadId);
-    const request = this.request("thread/resume", { threadId, excludeTurns: true })
+    const request = this.request("thread/resume", { threadId, excludeTurns: true }, checkCurrent)
       .then((result) => {
+        // Validate the resumed identity before an immediate retry can reuse it.
+        checkCurrent?.(result?.thread ?? result);
         this.subscribedThreads.add(threadId);
         return result;
       })

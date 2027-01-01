@@ -61,36 +61,52 @@ export function recordAgentStates(states, item, updatedAt, activeStaleSeconds) {
   }
 }
 
-export function threadAgentStatus(thread) {
+export function threadAgentStatus(thread, latestStatus = thread.turns?.at(-1)?.status) {
   if (thread.status?.type === "active") {
     return thread.status.activeFlags?.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag)) ? "waiting" : "active";
   }
   if (thread.status?.type === "systemError") return "failed";
   if (thread.agentStatus) return agentStatus(thread.agentStatus);
-  const latest = thread.turns?.at(-1);
-  return latest?.status === "inProgress" ? "unknown" : agentStatus(latest?.status);
+  return latestStatus === "inProgress" ? "unknown" : agentStatus(latestStatus);
 }
+
+const providerOf = thread => thread.provider ?? "codex";
 
 export function threadsWithHierarchy(threads) {
   const nodes = new Map();
   const pending = [...threads];
   while (pending.length) {
     const thread = pending.pop();
-    if (nodes.has(thread.id) || isInternalThread(thread)) continue;
+    if (isInternalThread(thread)) continue;
+    const existing = nodes.get(thread.id);
+    if (existing !== undefined) {
+      // The mobile routes use a bare ID. Never pick a winner for an ambiguous ID.
+      if (existing && providerOf(existing) !== providerOf(thread)) nodes.set(thread.id, null);
+      continue;
+    }
     const relationship = threadRelationship(thread);
     const { turns: _turns, subagents = [], _subagentStates, ...summary } = thread;
     const node = { ...summary, ...relationship, subagents: [], _subagentStates,
       ...(relationship.isSubagent ? { canAcceptDirectInput: false, agentStatus: threadAgentStatus(thread) } : {}) };
     nodes.set(thread.id, node);
-    pending.push(...subagents);
+    for (const child of subagents) {
+      pending.push(child.provider || !thread.provider ? child : { ...child, provider: thread.provider });
+    }
   }
   for (const node of nodes.values()) {
+    if (!node?.isSubagent) continue;
     const parent = nodes.get(node.parentThreadId);
-    if (node.isSubagent && parent && parent !== node) parent.subagents.push(node);
+    if (parent && parent !== node && providerOf(node) === providerOf(parent)) parent.subagents.push(node);
   }
   // Missing parents and malformed cycles stay hidden; neither identifies a
   // user conversation. Forked conversations retain their independent roots.
-  const roots = threads.filter(thread => nodes.has(thread.id) && !nodes.get(thread.id).isSubagent).map(thread => nodes.get(thread.id));
+  const roots = [];
+  for (const { id } of threads) {
+    const root = nodes.get(id);
+    if (!root || root.isSubagent) continue;
+    roots.push(root);
+    nodes.delete(id); // Preserve the input order even when list pages overlap.
+  }
   const visiting = [...roots];
   while (visiting.length) {
     const node = visiting.pop();

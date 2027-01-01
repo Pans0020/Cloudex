@@ -55,10 +55,11 @@ CodexClient.prototype.request = async function(method, params = {}) {
 };
 const { handle, errorResponse } = await import("../src/server.js");
 
-async function request(route, body, expected = 200) {
+async function request(route, body, expected = 200, scope) {
   const req = body instanceof Readable ? body : Readable.from(body === undefined ? [] : [JSON.stringify(body)]);
   req.method = body === undefined ? "GET" : "POST";
   req.headers = { authorization: "Bearer writes-only", "content-type": "application/json" };
+  if (scope) req.headers["x-cloudex-directory-scope"] = scope;
   const res = {
     writeHead(status) { this.status = status; },
     end(payload) { this.data = JSON.parse(payload); },
@@ -269,6 +270,7 @@ test("a child identified in the hierarchy or on resume stays read-only with inco
   const resumed = seed("resume-child");
   t.mock.method(rpc, "thread/resume", () => ({ thread: { ...resumed, canAcceptDirectInput: false } }));
   await request(`/api/threads/${resumed.id}/message`, { message: "blocked" }, 403);
+  await request(`/api/threads/${resumed.id}/message`, { message: "retry immediately" }, 403);
   assert.equal(paramsFor("turn/start", resumed.id).length, 0);
 });
 
@@ -525,13 +527,16 @@ test("input request keys guard reused IDs during upload, preserve numeric RPC ID
 
   const delayedBody = new Readable({ read() {
     ask("second");
-    this.push(JSON.stringify(response));
+    this.push(JSON.stringify({ ...response, requestKey: first.requestKey }));
     this.push(null);
   } });
   await request(route, delayedBody, 409);
   const [second] = (await request("/api/inputs")).data;
+  assert.equal(second.threadId, "second");
   assert.notEqual(second.requestKey, first.requestKey);
-  await request(route, { ...response, requestKey: first.requestKey }, 409);
+  for (const requestKey of [undefined, null, "", first.requestKey]) {
+    await request(route, { ...response, requestKey }, 409);
+  }
   assert.deepEqual(sent, []);
   peer.emit("notification", { method: "serverRequest/resolved", params: { requestId: 17, threadId: "first" } });
   assert.deepEqual((await request("/api/inputs")).data, [second]);
@@ -539,8 +544,12 @@ test("input request keys guard reused IDs during upload, preserve numeric RPC ID
   assert.deepEqual(sent, [{ id: 17, result: response }]);
   assert.deepEqual((await request("/api/inputs")).data, []);
   await request(route, response, 409);
-  ask("legacy");
-  await request(route, response);
+  ask("second");
+  const [next] = (await request("/api/inputs")).data;
+  assert.notEqual(next.requestKey, second.requestKey);
+  await request(route, { ...response, requestKey: second.requestKey }, 409);
+  assert.equal(sent.length, 1);
+  await request(route, { ...response, requestKey: next.requestKey });
   assert.equal(sent.length, 2);
   ask("resolved");
   peer.emit("notification", { method: "serverRequest/resolved", params: { requestId: 17, threadId: "resolved" } });
@@ -562,7 +571,225 @@ test("an approval ID reused for an elicitation cannot receive the previous appro
   await request("/api/approvals/43/respond", { decision: "accept", requestKey: approval.requestKey }, 409);
   const [input] = (await request("/api/inputs")).data;
   assert.notEqual(approval.requestKey, input.requestKey);
+  await request("/api/inputs/43/respond", { action: "decline" }, 409);
   await request("/api/inputs/43/respond", { action: "decline", requestKey: approval.requestKey }, 409);
   await request("/api/inputs/43/respond", { action: "decline", requestKey: input.requestKey });
   assert.deepEqual(sent, [{ id: "43", result: { action: "decline" } }]);
+});
+
+const switchAccount = () => peer.emit("notification", { method: "account/updated", params: {} });
+
+test("a stale directory header rejects old requests before opening a thread or uploading a prompt", async () => {
+  const route = "/api/threads";
+  const old = (await request("/api/projects")).directoryScope;
+  switchAccount();
+  const current = (await request("/api/projects")).directoryScope;
+  assert.notEqual(current, old);
+  assert.equal((await request("/api/threads", undefined, 409, old)).data, undefined);
+  const count = calls.length;
+  const refused = await request(route, { prompt: "old", cwd: root }, 409, old);
+  assert.equal(refused.sendUnconfirmed, false);
+  assert.equal(calls.length, count);
+  const created = await request(route, { prompt: "new", cwd: root }, 201, current);
+  notify(created.thread.id, "turn/completed", { ...created.turn, status: "completed" });
+});
+
+test("a remote account switch during resume never delivers the old prompt", async t => {
+  const thread = seed("resume-switch");
+  t.mock.method(rpc, "thread/resume", () => {
+    switchAccount();
+    return { thread };
+  }, { times: 1 });
+  const result = await request("/api/threads/" + thread.id + "/message",
+    { message: "keep in draft", clientUserMessageId: "resume-switch-1" }, 409);
+  assert.equal(result.sendUnconfirmed, false);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+});
+
+test("an identity change during fork creation cannot submit an edit to the next account", async t => {
+  const thread = seed("edit-switch");
+  const branch = seed("retired-edit");
+  t.mock.method(rpc, "thread/fork", () => {
+    switchAccount();
+    return { thread: branch };
+  }, { times: 1 });
+  const result = await request("/api/threads/" + thread.id + "/fork",
+    { message: "private edit", turnId: "turn", position: "before", clientUserMessageId: "fork-switch-1" }, 409);
+  assert.equal(result.sendUnconfirmed, true);
+  assert.equal(result.thread, undefined);
+  assert.equal(paramsFor("turn/start", branch.id).length, 0);
+});
+
+test("a turn acknowledged after the directory changes is not replayed or returned to the new account", async t => {
+  const thread = seed("late-ack");
+  t.mock.method(rpc, "turn/start", () => {
+    switchAccount();
+    return { turn: { id: "retired", status: "inProgress" } };
+  }, { times: 1 });
+  const route = "/api/threads/" + thread.id + "/message";
+  const payload = { message: "once", clientUserMessageId: "late-ack-1" };
+  const result = await request(route, payload, 409);
+  assert.equal(result.sendUnconfirmed, true);
+  assert.equal(result.turn, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /retired/);
+  await request(route, payload, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 1);
+  notify(thread.id, "turn/completed", { id: "retired", status: "completed" });
+});
+
+test("a queued turn acknowledged after an account switch retains its ID only in the old journal", async t => {
+  const thread = seed("private-ack", { cwd: "/example" });
+  const route = "/api/threads/" + thread.id + "/queue";
+  const scope = (await request("/api/projects")).directoryScope;
+  t.mock.method(rpc, "thread/list", () => ({ data: [thread] }));
+  t.mock.method(rpc, "turn/start", () => {
+    switchAccount();
+    return { turn: { id: "retired-private-turn", status: "completed" } };
+  }, { times: 1 });
+  await request(route, { id: "private-ack-1", message: "send once" }, 202, scope);
+  let saved;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    saved = JSON.parse(await fs.readFile(path.join(root, "message-queue.json"), "utf8")).threads[thread.id];
+    if (saved.items[0].status === "unconfirmed") break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(saved.scope, scope);
+  assert.equal(saved.items[0].status, "unconfirmed");
+  assert.equal(saved.items[0].turnId, "retired-private-turn");
+  const snapshot = await request(route);
+  assert.equal(snapshot.paused, true);
+  assert.equal(snapshot.items[0].turnId, null);
+  assert.doesNotMatch(JSON.stringify(snapshot), /retired-private-turn|privateTurnId/);
+  await request(route, { action: "resume" }, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 1);
+});
+
+test("after an account change, a detached queue requires a visible root and an explicit resume", async t => {
+  const thread = seed("held-queue", { cwd: "/example", status: { type: "active" } });
+  const route = "/api/threads/" + thread.id + "/queue";
+  const old = (await request("/api/projects")).directoryScope;
+  const body = { id: "held-queue-1", message: "held draft", directoryScope: "client supplied" };
+  await request(route, body, 202, old);
+  switchAccount();
+  thread.status = { type: "idle" };
+  notify(thread.id, "turn/completed", { id: "earlier", status: "completed" });
+  assert.equal((await request(route, undefined, 409)).items, undefined);
+  await request(route, { action: "resume" }, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+  t.mock.method(rpc, "thread/list", params => {
+    assert.equal(params.currentAccountOnly, true);
+    assert.deepEqual(params.includedThreadIds, [thread.id]);
+    assert.equal(params.archived, false);
+    return { data: [thread] };
+  });
+  const paused = await request(route);
+  assert.equal(paused.paused, true);
+  assert.equal(paused.items[0].body.message, "held draft");
+  assert.equal(paused.items[0].body.directoryScope, undefined);
+  await request(route, { ...body, id: "held-queue-2" }, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+  const result = await request(route, { action: "resume" });
+  assert.equal(result.paused, false);
+  for (let attempt = 0; attempt < 80; attempt++) {
+    if ((await request(route)).items[0].status === "running") break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(paramsFor("turn/start", thread.id).map(turn => turn.clientUserMessageId), [body.id]);
+  const active = (await request(route)).items[0];
+  assert.equal(active.status, "running");
+  notify(thread.id, "turn/completed", { id: active.turnId, status: "completed" });
+});
+
+test("a directory reset while an enqueue body uploads leaves the journal empty", async () => {
+  const thread = seed("slow-queue", { cwd: "/example" });
+  const route = "/api/threads/" + thread.id + "/queue";
+  const upload = Readable.from((async function*() {
+    yield '{"message":"old draft",';
+    switchAccount();
+    yield '"id":"old-queue-1"}';
+  })());
+  await request(route, upload, 409);
+  assert.deepEqual((await request(route)).items, []);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+});
+
+test("a queued prompt already claimed before a resume switches account never starts a turn", async t => {
+  const thread = seed("claimed-queue", { cwd: "/example" });
+  const route = "/api/threads/" + thread.id + "/queue";
+  t.mock.method(rpc, "thread/resume", () => {
+    switchAccount();
+    return { thread };
+  }, { times: 1 });
+  t.mock.method(rpc, "thread/list", () => ({ data: [thread] }));
+  await request(route, { id: "claimed-item", message: "held message" }, 202);
+  for (let attempt = 0; attempt < 80 && !paramsFor("thread/resume", thread.id).length; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(paramsFor("thread/resume", thread.id).length, 1);
+  const queue = await request(route);
+  assert.equal(queue.paused, true);
+  assert.equal(queue.items[0].body.message, "held message");
+  assert.equal(queue.items[0].status, "unconfirmed");
+  await request(route, { action: "resume" }, 409);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+});
+test("a mixed-provider request cannot submit to a retired directory or reveal a late result", async t => {
+  const { config } = await import("../src/config.js");
+  const { QwenProvider } = await import("../src/qwen-provider.js");
+  const providers = config.providers;
+  t.after(() => { config.providers = providers; });
+  await request("/api/projects");
+  config.providers = ["codex", "qwen"];
+  const invoke = t.mock.method(QwenProvider.prototype, "startThread", async () => {
+    switchAccount();
+    return { thread: { id: "retired-provider" }, turn: { id: "retired-turn" } };
+  });
+  const payload = { prompt: "held", provider: "qwen", noProject: true, clientUserMessageId: "mixed-host-1" };
+  const body = Readable.from((async function* () {
+    yield "{";
+    switchAccount();
+    yield JSON.stringify(payload).slice(1);
+  })());
+  assert.equal((await request("/api/threads", body, 409)).thread, undefined);
+  assert.equal(invoke.mock.callCount(), 0);
+  const result = await request("/api/threads", payload, 409);
+  assert.equal(result.sendUnconfirmed, true);
+  assert.doesNotMatch(JSON.stringify(result), /retired-provider|retired-turn/);
+  await request("/api/threads", payload, 409);
+  assert.equal(invoke.mock.callCount(), 1);
+});
+
+test("archival during a queued writer resume cannot race a turn start", async t => {
+  const thread = seed("queued-archive", { cwd: "/example" });
+  const route = "/api/threads/" + thread.id + "/queue";
+  t.mock.method(rpc, "thread/list", () => ({ data: [thread] }));
+  t.mock.method(rpc, "thread/resume", () => {
+    peer.onMessage(JSON.stringify({ method: "thread/archived", params: { threadId: thread.id } }));
+    return { thread };
+  });
+  await request(route, { id: "archive-race", message: "held" }, 202);
+  let queue;
+  for (let i = 0; i < 100; i++) {
+    queue = await request(route);
+    if (queue.items[0].status === "blocked") break;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(paramsFor("thread/resume", thread.id).length, 1);
+  assert.equal(paramsFor("turn/start", thread.id).length, 0);
+  assert.equal(queue.items[0].body.message, "held");
+  assert.equal(queue.items[0].status, "blocked");
+  assert.equal(queue.paused, true);
+});
+
+test("a mismatched read or resume cannot authorize a write or a retry", async t => {
+  for (const method of ["thread/read", "thread/resume"]) {
+    const source = seed(method === "thread/read" ? "bad-read" : "bad-resume");
+    const mismatch = t.mock.method(rpc, method, () => ({ thread: { ...source, id: "another" } }));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await request("/api/threads/" + source.id + "/message", { message: "do not send" }, 409);
+      assert.equal(response.sendUnconfirmed, false);
+    }
+    assert.equal(paramsFor("turn/start", source.id).length, 0);
+    mismatch.mock.restore();
+  }
 });

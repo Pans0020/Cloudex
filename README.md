@@ -20,11 +20,17 @@ Cloudex connects your iPhone or iPad to the coding agents on your computer. Open
 
 ## What you can do
 
-- **Find work quickly.** Pending approvals and active conversations come first. Search messages, pin a thread, or start in a specific project. On iPad, keep the list open alongside a conversation or hide it for reading.
-- **Follow agents.** Open the subagent summary in a parent conversation for the current status of each child. Tap a child for its read-only history and its own children. Background tasks stay out of the main list.
-- **Send with context.** Choose from the host's models, reasoning levels, supported speeds and modes. Check the active task before steering or stopping it. Queue follow-ups while the agent works.
-- **Revise a question.** Tap the pencil on an eligible Codex message, edit the text and keep or remove attachments. Sending creates a branch at that point. The original conversation and its draft stay intact. If delivery is uncertain, check history before sending again.
-- **Review changes.** Browse project files, previews and Git changes. Attach a file or photo, dictate a draft, or share content from another app. The widget shows the last synchronized state.
+- **Find work quickly.** Filter recent conversations by pending requests, activity, unread messages or drafts. Search across projects and keep separate pins for each host. On supported hosts, rename, archive and restore main conversations. On iPad, keep the list alongside a conversation or hide it for reading.
+- **Catch up on replies.** On compatible Codex hosts, open **See All → Unread** to jump to the first unread reply. Long-press a conversation to mark it as read or unread. Opening it leaves the marker in place.
+- **Return to a specific turn.** Search the conversation directory for a question or reply and jump to the matching text. Save bookmarks on your device. Tap the title for usage, goal status and budget, or copy a terminal resume command when available.
+- **Follow agents.** Tap the subagent summary in the parent conversation. Tap a status count to filter the whole tree, or search by name, role or task. Each result shows its place in the tree and opens a read-only history. Subagents stay out of the main list.
+- **Answer agent questions.** Each question in the parent conversation names the agent that asked it. Nonblocking questions leave the keyboard and your current draft in place. Tap an answer to select it and review it before submitting.
+- **Send with context.** Choose from the host's models, reasoning levels, supported speeds and modes. Tap **Queue** to send a follow-up later or use the adjacent menu to steer the active turn. Check an uncertain approval without resubmitting it.
+- **Revise a question.** Tap the pencil on an eligible Codex message, edit the text and keep or remove attachments. Sending creates a branch at that point. The original conversation and its draft stay intact. When the original is still listed, you can return to it from the branch. If delivery is uncertain, check history before sending again.
+- **Pick up an interrupted edit.** If the host reconnects and closes an editor, reopen the original sent or queued message and choose **Restore Unsaved Edits**. This recovery option lasts for the current app session. With an updated host, you can compare another device’s changes to a queued message with your own before replacing it.
+- **Review changes.** Browse project files and Git changes. Reveal hidden lines in batches and refresh if the working file changed. Attach a file or photo, dictate a draft, or share content from another app.
+- **Switch computers.** During a conversation, Cloudex stays subscribed to the selected host. It checks other hosts when you open the host list or choose a share destination. Each result appears as it arrives.
+- **Check progress at a glance.** The widget counts main conversations, including work in their subagents. Pending requests take priority. Tap a task in the widget or a result notification to reopen the current host’s main conversation. In Settings, Sync Status shows the route, the last host check, event subscriptions, Codex control and the history source separately.
 
 ## Start the controller
 
@@ -43,6 +49,8 @@ bash install-cloudex.sh
 The installer uses `~/.local/share/cloudex`, defaults to Codex, starts a background service and prints a QR code. It prefers Tailscale. On a host with an existing IP certificate and Nginx it can configure a separate HTTPS port, proxy and firewall rules as root. Otherwise it uses a LAN address. To supply an existing HTTPS proxy set `CLOUDEX_PUBLIC_URL=https://your-host`.
 
 Running the installer again shows pairing details. To upgrade, let pending tasks finish, stop the installed service with `node apps/server/bin/cloudex.js stop` from the installation directory, then run the newly downloaded installer with `--update`. It accepts clean, fast-forward upgrades from `main` and the previous installer branch. Keep your original environment settings when restarting.
+
+**Update the mobile app alongside the host.** The host checks the `requestKey` on every approval and answer to prevent a response from reaching a newer request with the same number. Older clients that omit this key receive HTTP 409. Upgrade the app and reopen the request, or respond on the computer that issued it.
 
 ### Existing checkout
 

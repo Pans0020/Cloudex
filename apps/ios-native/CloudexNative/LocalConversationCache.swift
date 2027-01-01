@@ -8,6 +8,7 @@ struct CachedThreadDetail: Codable, Equatable, Sendable {
     var liveMessageTurnIDs: [String: String]? = nil
     var pendingOutgoing: ChatMessage? = nil
     var liveRunning: Bool? = nil
+    var directoryScope: UUID? = nil
 }
 
 final class LocalConversationCache: Sendable {
@@ -24,12 +25,23 @@ final class LocalConversationCache: Sendable {
         try? FileManager.default.createDirectory(at: self.rootURL, withIntermediateDirectories: true)
     }
 
-    func loadProjects(profileID: String) -> [CloudexProject]? {
-        queue.sync { read([CloudexProject].self, from: projectsFileURL(profileID: profileID)) }
+    // A remote directory needs a matching scope from the controller before
+    // loading. Local history keeps its existing, offline-readable array format.
+    func loadProjects(profileID: String, scope: UUID? = nil) -> [CloudexProject]? {
+        queue.sync {
+            let url = projectsFileURL(profileID: profileID)
+            guard let scope else { return read([CloudexProject].self, from: url) }
+            guard let snapshot = read(ProjectSnapshot.self, from: url), snapshot.directoryScope == scope else { return nil }
+            return snapshot.projects
+        }
     }
 
-    func saveProjects(_ projects: [CloudexProject], profileID: String) {
-        queue.async { self.write(projects, to: self.projectsFileURL(profileID: profileID)) }
+    func saveProjects(_ projects: [CloudexProject], profileID: String, scope: UUID? = nil) {
+        queue.async {
+            let url = self.projectsFileURL(profileID: profileID)
+            if let scope { self.write(ProjectSnapshot(projects: projects, directoryScope: scope), to: url) }
+            else { self.write(projects, to: url) }
+        }
     }
 
     private func projectsFileURL(profileID: String) -> URL {
@@ -39,9 +51,10 @@ final class LocalConversationCache: Sendable {
         return rootURL.appendingPathComponent("projects-v2-\(safeID).json")
     }
 
-    func loadThread(threadID: String, profileID: String) -> CachedThreadDetail? {
+    func loadThread(threadID: String, profileID: String, scope: UUID? = nil) -> CachedThreadDetail? {
         queue.sync {
             guard let snapshot = read(CachedThreadDetail.self, from: threadFileURL(threadID, profileID: profileID)),
+                  snapshot.directoryScope == scope,
                   snapshot.threadID == threadID, snapshot.detail.thread.id == threadID else { return nil }
             return snapshot
         }
@@ -60,7 +73,7 @@ final class LocalConversationCache: Sendable {
             let compact = CachedThreadDetail(threadID: snapshot.threadID, detail: self.compactDetail(snapshot.detail),
                 savedAt: Date().timeIntervalSince1970, liveMessages: snapshot.liveMessages,
                 liveMessageTurnIDs: snapshot.liveMessageTurnIDs, pendingOutgoing: snapshot.pendingOutgoing,
-                liveRunning: snapshot.liveRunning)
+                liveRunning: snapshot.liveRunning, directoryScope: snapshot.directoryScope)
             self.write(compact, to: self.threadFileURL(snapshot.threadID, profileID: profileID))
         }
     }
@@ -77,25 +90,24 @@ final class LocalConversationCache: Sendable {
             guard let status = turn.status?.lowercased(),
                   !["inprogress", "in_progress", "active", "running"].contains(status) else { return turn }
             let items = turn.items ?? []
-            let finalAgentIndex = items.lastIndex { $0.type == "agentMessage" && $0.phase == "final_answer" || $0.type == "plan" }
-                ?? items.lastIndex { $0.type == "agentMessage" || $0.type == "plan" }
-            let visibleItems = items.enumerated().compactMap { index, item in
-                item.type == "userMessage" || index == finalAgentIndex || !(item.attachments ?? []).isEmpty ? item : nil
+            let finalAgentIndex = turn.finalAnswerIndex
+            let visibleItems = items.enumerated().compactMap { index, item -> TurnItem? in
+                // Keep the same receipts and artifacts as a compact server page, even offline.
+                if item.type == "userMessage" || index == finalAgentIndex || item.attachments?.isEmpty == false
+                    || item.activity == "approval" || item.status == "failed" || item.status == "declined"
+                    || (item.exitCode ?? 0) != 0 { return item }
+                guard item.type == "agentMessage" else { return nil }
+                let text = item.renderedText
+                return text.contains("](") || text.contains("]:") ? item : nil
             }
-            let processItemCount = max(turn.processItemCount ?? 0, items.count - visibleItems.count)
-            return CloudexTurn(
-                id: turn.id,
-                items: visibleItems,
-                status: turn.status,
-                error: turn.error,
-                startedAt: turn.startedAt,
-                completedAt: turn.completedAt,
-                durationMs: turn.durationMs,
-                compressed: turn.compressed,
-                itemsView: turn.itemsView,
-                processItemCount: processItemCount,
-                detailsLoaded: processItemCount == 0 && turn.processDetailsAreLoaded
-            )
+            // A full response (including an empty one) supersedes its old compact count.
+            let omitted = items.count - visibleItems.count
+            let missing = turn.processDetailsAreLoaded ? 0 : max(0, turn.processItemCount ?? 0)
+            var compact = turn
+            compact.items = visibleItems
+            compact.processItemCount = min(missing, Int.max - omitted) + omitted
+            compact.detailsLoaded = turn.processDetailsAreLoaded && omitted == 0
+            return compact
         }
         return ThreadDetail(
             thread: detail.thread,
