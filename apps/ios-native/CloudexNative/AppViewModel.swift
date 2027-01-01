@@ -442,7 +442,9 @@ final class AppViewModel: ObservableObject {
     private var nextLiveRefresh = ContinuousClock.now
     private var eventReloadTask: Task<Void, Never>?
     private var nextEventRead: ContinuousClock.Instant?
-    private var terminalReloadPending = false
+    private enum HistoryNotice { case directory, history }
+    private var pendingHistoryNotice: HistoryNotice?
+    private var terminalReloadTask: Task<Void, Never>?
     private var lastTerminalTurnID: String?
     // Older controllers omit the turn ID. A nil entry covers the entire thread.
     private var removedTurnsByItem: [String: Set<String?>] = [:]
@@ -774,6 +776,9 @@ final class AppViewModel: ObservableObject {
     private func recordRunningTurn(_ id: String?, for threadID: String) {
         guard let id, !id.isEmpty, id != lastTerminalTurnID, selectedThreadID == threadID else { return }
         if activeTurnNotificationKeys[threadID] != id {
+            // The new turn may finish before the old terminal timer wakes.
+            terminalReloadTask?.cancel()
+            terminalReloadTask = nil
             activeTurnNotificationKeys[threadID] = id
             liveUsage = nil
         }
@@ -3868,6 +3873,85 @@ final class AppViewModel: ObservableObject {
         cold.handleGlobalEvent(projectEvent(withAgent))
         precondition(cold.eventReloadTask == nil && cold.selectedSubagents.first?.id == "only-child",
                      "Child-only changes must update the sheet without reading the parent")
+        // The same file version can reach the project stream during a detail GET.
+        // A later version still needs a follow-up. Unversioned history hints also do.
+        let arriving = page("同一份记录", revision: 7, turnID: "t2", syncRevision: "arrival")
+        let following = page("又有变化", revision: 8, turnID: "t2", syncRevision: "follow")
+        cold.uiPageDelay = .milliseconds(80)
+        for (next, expectedReads) in [(arriving, 1), (following, 2)] {
+            cold.uiPageReads = 0
+            cold.uiCachePage = arriving
+            cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+            let request = cold.eventReloadTask
+            while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+            cold.uiCachePage = next
+            cold.handleGlobalEvent(projectEvent(next.thread))
+            await request?.value
+            await cold.eventReloadTask?.value
+            precondition(cold.uiPageReads == expectedReads && cold.selectedThread?.syncRevision == next.thread.syncRevision,
+                         "A directory notice must be checked against the completed request")
+        }
+
+        // An existing request and a scheduled event must not both start a retry.
+        cold.uiPageReads = 0
+        let priorRead = Task { await cold.loadThread(old.thread.id, force: true) }
+        while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        cold.nextEventRead = .now.advanced(by: .milliseconds(130))
+        let updated = page("核对读取次数", revision: 9, turnID: "t2", syncRevision: "updated")
+        cold.uiCachePage = updated
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        cold.handleGlobalEvent(projectEvent(updated.thread))
+        await priorRead.value
+        await cold.eventReloadTask?.value
+        precondition(cold.uiPageReads == 2 && cold.selectedThread?.syncRevision == "updated",
+                     "An in-flight read must not schedule two follow-ups for one change")
+
+        // The previous turn's terminal retry must never swallow the next turn.
+        cold.uiPageReads = 0
+        cold.uiPageDelay = .zero
+        cold.lastTerminalTurnID = "t2"
+        cold.reloadAfterTerminalEvent(old.thread.id)
+        await Task.yield()
+        cold.recordRunningTurn("t3", for: old.thread.id)
+        cold.uiCachePage = page("新一轮已写入", revision: 10, turnID: "t3", syncRevision: "new-turn")
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        await cold.eventReloadTask?.value
+        precondition(cold.uiPageReads == 1 && cold.selectedThread?.syncRevision == "new-turn" && cold.terminalReloadTask == nil,
+                     "The previous terminal retry blocked or outlived the new turn")
+
+        cold.uiPageReads = 0
+        cold.nextEventRead = nil
+        cold.lastTerminalTurnID = "t3"
+        cold.reloadAfterTerminalEvent(old.thread.id)
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        await cold.eventReloadTask?.value
+        await cold.terminalReloadTask?.value
+        precondition(cold.uiPageReads == 1, "A confirmed terminal snapshot must stop the delayed retry")
+
+        cold.uiPageReads = 0
+        cold.nextEventRead = nil
+        cold.uiPageDelay = .milliseconds(200)
+        cold.uiCachePage = page("新一轮已完成", revision: 11, turnID: "t4", syncRevision: "confirmed")
+        cold.lastTerminalTurnID = "t4"
+        cold.reloadAfterTerminalEvent(old.thread.id)
+        cold.handleThreadEvent(changed, expectedThreadID: old.thread.id)
+        await cold.eventReloadTask?.value
+        await cold.terminalReloadTask?.value
+        precondition(cold.uiPageReads == 1 && cold.selectedThread?.syncRevision == "confirmed",
+                     "A slow snapshot requested after completion must not queue a redundant retry")
+
+        // In contrast, a read started before completion may return the old page.
+        cold.uiPageReads = 0
+        let beforeCompletion = Task { await cold.loadThread(old.thread.id, force: true) }
+        while cold.uiPageReads == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        cold.uiCachePage = page("结束后补读", revision: 12, turnID: "t5", syncRevision: "after-completion")
+        cold.lastTerminalTurnID = "t5"
+        cold.reloadAfterTerminalEvent(old.thread.id)
+        await beforeCompletion.value
+        await cold.terminalReloadTask?.value
+        precondition(cold.uiPageReads == 2 && cold.selectedThread?.syncRevision == "after-completion",
+                     "A snapshot requested before completion still needs a follow-up")
+
         cold.uiPageDelay = .milliseconds(150)
         let staleRead = Task { await cold.loadThread(old.thread.id, force: true) }
         await Task.yield()
@@ -5231,7 +5315,9 @@ final class AppViewModel: ObservableObject {
         eventReloadTask?.cancel()
         eventReloadTask = nil
         nextEventRead = nil
-        terminalReloadPending = false
+        pendingHistoryNotice = nil
+        terminalReloadTask?.cancel()
+        terminalReloadTask = nil
     }
 
     private func finishDetailRead(_ requestID: UUID, threadID: String) {
@@ -5247,6 +5333,8 @@ final class AppViewModel: ObservableObject {
                       self.threadOpenGeneration == openGeneration else { return }
                 await self.loadThread(threadID, force: true)
             }
+        } else {
+            scheduleHistoryRead(threadID)
         }
     }
 
@@ -5364,6 +5452,8 @@ final class AppViewModel: ObservableObject {
     private func latestThreadPage(_ threadID: String) async throws -> ThreadDetail {
         try Task.checkCancellation()
         guard selectedThreadID == threadID else { throw CancellationError() }
+        // This request covers all hints that arrived before it started.
+        pendingHistoryNotice = nil
         #if DEBUG
         if readSession === URLSession.shared, ProcessInfo.processInfo.arguments.contains("--ui-cache-regression") {
             uiPageReads += 1
@@ -7465,7 +7555,7 @@ final class AppViewModel: ObservableObject {
             guard acceptDirectoryScope(snapshot.directoryScope) else { return }
             if snapshot.reason != "replay" { projectEventRevision += 1 }
             applyProjects(snapshot.projects)
-            if let selectedThreadID, selectedThreadNeedsRefresh { reloadAfterEvent(selectedThreadID) }
+            if let selectedThreadID, selectedThreadNeedsRefresh { reloadAfterEvent(selectedThreadID, notice: .directory) }
         }
     }
 
@@ -7817,7 +7907,7 @@ final class AppViewModel: ObservableObject {
                 localError = nil
                 notifyTaskResultOnce(threadID: expectedThreadID, params: params, success: true)
             }
-            reloadAfterEvent(expectedThreadID, waitForTerminalSnapshot: true)
+            reloadAfterTerminalEvent(expectedThreadID)
         }
     }
 
@@ -7884,45 +7974,61 @@ final class AppViewModel: ObservableObject {
         )
     }
 
-    private func reloadAfterEvent(_ threadID: String, waitForTerminalSnapshot: Bool = false) {
-        if waitForTerminalSnapshot { checkpointConversation() } else { scheduleCacheCheckpoint() }
-        terminalReloadPending = terminalReloadPending || waitForTerminalSnapshot
-        guard eventReloadTask == nil else {
-            if detailRequestInFlight != nil { detailRefreshPending = true }
+    private func reloadAfterEvent(_ threadID: String, notice: HistoryNotice = .history) {
+        scheduleCacheCheckpoint()
+        // A directory snapshot can be checked against the completed GET. A
+        // history hint carries no revision and always needs a fresh request.
+        if pendingHistoryNotice == nil || notice == .history { pendingHistoryNotice = notice }
+        scheduleHistoryRead(threadID)
+    }
+
+    private func scheduleHistoryRead(_ threadID: String) {
+        guard let notice = pendingHistoryNotice, detailRequestInFlight == nil, eventReloadTask == nil else { return }
+        if notice == .directory && !selectedThreadNeedsRefresh {
+            pendingHistoryNotice = nil
             return
         }
         let openGeneration = threadOpenGeneration
         let connection = connectionGeneration
+        let now = ContinuousClock.now
+        let batch = max(Duration.milliseconds(20), now.duration(to: nextEventRead ?? now))
         eventReloadTask = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            let terminal = self.terminalReloadPending
-            let terminalTurnID = self.lastTerminalTurnID
-            self.terminalReloadPending = false
-            defer {
-                if !Task.isCancelled, self.threadOpenGeneration == openGeneration, self.connectionGeneration == connection {
-                    self.eventReloadTask = nil
-                    if self.terminalReloadPending { self.reloadAfterEvent(threadID, waitForTerminalSnapshot: true) }
-                }
-            }
-            // Merge the project and thread streams, with a short first read and
-            // bounded follow-ups during a burst of external writes.
-            let now = ContinuousClock.now
-            let batch = max(Duration.milliseconds(20), now.duration(to: self.nextEventRead ?? now))
-            let delays: [Duration] = terminal
-                ? [.milliseconds(100), .milliseconds(500), .seconds(1), .seconds(2)]
-                : [batch]
+            try? await Task.sleep(for: batch)
+            guard let self, !Task.isCancelled, self.selectedThreadID == threadID,
+                  self.threadOpenGeneration == openGeneration, self.connectionGeneration == connection else { return }
+            self.eventReloadTask = nil
+            guard self.pendingHistoryNotice != nil, self.detailRequestInFlight == nil else { return }
+            self.nextEventRead = ContinuousClock.now.advanced(by: .milliseconds(100))
+            await self.loadThread(threadID, force: true)
+        }
+    }
+
+    // Terminal persistence can lag by seconds. Its backoff must never hold
+    // the regular event stream or swallow a write from the following turn.
+    private func reloadAfterTerminalEvent(_ threadID: String) {
+        checkpointConversation()
+        terminalReloadTask?.cancel()
+        let openGeneration = threadOpenGeneration
+        let connection = connectionGeneration
+        let terminalTurnID = lastTerminalTurnID
+        let previousRead = detailLoadGeneration
+        terminalReloadTask = Task { [weak self] in
+            guard let self else { return }
+            let delays: [Duration] = [.milliseconds(100), .milliseconds(500), .seconds(1), .seconds(2)]
             for delay in delays {
                 try? await Task.sleep(for: delay)
                 guard !Task.isCancelled, self.selectedThreadID == threadID,
                       self.threadOpenGeneration == openGeneration, self.connectionGeneration == connection else { return }
-                if terminal, let running = self.currentTurnID, running != terminalTurnID { return }
-                self.nextEventRead = ContinuousClock.now.advanced(by: .milliseconds(100))
-                await self.loadThread(threadID, force: true)
-                if !terminal || self.hasTerminalSnapshot(for: threadID, turnID: terminalTurnID) {
-                    break
+                if let running = self.currentTurnID, running != terminalTurnID { return }
+                if self.detailLoadGeneration != previousRead {
+                    if self.hasTerminalSnapshot(for: threadID, turnID: terminalTurnID) { break }
+                    // Let a read started after completion finish before queuing another.
+                    if self.detailRequestInFlight != nil && delay != delays.last { continue }
                 }
+                await self.loadThread(threadID, force: true)
+                if self.hasTerminalSnapshot(for: threadID, turnID: terminalTurnID) { break }
             }
-            if terminal { await self.refresh() }
+            if !Task.isCancelled { await self.refresh() }
         }
     }
 
