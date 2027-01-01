@@ -2336,10 +2336,24 @@ final class AppViewModel: ObservableObject {
         let file = RemoteFileEntry(name: "draft.png", path: "/draft.png", type: "file", size: nil,
                                    modifiedAt: nil, selectable: true)
         app.attach(file)
+        let old = MessageAttachment(name: "a.png", path: "/a.png", kind: .image)
+        let other = MessageAttachment(name: "a.png", path: "/new/a.png", kind: .image)
+        func origin(_ text: String, _ photo: MessageAttachment) -> ComposerDraft.EditSource {
+            .init(key: app.composerDraft.key, original: .sent(turn: "t", item: "m", text: text, attachments: [photo]))
+        }
+        let source = origin("first", old)
+        app.composerDraft.rememberEdit(source, text: "unsaved", attachments: [])
+        precondition(app.composerDraft.interruptedEdit(origin("changed", old)) == nil)
+        precondition(app.composerDraft.interruptedEdit(origin("first", other)) == nil)
         app.openConversationDraft("fork")
+        precondition(app.composerDraft.interruptedEdit(source) == nil)
         precondition(app.draft.isEmpty && app.pendingSteerDraft.isEmpty && app.attachedFiles.isEmpty)
         app.draft = "fork text"
         app.openConversationDraft("parent")
+        let recovered = app.composerDraft.interruptedEdit(origin("first", old))
+        precondition(recovered?.text == "unsaved" && recovered?.attachments.isEmpty == true)
+        app.composerDraft.discardEdit(source)
+        precondition(app.composerDraft.interruptedEdit(source) == nil)
         precondition(app.draft == "parent text" && app.pendingSteerDraft == "review" && app.attachedFiles == [file])
         app.selectedProjectCWD = "/first"
         app.openConversationDraft(nil)
@@ -4180,6 +4194,24 @@ final class AppViewModel: ObservableObject {
             let question: String
             let answer: String
             switch thread.id {
+            case "workspace-0-0" where ProcessInfo.processInfo.arguments.contains("--ui-aligned-tables"):
+                question = "恢复连接后，哪些对话还在同步？"
+                answer = #"""
+                离线地图还在下载，读书笔记正在校验。
+
+                | 对话名称 | 当前进度 | 待同步 |
+                | :--- | :---: | ---: |
+                | 离线地图 | 正在下载 | 128 条 |
+                | 读书笔记 | 校验中 | 2 条 |
+                | 登录异常 | 已完成 | 0 条 |
+
+                可以在电脑上核对同步日志。
+
+                检查项 | 内容
+                --- | ---
+                日志前缀 | sync\|
+                记录数 | `grep sync app.log | wc -l`
+                """#
             case "workspace-0-0" where ProcessInfo.processInfo.arguments.contains("--ui-tables-fixture"):
                 question = "断网后需要重新同步所有对话吗？"
                 answer = """
@@ -4245,6 +4277,10 @@ final class AppViewModel: ObservableObject {
         conversationLoadState = .ready
         if ProcessInfo.processInfo.arguments.contains("--ui-queue-fixture") {
             recordRunningTurn("queue-turn", for: thread.id)
+        } else if ProcessInfo.processInfo.arguments.contains("--ui-fast-ack") {
+            // Resolve before a second or third touch can land in the same position.
+            attachedFiles = []
+            uiSubmitResult = Task { Data(#"{"turn":{"id":"fast-turn"}}"#.utf8) }
         }
     }
 

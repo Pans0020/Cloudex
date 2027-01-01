@@ -340,7 +340,7 @@ let forbiddenRequests = 0;
 let indexReads = 0;
 let healthReads = 0;
 let approvalWrites = 0;
-let stopWrites = 0;
+let messageWrites = 0, stopWrites = 0, stopTarget = null, queueEdits = 0;
 let mockApproval = null;
 const reviewRequest = {
   id: "review", method: "item/commandExecution/requestApproval", threadId: "workspace-1-0",
@@ -357,24 +357,37 @@ const server = http.createServer(async (req, res) => {
       let text = ""; for await (const chunk of req) text += chunk;
       const input = JSON.parse(text);
       if (input.reset) {
-        queue = makeQueue(); forbiddenRequests = 0; approvalWrites = 0; stopWrites = 0;
+        queue = makeQueue(); forbiddenRequests = 0; approvalWrites = 0; messageWrites = stopWrites = queueEdits = 0; stopTarget = null;
         mockApproval = input.approval ? reviewRequest : null;
       }
       if (input.history) await updateHistory(input.history);
       if (input.goal) updateGoal(input.goal);
       if (input.readStates) await updateReadFixture(input.readStates);
       if (input.account) await switchAccount(input.account);
+      if (input.seedEditor) await queue.add(remoteAccount.id, { id: "walk-later", message: "walk later" });
       if (input.question) updateQuestion(input.question);
       if (input.checkpoint) checkpoint(input.checkpoint);
       fault = input;
     }
     const snapshot = await queue.list("ui-CV");
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, healthReads, readWrites, stateQueries, approvalWrites, stopWrites, questionWrites, correctAnswers, decisions, items: snapshot.items })); return;
+    res.end(JSON.stringify({ forbiddenRequests, goalReads, indexReads, healthReads, readWrites, stateQueries, approvalWrites, messageWrites, stopWrites, stopTarget, queueEdits, questionWrites, correctAnswers, decisions, items: snapshot.items })); return;
   }
   if (url.pathname === "/forbidden-network") { forbiddenRequests++; res.end("forbidden"); return; }
+  if (fault.fastMessage && req.method === "POST" && url.pathname === "/api/threads/ui-CV/message") {
+    for await (const _ of req) {} // Deliver the acknowledgement without a turn-start notification.
+    messageWrites++;
+    res.writeHead(202, { "content-type": "application/json" }); res.end('{"turn":{"id":"fast-turn"}}'); return;
+  }
+  if (fault.fastMessage && req.method === "GET" && url.pathname === "/api/threads/ui-CV") {
+    const turn = { id: "fast-turn", status: stopWrites ? "interrupted" : "inProgress", items: [] };
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ thread: { id: "ui-CV", status: { type: stopWrites ? "idle" : "active" } }, turns: [turn] })); return;
+  }
   if (req.method === "POST" && url.pathname === "/api/threads/ui-CV/stop") {
+    let text = ""; for await (const chunk of req) text += chunk;
     stopWrites++;
+    stopTarget = JSON.parse(text).expectedTurnId ?? null;
     res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); return;
   }
   if (fault.approval && req.method === "GET" && url.pathname === "/api/approvals") {
@@ -433,6 +446,7 @@ const server = http.createServer(async (req, res) => {
       else {
         let text = ""; for await (const chunk of req) text += chunk;
         const data = JSON.parse(text);
+        if (data.action === "edit") queueEdits++;
         if (!data.action && fault.delayFirstEnqueue) {
           fault.delayFirstEnqueue = false;
           await new Promise(resolve => setTimeout(resolve, 4500));

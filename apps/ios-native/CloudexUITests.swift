@@ -1036,6 +1036,130 @@ final class CloudexUITests: XCTestCase {
         XCTAssertEqual((final.first?["body"] as? [String: Any])?["message"] as? String, confirmed)
     }
 
+    func testQuickFillWhileChoosingChineseCharactersKeepsBothInputs() throws {
+        let app = sentMessageEditingApp(extraArguments: ["--ui-marked-text"])
+        let input = app.textViews["message-input"]
+        input.tap()
+        let marked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "ni"), object: input)
+        wait(for: [marked], timeout: 5)
+        XCTAssertFalse(app.buttons["发送消息"].isEnabled)
+        let fill = try XCTUnwrap(app.buttons.matching(identifier: "填充到输入框").allElementsBoundByIndex.last(where: { $0.isHittable }))
+        fill.tap()
+        let expected = "ni\n\n检查第 6 轮消息"
+        XCTAssertEqual(input.value as? String, expected)
+        XCTAssertTrue(app.buttons["发送消息"].isEnabled)
+        input.typeText("!")
+        let value = try XCTUnwrap(input.value as? String)
+        XCTAssertEqual(value.count, expected.count + 1)
+        XCTAssertEqual(value.replacingOccurrences(of: "!", with: ""), expected)
+    }
+
+    func testFastSendDoubleTapDoesNotInterruptNewTurn() {
+        verifyRapidSend(immediateReply: false)
+    }
+
+    func testImmediateSendTripleTapDoesNotInterruptNewTurn() {
+        verifyRapidSend(immediateReply: true)
+    }
+
+    private func verifyRapidSend(immediateReply: Bool) {
+        continueAfterFailure = false
+        previewFixture(["reset": true, "fastMessage": true])
+        let app = XCUIApplication()
+        defer { app.terminate(); previewFixture(["reset": true]) }
+        app.launchArguments = ["--ui-fixture", "--ui-preview-fixture", "-AppleLanguages", "(zh-Hans)"]
+        if immediateReply { app.launchArguments.append("--ui-fast-ack") }
+        app.launch()
+        XCTAssertTrue(app.buttons["展开CV"].waitForExistence(timeout: 10))
+        app.buttons["展开CV"].tap()
+        conversationRow("布局回归 CV", in: app).tap()
+        let input = app.textViews["message-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("start now")
+        let send = app.buttons["发送消息"]
+        XCTAssertTrue(send.isHittable && send.isEnabled)
+        let target = send.frame
+        if immediateReply {
+            send.tap(withNumberOfTaps: 3, numberOfTouches: 1)
+        } else {
+            send.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleTap()
+        }
+        XCTAssertEqual(previewFixture()["stopWrites"] as? Int, 0)
+        let stop = app.buttons["停止任务"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        XCTAssertEqual(stop.frame.midX, target.midX, accuracy: 1)
+        XCTAssertEqual(stop.frame.midY, target.midY, accuracy: 1)
+        let sent = previewFixture()
+        XCTAssertEqual(sent["messageWrites"] as? Int, immediateReply ? 0 : 1)
+        XCTAssertEqual(sent["stopWrites"] as? Int, 0)
+        XCTAssertTrue(stop.isEnabled && stop.isHittable)
+        stop.tap()
+        let stopped = previewFixture()
+        XCTAssertEqual(stopped["stopWrites"] as? Int, 1)
+        XCTAssertEqual(stopped["stopTarget"] as? String, "fast-turn")
+    }
+
+    func testSentEditCanBeRecoveredOnlyAtOriginalMessage() {
+        verifyInterruptedEdit(queued: false)
+    }
+
+    func testQueueEditCanBeRecoveredOnlyAtOriginalMessage() {
+        verifyInterruptedEdit(queued: true)
+    }
+
+    private func verifyInterruptedEdit(queued: Bool) {
+        continueAfterFailure = false
+        previewFixture(["reset": true, "account": "east", "seedEditor": queued])
+        let app = XCUIApplication()
+        defer { app.terminate(); previewFixture(["reset": true, "account": "off"]) }
+        app.launchArguments = ["--ui-live-history", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["CLOUDEX_TEST_PROFILE_ID"] = UUID().uuidString
+        app.launch()
+        let prefix = queued ? "queue-edit-" : "sent-message-edit-"
+        let editor = app.textViews[prefix + "input"]
+        let cancel = app.buttons[prefix + "cancel"]
+        let restore = app.buttons["recover-interrupted-edit"]
+        let original = queued ? "walk later" : "步道可以通行吗？"
+        let changed = "private revision"
+        func open(_ name: String) {
+            let row = conversationRow(name, in: app)
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            openEditor()
+        }
+        func openEditor() {
+            let action = app.buttons[queued ? "queue-actions-walk-later" : "edit-message-ask"]
+            XCTAssertTrue(action.waitForExistence(timeout: 7))
+            action.tap()
+            if queued { app.buttons["修改"].tap() }
+            XCTAssertTrue(editor.waitForExistence(timeout: 5))
+            XCTAssertEqual(editor.value as? String, original)
+        }
+        open("查看东侧步道")
+        XCTAssertFalse(restore.exists)
+        replaceText(editor, with: changed)
+        XCTAssertEqual(editor.value as? String, changed)
+        // A different account returns identical message IDs and original text.
+        previewFixture(["account": "west", "seedEditor": queued])
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 7))
+        open("查看西侧步道")
+        XCTAssertFalse(restore.exists)
+        cancel.tap()
+        previewFixture(["account": "east"])
+        open("查看东侧步道")
+        XCTAssertTrue(restore.waitForExistence(timeout: 3))
+        snapshot(queued ? "queue-edit-recovery" : "sent-edit-recovery")
+        restore.tap()
+        XCTAssertEqual(editor.value as? String, changed)
+        XCTAssertFalse(restore.exists)
+        cancel.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 5))
+        openEditor()
+        XCTAssertFalse(restore.exists)
+        XCTAssertEqual(previewFixture()["queueEdits"] as? Int, 0)
+    }
+
     func testSlowFirstEnqueueKeepsTapOrder() {
         continueAfterFailure = false
         previewFixture(["reset": true, "delayFirstEnqueue": true])
@@ -2613,6 +2737,28 @@ final class CloudexUITests: XCTestCase {
         snapshot("markdown-tables-scrolled")
         for _ in 0..<3 where !app.staticTexts["对话名称"].isHittable { wide.swipeRight() }
         XCTAssertEqual(app.staticTexts["对话名称"].frame.minX, head.minX, accuracy: 2)
+    }
+
+    func testMarkdownColumnAlignmentAndLiteralPipes() {
+        let app = openMarkdownTables(["--ui-aligned-tables"])
+        let frame = app.collectionViews["chat-history"].frame
+        // 16 pt message inset and 10 pt padding inside each cell.
+        for (labels, anchor, expected) in [
+            (["对话名称", "读书笔记"], \CGRect.minX, frame.minX + 26),
+            (["当前进度", "校验中", "已完成"], \CGRect.midX, frame.midX),
+            (["待同步", "128 条", "2 条", "0 条"], \CGRect.maxX, frame.maxX - 26)
+        ] {
+            for label in labels {
+                let value = app.staticTexts[label]
+                XCTAssertTrue(value.isHittable, label)
+                XCTAssertEqual(value.frame[keyPath: anchor], expected, accuracy: 2, label)
+            }
+        }
+        let prefix = app.staticTexts["sync|"]
+        let command = app.staticTexts["grep sync app.log | wc -l"]
+        XCTAssertTrue(prefix.isHittable && command.isHittable)
+        XCTAssertEqual(prefix.frame.minX, command.frame.minX, accuracy: 2)
+        snapshot("markdown-tables-aligned")
     }
 
     func testMarkdownWideTableAtLargeType() {

@@ -7,6 +7,7 @@
 "继续队列" = "Resume queue";
 "暂停队列" = "Pause queue";
 "重试入队" = "Retry queue upload";
+"恢复未保存的修改" = "Restore Unsaved Edits";
 "恢复到输入框核对" = "Restore draft to check";
 "取消入队" = "Cancel queue upload";
 "修改" = "Edit";

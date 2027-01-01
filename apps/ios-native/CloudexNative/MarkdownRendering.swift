@@ -1,6 +1,8 @@
 import Foundation
 import os
 
+enum MarkdownColumnAlignment: Sendable { case leading, center, trailing }
+
 // Immutable, theme-independent output. Parsing never runs from SwiftUI.body.
 final class PreparedMarkdown: Sendable, Equatable {
     struct Block: Identifiable, Sendable {
@@ -9,7 +11,7 @@ final class PreparedMarkdown: Sendable, Equatable {
             case quote(AttributedString)
             case list([Item])
             case code(String, String)
-            case table([[AttributedString]])
+            case table([[AttributedString]], alignments: [MarkdownColumnAlignment])
             case image(String, String)
         }
         let id: Int
@@ -55,13 +57,14 @@ actor MarkdownRenderer {
         os_signpost(.begin, log: log, name: "MarkdownPrepare", signpostID: signpost)
         defer { os_signpost(.end, log: log, name: "MarkdownPrepare", signpostID: signpost) }
         let estimatedInlineOverhead = 512
-        let result = try MarkdownParser.prepare(text, markdown: markdown) { source in
+        let result = try MarkdownParser.prepare(text, markdown: markdown) { source, cell in
             cost += estimatedInlineOverhead
             let inlineCost = estimatedInlineOverhead + source.utf8.count * 4
-            guard inlineCost <= inlineCache.totalCostLimit else { return MarkdownParser.inline(source) }
-            let inlineKey = source as NSString
+            guard inlineCost <= inlineCache.totalCostLimit else { return MarkdownParser.inline(source, cell: cell) }
+            // A cell preserves line breaks and cannot start a heading or list.
+            let inlineKey = "\(cell ? "cell" : "text"):\(source)" as NSString
             if let cached = inlineCache.object(forKey: inlineKey) { return cached.value }
-            let value = MarkdownParser.inline(source)
+            let value = MarkdownParser.inline(source, cell: cell)
             inlineCache.setObject(Inline(value), forKey: inlineKey, cost: inlineCost)
             return value
         }
@@ -82,10 +85,11 @@ enum MarkdownParser {
     private static let tableBreak = try! NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
 
     static func prepare(_ text: String, markdown: Bool = true,
-                        inline: (String) -> AttributedString = MarkdownParser.inline) throws -> PreparedMarkdown {
+                        parse: (String, Bool) -> AttributedString = MarkdownParser.inline) throws -> PreparedMarkdown {
         if !markdown {
             return PreparedMarkdown(blocks: [.init(id: 0, content: .paragraph(AttributedString(text)))])
         }
+        func inline(_ value: String) -> AttributedString { parse(value, false) }
         var nextID = 0
         let prepared = try blocks(from: text).flatMap { block -> [PreparedMarkdown.Block] in
             try Task.checkCancellation()
@@ -118,15 +122,11 @@ enum MarkdownParser {
                     return .init(id: $0.id, marker: $0.marker, text: inline($0.text))
                 })
             case let .code(value, language): content = .code(value, language)
-            case let .table(rows):
+            case let .table(rows, alignments):
                 content = .table(try rows.map { row in
                     try Task.checkCancellation()
-                    return row.map { cell in
-                        guard cell.contains("<") else { return inline(cell) }
-                        return inline(tableBreak.stringByReplacingMatches(in: cell,
-                            range: NSRange(location: 0, length: cell.utf16.count), withTemplate: "\n"))
-                    }
-                })
+                    return row.map { parse($0, true) }
+                }, alignments: alignments)
             }
             defer { nextID += 1 }
             return [.init(id: nextID, content: content)]
@@ -134,9 +134,23 @@ enum MarkdownParser {
         return PreparedMarkdown(blocks: prepared)
     }
 
-    fileprivate static func inline(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .full)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    fileprivate static func inline(_ text: String, cell: Bool) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: cell ? .inlineOnlyPreservingWhitespace : .full)
+        let parsed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        guard cell, text.contains("<") else { return parsed }
+        var result = AttributedString()
+        for run in parsed.runs {
+            let fragment = parsed[run.range]
+            if run.inlinePresentationIntent?.contains(.code) == true {
+                result += fragment
+            } else {
+                let value = String(fragment.characters)
+                let content = tableBreak.stringByReplacingMatches(in: value,
+                    range: NSRange(location: 0, length: value.utf16.count), withTemplate: "\n")
+                result += AttributedString(content, attributes: run.attributes)
+            }
+        }
+        return result
     }
 
     private static func blocks(from source: String) throws -> [MarkdownBlock] {
@@ -185,11 +199,10 @@ enum MarkdownParser {
                 continue
             }
 
-            if index + 1 < lines.count,
-               trimmed.contains("|"),
-               Self.isTableSeparator(lines[index + 1]) {
+            if index + 1 < lines.count, trimmed.contains("|"),
+               let header = tableHeader(line, separator: lines[index + 1]) {
                 flushParagraph()
-                var rows = [Self.tableRow(from: line)]
+                var rows = [header.cells]
                 index += 2
                 while index < lines.count {
                     try Task.checkCancellation()
@@ -199,9 +212,7 @@ enum MarkdownParser {
                     rows.append(Self.tableRow(from: row))
                     index += 1
                 }
-                if rows.first?.count ?? 0 > 0 {
-                    appendBlock(.table(rows))
-                }
+                appendBlock(.table(rows, alignments: header.alignments))
                 continue
             }
 
@@ -311,35 +322,60 @@ enum MarkdownParser {
         return MarkdownListItem(id: id, marker: "\(digits).", text: text)
     }
 
-    private static func isTableSeparator(_ line: String) -> Bool {
-        let cells = tableRow(from: line)
-        guard cells.count >= 2 else { return false }
-        return cells.allSatisfy { cell in
-            let value = cell.trimmingCharacters(in: .whitespaces)
-            let withoutEdges = value.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
-            return withoutEdges.count >= 3 && withoutEdges.allSatisfy { $0 == "-" }
+    private static func tableHeader(_ line: String, separator: String) -> (cells: [String], alignments: [MarkdownColumnAlignment])? {
+        guard separator.contains("|") else { return nil }
+        var alignments = [MarkdownColumnAlignment]()
+        for cell in tableRow(from: separator) {
+            let left = cell.hasPrefix(":"), right = cell.hasSuffix(":")
+            let dashes = cell.dropFirst(left ? 1 : 0).dropLast(right ? 1 : 0)
+            guard !dashes.isEmpty, dashes.allSatisfy({ $0 == "-" }) else { return nil }
+            alignments.append(right ? (left ? .center : .trailing) : .leading)
         }
+        let cells = tableRow(from: line)
+        guard cells.count == alignments.count else { return nil }
+        return (cells, alignments)
     }
 
     private static func tableRow(from line: String) -> [String] {
-        var value = line.trimmingCharacters(in: .whitespaces)
-        if value.hasPrefix("|") { value.removeFirst() }
-        if value.hasSuffix("|") { value.removeLast() }
-
+        var value = line.trimmingCharacters(in: .whitespaces)[...]
+        if value.first == "|" { value.removeFirst() }
+        if !value.utf8.contains(UInt8(ascii: "\\")), !value.utf8.contains(UInt8(ascii: "`")) {
+            if value.last == "|" { value.removeLast() }
+            return value.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        }
         var cells: [String] = []
         var current = ""
         var escaped = false
-        for character in value {
-            if character == "|" && !escaped {
-                cells.append(current.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\|", with: "|"))
+        var code: (ticks: Int, start: Int)?
+        while let character = value.popFirst() {
+            if character == "`", !escaped || code != nil {
+                let extra = value.prefix { $0 == "`" }
+                let ticks = extra.count + 1
+                current.append(character)
+                current += extra
+                value = value[extra.endIndex...]
+                // Only a matched code span protects shell pipes. An unfinished
+                // backtick during streaming must not swallow the rest of a row.
+                if let open = code, open.ticks == ticks {
+                    if open.start < cells.count {
+                        current = cells[open.start...].joined(separator: "|") + "|" + current
+                        cells.removeSubrange(open.start...)
+                    }
+                    code = nil
+                } else if code == nil {
+                    code = (ticks, cells.count)
+                }
+            } else if character == "|", !escaped {
+                cells.append(current)
                 current = ""
             } else {
+                if escaped && character == "|" { current.removeLast() }
                 current.append(character)
             }
             escaped = character == "\\" && !escaped
         }
-        cells.append(current.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\\|", with: "|"))
-        return cells
+        if !current.isEmpty || cells.isEmpty { cells.append(current) }
+        return cells.map { $0.trimmingCharacters(in: .whitespaces) }
     }
 }
 
@@ -349,7 +385,7 @@ private struct MarkdownBlock: Identifiable {
         case quote(String)
         case list([MarkdownListItem])
         case code(String, String)
-        case table([[String]])
+        case table([[String]], alignments: [MarkdownColumnAlignment])
     }
     let id: Int
     let content: Content

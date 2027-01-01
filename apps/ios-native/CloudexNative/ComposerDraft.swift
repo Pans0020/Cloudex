@@ -11,6 +11,39 @@ final class ComposerDraft: ObservableObject {
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
+    // A directory reset dismisses open editors. Keep unsaved changes in memory
+    // only. The same paired profile, thread, item and original must all match.
+    struct EditSource: Equatable {
+        enum Original: Equatable {
+            case sent(turn: String, item: String, text: String, attachments: [MessageAttachment])
+            case queued(provider: AgentProvider, id: String, body: QueuedMessage.Body)
+        }
+        let key: String?
+        let original: Original
+    }
+    struct InterruptedEdit {
+        let source: EditSource
+        let text: String
+        let attachments: [MessageAttachment]
+    }
+    private var interruptedEdits: [InterruptedEdit] = []
+
+    func rememberEdit(_ source: EditSource, text: String, attachments: [MessageAttachment] = []) {
+        guard source.key != nil else { return }
+        discardEdit(source)
+        if interruptedEdits.count == 4 { interruptedEdits.removeFirst() }
+        interruptedEdits.append(InterruptedEdit(source: source, text: text, attachments: attachments))
+    }
+
+    func interruptedEdit(_ source: EditSource) -> InterruptedEdit? {
+        guard source.key == key else { return nil }
+        return interruptedEdits.first { $0.source == source }
+    }
+
+    func discardEdit(_ source: EditSource) {
+        interruptedEdits.removeAll { $0.source == source }
+    }
+
     // The restored content already lives in this draft. Keep only the original
     // queue ID and the additions we can safely remove after an acknowledgement.
     struct QueueReview: Codable {

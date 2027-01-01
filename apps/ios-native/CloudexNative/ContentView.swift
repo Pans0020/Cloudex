@@ -76,9 +76,23 @@ private struct ComposerTextInput: UIViewRepresentable {
     @Binding var text: String
     @Binding var focused: Bool
     @Binding var composing: Bool
+    let control: Control
+
+    @MainActor final class Control {
+        weak var view: UITextView?
+
+        // Finish the IME's marked range only on an explicit insertion. Otherwise
+        // its next delegate callback can overwrite a restored or appended draft.
+        func commitMarkedText() {
+            guard let view, view.markedTextRange != nil else { return }
+            view.unmarkText()
+            (view.delegate as? Coordinator)?.textViewDidChange(view)
+        }
+    }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
+        control.view = view
         view.delegate = context.coordinator
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
@@ -143,6 +157,14 @@ private struct ComposerTextInput: UIViewRepresentable {
         }
         func textViewDidBeginEditing(_ view: UITextView) {
             if !parent.focused { parent.focused = true }
+            #if DEBUG
+            if view.text.isEmpty, ProcessInfo.processInfo.arguments.contains("--ui-fixture"),
+               ProcessInfo.processInfo.arguments.contains("--ui-marked-text") {
+                // Exercise UIKit composition independently of the simulator's installed keyboards.
+                view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
+                textViewDidChange(view)
+            }
+            #endif
         }
         func textViewDidEndEditing(_ view: UITextView) {
             if parent.composing { parent.composing = false }
@@ -182,6 +204,7 @@ struct ContentView: View {
     @State private var taskTimerHidden = true
     @State private var composerFocused = false
     @State private var composing = false
+    @State private var composerInput = ComposerTextInput.Control()
     @State private var stopAvailableAt: ContinuousClock.Instant?
     @State private var showingSubagents = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1020,6 +1043,7 @@ struct ContentView: View {
 
     private func fillComposer(_ text: String) {
         speechInput.stop()
+        composerInput.commitMarkedText()
         if !text.isEmpty, viewModel.draft != text, !viewModel.draft.hasSuffix("\n\n" + text) {
             viewModel.draft = [viewModel.draft, text].filter { !$0.isEmpty }.joined(separator: "\n\n")
         }
@@ -1028,6 +1052,8 @@ struct ContentView: View {
 
     private func submit(_ action: @escaping @MainActor (AppViewModel) async -> Void) {
         speechInput.stop()
+        // A fast acknowledgement can swap Send for Stop before the second tap lands.
+        stopAvailableAt = .now.advanced(by: .milliseconds(380))
         let generation = viewModel.conversationGeneration
         Task {
             guard generation == viewModel.conversationGeneration else { return }
@@ -1037,6 +1063,7 @@ struct ContentView: View {
 
     private func toggleDictation() {
         guard !speechInput.isRecording else { speechInput.stop(); return }
+        composerInput.commitMarkedText()
         let generation = viewModel.conversationGeneration
         var expected = viewModel.draft
         let prefix = expected.isEmpty ? "" : expected + " "
@@ -1121,16 +1148,19 @@ struct ContentView: View {
     }
 
     private var composerControlStack: some View {
+        let generation = viewModel.conversationGeneration
         let hasContent = !viewModel.attachedFiles.isEmpty
             || viewModel.draft.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil
         let reviewing = viewModel.composerDraft.queueReview != nil
         let suggestions = composing ? [] : slashSuggestions
         return HStack(alignment: .bottom, spacing: 4) {
             ComposerTextInput(text: Binding(get: { viewModel.draft }, set: {
+                                  guard generation == viewModel.conversationGeneration else { return }
                                   speechInput.stop()
                                   viewModel.draft = $0
                               }),
-                              focused: $composerFocused, composing: $composing)
+                              focused: $composerFocused, composing: $composing, control: composerInput)
+                .id(generation)
                 .overlay(alignment: .topLeading) {
                     if viewModel.draft.isEmpty {
                         Text(cloudexLocalized(viewModel.selectedThreadID == nil ? "向 Codex 发送新指令…" : "继续发送指令…"))
@@ -1143,10 +1173,14 @@ struct ContentView: View {
                 }
 
             if viewModel.active && !hasContent {
+                let turnID = viewModel.currentTurnID
                 Button {
-                    // The stop control takes the queue button's place on the next frame.
                     if let stopAvailableAt, ContinuousClock.now < stopAvailableAt { return }
-                    Task { await viewModel.stop() }
+                    Task {
+                        guard generation == viewModel.conversationGeneration,
+                              viewModel.active, turnID == viewModel.currentTurnID else { return }
+                        await viewModel.stop()
+                    }
                 } label: {
                     if viewModel.awaitingAction {
                         Label("停止本轮", systemImage: "stop.fill")
@@ -1472,10 +1506,35 @@ struct ContentView: View {
     }
 }
 
+private struct RecoverEditButton: View {
+    let draft: ComposerDraft
+    let source: ComposerDraft.EditSource
+    let restore: (ComposerDraft.InterruptedEdit) -> Void
+
+    var body: some View {
+        if let edit = draft.interruptedEdit(source) {
+            Button {
+                guard draft.interruptedEdit(source) != nil else { return }
+                draft.discardEdit(source)
+                restore(edit)
+            } label: {
+                Label("恢复未保存的修改", systemImage: "arrow.uturn.backward")
+                    .font(.subheadline.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .foregroundStyle(CloudexTheme.accent)
+            .buttonStyle(CloudexPressStyle())
+            .accessibilityIdentifier("recover-interrupted-edit")
+        }
+    }
+}
+
 private struct QueuedMessageEdit: Identifiable {
     let id: String
     let generation: Int
     let text: String
+    let source: ComposerDraft.EditSource
 }
 
 private struct QueuedMessageEditor: View {
@@ -1500,6 +1559,9 @@ private struct QueuedMessageEditor: View {
         NavigationStack {
             Form {
                 Section {
+                    if !saving && text == edit.text {
+                        RecoverEditButton(draft: viewModel.composerDraft, source: edit.source) { text = $0.text }
+                    }
                     if let warning = tooLong ? cloudexLocalized("消息太长，请缩短后再保存。") : saveError {
                         Text(warning)
                             .font(.subheadline)
@@ -1543,6 +1605,11 @@ private struct QueuedMessageEditor: View {
             .task { focused = true }
         }
         .interactiveDismissDisabled(saving || text != edit.text)
+        .onDisappear {
+            if edit.generation != viewModel.conversationGeneration, text != edit.text {
+                viewModel.composerDraft.rememberEdit(edit.source, text: text)
+            }
+        }
         .protectEdits(viewModel)
     }
 
@@ -1557,6 +1624,7 @@ private struct QueuedMessageEditor: View {
             guard edit.generation == viewModel.conversationGeneration else { return }
             switch result {
             case .success:
+                viewModel.composerDraft.discardEdit(edit.source)
                 dismiss()
             case .failure(let error):
                 saving = false
@@ -1637,7 +1705,7 @@ private struct ChatFooter: View {
                 }
                 if !viewModel.pendingSteerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     PendingSteerBubble(text: viewModel.pendingSteerDraft, isSending: viewModel.isBusy,
-                        onEdit: { viewModel.editPendingSteer(); onQuickFill("") },
+                        onEdit: { onQuickFill(""); viewModel.editPendingSteer() },
                         onDelete: { viewModel.deletePendingSteer() },
                         onSend: onSendPendingSteer)
                 }
@@ -1672,13 +1740,18 @@ private struct ChatFooter: View {
                                     Menu {
                                         if item.status == "uploading" {
                                             Button("重试入队") { Task { await viewModel.uploadQueueDraft(id: item.id) } }
-                                            Button("恢复到输入框核对") { viewModel.recoverLocalQueueDraft(id: item.id) }
+                                            Button("恢复到输入框核对") {
+                                                onQuickFill("")
+                                                viewModel.recoverLocalQueueDraft(id: item.id)
+                                            }
                                             Button("取消入队", role: .destructive) { Task { await viewModel.cancelLocalQueueDraft(id: item.id) } }
                                         } else {
                                             if !["unconfirmed", "failed"].contains(item.status) {
                                                 Button("修改") {
+                                                    let origin = ComposerDraft.EditSource(key: viewModel.composerDraft.key,
+                                                        original: .queued(provider: viewModel.selectedAgentProvider, id: item.id, body: item.body))
                                                     editingQueueItem = QueuedMessageEdit(id: item.id,
-                                                        generation: viewModel.conversationGeneration, text: item.body.message)
+                                                        generation: viewModel.conversationGeneration, text: item.body.message, source: origin)
                                                 }
                                                 Button("上移") { Task { await viewModel.changeQueue("up", id: item.id) } }
                                             }
@@ -2219,6 +2292,7 @@ private struct SubagentConversationView: View {
 private struct SentMessageEditor: View {
     @ObservedObject var viewModel: AppViewModel
     let context: SentMessageEditContext
+    @State private var source: ComposerDraft.EditSource
     @Environment(\.dismiss) private var dismiss
     @State private var text: String
     @State private var attachments: [MessageAttachment]
@@ -2231,6 +2305,9 @@ private struct SentMessageEditor: View {
     init(viewModel: AppViewModel, context: SentMessageEditContext) {
         self.viewModel = viewModel
         self.context = context
+        _source = State(initialValue: ComposerDraft.EditSource(key: viewModel.composerDraft.key,
+            original: .sent(turn: context.turnID, item: context.message.itemID,
+                            text: context.message.text, attachments: context.message.attachments)))
         _text = State(initialValue: context.message.text)
         _attachments = State(initialValue: context.message.attachments)
     }
@@ -2245,6 +2322,12 @@ private struct SentMessageEditor: View {
         NavigationStack {
             Form {
                 Section {
+                    if !isSubmitting, !unconfirmed, text == context.message.text, attachments == context.message.attachments {
+                        RecoverEditButton(draft: viewModel.composerDraft, source: source) {
+                            text = $0.text
+                            attachments = $0.attachments
+                        }
+                    }
                     TextEditor(text: $text)
                         .font(.body)
                         .lineSpacing(3)
@@ -2327,13 +2410,14 @@ private struct SentMessageEditor: View {
                         focused = false
                         isSubmitting = true
                         error = nil
+                        viewModel.composerDraft.discardEdit(source)
                         Task {
                             let result = await viewModel.editUserMessage(context, replacement: text,
                                 attachments: attachments, retryFork: retryFork)
-                            isSubmitting = false
                             switch result {
                             case .sent: dismiss()
                             case let .failed(message, fork, unknown):
+                                isSubmitting = false
                                 error = message
                                 retryFork = fork
                                 unconfirmed = unknown
@@ -2349,6 +2433,13 @@ private struct SentMessageEditor: View {
                 }
             }
             .interactiveDismissDisabled(isSubmitting || text != context.message.text || attachments != context.message.attachments)
+            .onDisappear {
+                // Once dispatched, the outgoing receipt owns recovery, including lost replies.
+                if !isSubmitting, !unconfirmed, context.openGeneration != viewModel.conversationGeneration,
+                   text != context.message.text || attachments != context.message.attachments {
+                    viewModel.composerDraft.rememberEdit(source, text: text, attachments: attachments)
+                }
+            }
             .task { focused = true }
         }
     }
@@ -2562,8 +2653,8 @@ private struct MessageBubble: View, Equatable {
                     if needsReview {
                         Menu {
                             Button("恢复到输入框核对") {
-                                viewModel.reviewInterruptedSend(message.id, restore: true)
                                 onQuickFill("")
+                                viewModel.reviewInterruptedSend(message.id, restore: true)
                             }
                             Button("已核对，停止追踪此消息", role: .destructive) {
                                 viewModel.reviewInterruptedSend(message.id, restore: false)
@@ -3025,8 +3116,8 @@ struct MarkdownText: View {
                             }
                         case let .code(value, language):
                             MarkdownCodeBlock(source: value, language: language)
-                        case let .table(rows):
-                            MarkdownTableView(rows: rows, highlightQuery: highlightQuery)
+                        case let .table(rows, alignments):
+                            MarkdownTableView(rows: rows, alignments: alignments, highlightQuery: highlightQuery)
                         case let .image(destination, label):
                             MarkdownImage(destination: destination, label: label)
                         }
@@ -3148,6 +3239,7 @@ private struct MarkdownCodeBlock: View {
 
 private struct MarkdownTableView: View {
     let rows: [[AttributedString]]
+    let alignments: [MarkdownColumnAlignment]
     let highlightQuery: String?
     @ScaledMetric(relativeTo: .subheadline) private var readableWidth: CGFloat = 112
 
@@ -3202,6 +3294,14 @@ private struct MarkdownTableView: View {
         .accessibilityHidden(true)
     }
 
+    private func alignment(for column: Int) -> (text: TextAlignment, frame: Alignment) {
+        switch alignments.indices.contains(column) ? alignments[column] : .leading {
+        case .leading: return (.leading, .leading)
+        case .center: return (.center, .center)
+        case .trailing: return (.trailing, .trailing)
+        }
+    }
+
     private func table(columns: Int) -> some View {
         VStack(spacing: 0) {
             ForEach(rows.indices, id: \.self) { index in
@@ -3211,15 +3311,16 @@ private struct MarkdownTableView: View {
                         if column != 0 { Divider() }
                         let row = rows[index]
                         let value = row.indices.contains(column) ? row[column] : AttributedString()
+                        let alignment = alignment(for: column)
                         Text(highlightedAttributedString(markdownInlineCodeBackground(value), query: highlightQuery))
                             .font(.subheadline.weight(index == 0 ? .semibold : .regular))
                             .foregroundStyle(.primary)
-                            .multilineTextAlignment(.leading)
+                            .multilineTextAlignment(alignment.text)
                             .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
-                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: alignment.frame)
                     }
                 }
                 .background(index == 0 ? CloudexTheme.accent.opacity(0.08) : Color.clear)
