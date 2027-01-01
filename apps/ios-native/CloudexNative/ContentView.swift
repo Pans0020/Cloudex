@@ -1949,7 +1949,7 @@ private struct SubagentRow: View, Equatable {
                     .font(.footnote).foregroundStyle(CloudexTheme.secondary)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: CloudexTheme.iconSize, alignment: .leading)
         }
         .padding(.vertical, 6)
     }
@@ -2096,46 +2096,54 @@ private struct SubagentBrowser: View, Equatable {
         // An active filter stays visible at zero while a task finishes or restarts.
         let keys = CloudexThread.activityOrder.filter { directory.counts[$0] != nil || filter == .status($0) }
         let columns = typeSize.isAccessibilitySize ? 2 : keys.count > 4 ? (keys.count + 1) / 2 : keys.count
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: max(1, columns)), spacing: 4) {
-            ForEach(keys, id: \.self) { key in
-                let selected = filter == .status(key)
-                let count = directory.counts[key, default: 0]
-                let tint = CloudexThread.activityTint(for: key)
-                let title = CloudexThread.activityTitle(for: key)
-                Button {
-                    filter = selected ? .direct : .status(key)
-                } label: {
-                    VStack(spacing: 4) {
-                        HStack(spacing: 6) {
-                            Image(systemName: CloudexThread.activitySymbol(for: key))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(tint)
-                            Text(count, format: .number)
-                                .font(.title3.weight(.semibold).monospacedDigit())
-                                .contentTransition(reduceMotion ? .identity : .numericText())
-                        }
-                        Text(title)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(tint)
-                            .fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 4) {
+            ForEach(Array(stride(from: 0, to: keys.count, by: max(1, columns))), id: \.self) { first in
+                HStack(spacing: 4) {
+                    ForEach(keys[first...].prefix(columns), id: \.self) { key in
+                        statusShortcut(key, count: directory.counts[key, default: 0])
                     }
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, minHeight: CloudexTheme.actionSize)
-                    .background(selected ? CloudexTheme.selectedFill : .clear,
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(CloudexPressStyle())
-                .accessibilityIdentifier("subagent-shortcut-\(key)")
-                .accessibilityLabel(cloudexLocalized("%lld %@", Int64(count), title))
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityHint(cloudexLocalized(selected ? "取消状态筛选" : "筛选子智能体"))
             }
         }
         .padding(6)
         .background(CloudexTheme.surface, in: RoundedRectangle(cornerRadius: CloudexTheme.panelRadius, style: .continuous))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: filter)
         .sensoryFeedback(.selection, trigger: filter)
+    }
+
+    private func statusShortcut(_ key: String, count: Int) -> some View {
+        let selected = filter == .status(key)
+        let tint = CloudexThread.activityTint(for: key)
+        let title = CloudexThread.activityTitle(for: key)
+        return Button {
+            filter = selected ? .direct : .status(key)
+        } label: {
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: CloudexThread.activitySymbol(for: key))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(tint)
+                    Text(count, format: .number)
+                        .font(.title3.weight(.semibold).monospacedDigit())
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                }
+                Text(title)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(tint)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 10)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: CloudexTheme.actionSize)
+            .background(selected ? CloudexTheme.selectedFill : .clear,
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CloudexPressStyle())
+        .accessibilityIdentifier("subagent-shortcut-\(key)")
+        .accessibilityLabel(cloudexLocalized("%lld %@", Int64(count), title))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(cloudexLocalized(selected ? "取消状态筛选" : "筛选子智能体"))
     }
 
     private var resetTitle: String {
@@ -3141,42 +3149,83 @@ private struct MarkdownCodeBlock: View {
 private struct MarkdownTableView: View {
     let rows: [[AttributedString]]
     let highlightQuery: String?
+    @ScaledMetric(relativeTo: .subheadline) private var readableWidth: CGFloat = 112
 
     var body: some View {
-        let columnCount = rows.map(\.count).max() ?? 0
-        ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                    GridRow {
-                        ForEach(0..<columnCount, id: \.self) { column in
-                            Text(highlightedAttributedString(markdownInlineCodeBackground(row.indices.contains(column) ? row[column] : AttributedString("")), query: highlightQuery))
-                                .font(.subheadline)
-                                .foregroundStyle(.primary)
-                                .multilineTextAlignment(.leading)
-                                // A horizontal ScrollView gives Grid an
-                                // unbounded width proposal. Give each cell a
-                                // real wrapping width so Text reports its
-                                // full height back to the row measurement.
-                                .frame(width: 180, alignment: .leading)
-                                .lineLimit(nil)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(rowIndex == 0 ? Color(.secondarySystemBackground) : Color(.tertiarySystemBackground))
-                                .overlay {
-                                    Rectangle().stroke(Color.secondary.opacity(0.18), lineWidth: 0.5)
-                                }
-                        }
+        let columns = rows.map(\.count).max() ?? 0
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let minimum = readableWidth
+        let table = table(columns: columns)
+        // Fit equal columns to the actual message width, including inside a process
+        // or a bubble. A wider table can scroll without squeezing Dynamic Type.
+        ViewThatFits(in: .horizontal) {
+            table.frame(idealWidth: CGFloat(columns) * minimum)
+            ScrollView(.horizontal, showsIndicators: false) {
+                table.padding(.bottom, 8)
+                    .containerRelativeFrame(.horizontal) { width, _ in
+                        let visible = max(1, (width / minimum).rounded(.down))
+                        return width * CGFloat(columns) / visible
                     }
-                }
+                    .overlay(alignment: .bottom) { columnIndicator }
             }
-            .padding(1)
+            .scrollTargetBehavior(.paging)
+            .accessibilityIdentifier("markdown-wide-table")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(CloudexTheme.surface)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(CloudexTheme.line.opacity(0.62), lineWidth: 0.7).allowsHitTesting(false))
     }
 
+    // With whole columns at both ends the native fading indicator can leave a
+    // wide table looking complete. Keep its visible range under the last row.
+    private var columnIndicator: some View {
+        GeometryReader { proxy in
+            if let page = proxy.bounds(of: .scrollView(axis: .horizontal)),
+               page.width > 44, proxy.size.width > page.width {
+                let track = page.width - 20
+                let thumb = max(24, track * page.width / proxy.size.width)
+                let progress = min(1, max(0, page.minX / (proxy.size.width - page.width)))
+                Capsule().fill(CloudexTheme.line.opacity(0.45))
+                    .frame(width: track)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(CloudexTheme.accent.opacity(0.65))
+                            .frame(width: thumb)
+                            .offset(x: progress * (track - thumb))
+                    }
+                    .offset(x: page.minX + 10)
+            }
+        }
+        .frame(height: 3)
+        .padding(.bottom, 5)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func table(columns: Int) -> some View {
+        VStack(spacing: 0) {
+            ForEach(rows.indices, id: \.self) { index in
+                if index != 0 { Divider() }
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<columns, id: \.self) { column in
+                        if column != 0 { Divider() }
+                        let row = rows[index]
+                        let value = row.indices.contains(column) ? row[column] : AttributedString()
+                        Text(highlightedAttributedString(markdownInlineCodeBackground(value), query: highlightQuery))
+                            .font(.subheadline.weight(index == 0 ? .semibold : .regular))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .background(index == 0 ? CloudexTheme.accent.opacity(0.08) : Color.clear)
+            }
+        }
+    }
 }
 
 private struct ExecutionStepRow: View {

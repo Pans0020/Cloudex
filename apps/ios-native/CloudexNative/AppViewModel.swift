@@ -4014,6 +4014,9 @@ final class AppViewModel: ObservableObject {
                 }
                 root.subagents = [agent("research", "探索", "active", children: [agent("nested", "资料整理", "completed", parent: "ui-agent-research")]),
                                   agent("review", "复核", "completed"), agent("audit", "审计", "failed"), agent("stop", "中断检查", "interrupted")]
+                if ProcessInfo.processInfo.arguments.contains("--ui-waiting-agent") {
+                    root.subagents?.append(agent("network", "网络校验", "waiting"))
+                }
             }
             return root
         }
@@ -4177,6 +4180,25 @@ final class AppViewModel: ObservableObject {
             let question: String
             let answer: String
             switch thread.id {
+            case "workspace-0-0" where ProcessInfo.processInfo.arguments.contains("--ui-tables-fixture"):
+                question = "断网后需要重新同步所有对话吗？"
+                answer = """
+                不用。先恢复阅读位置，再补齐缺失的消息。
+
+                | 数据 | 恢复方式 |
+                | --- | --- |
+                | 未发草稿 | 保留在这台手机上，重新打开对话后可以继续编辑。 |
+                | 阅读进度 | 回到上次的位置。 |
+
+                | 项目名 | 已缓存 | 待同步 |
+                | --- | --- | --- |
+                | Cloudex | 128 条 | 2 条 |
+                | City Atlas | 96 条 | 0 条 |
+
+                | 对话名称 | 连接线路 | 重试次数 | 最终状态 |
+                | --- | --- | --- | --- |
+                | 离线地图 | 局域网 | 1 次 | 已恢复 |
+                """
             case "workspace-0-0":
                 question = "地铁里经常断网，回到线上后能接着看之前的回复吗？"
                 answer = "可以。恢复连接后，页面会从上次读到的位置继续。\n\n**有两种情况**\n\n- 短暂断网时，只补回漏掉的内容。\n- 如果电脑上的服务重启了，就重新读取最近的对话。\n\n正在输入的草稿会留在输入框里。"

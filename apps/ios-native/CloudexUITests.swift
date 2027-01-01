@@ -223,6 +223,43 @@ final class CloudexUITests: XCTestCase {
         XCTAssertTrue(app.buttons["subagent-reset"].waitForExistence(timeout: 5))
     }
 
+    func testSubagentShortcutsBalanceTheLastRow() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-subagents-fixture", "--ui-waiting-agent",
+                               "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["展开CV"].waitForExistence(timeout: 10))
+        app.buttons["展开CV"].tap()
+        conversationRow("布局回归 CV", in: app).tap()
+        let summary = app.buttons["subagent-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        summary.tap()
+        let waiting = app.buttons["subagent-shortcut-waiting"]
+        XCTAssertTrue(waiting.waitForExistence(timeout: 5))
+        snapshot("subagents-five-states")
+        for row in [["active", "waiting", "completed"], ["failed", "interrupted"]] {
+            let buttons = row.map { app.buttons["subagent-shortcut-" + $0] }
+            let first = buttons[0].frame
+            XCTAssertEqual(first.minX - app.frame.minX, app.frame.maxX - buttons.last!.frame.maxX, accuracy: 1)
+            for button in buttons {
+                XCTAssertTrue(button.isHittable)
+                XCTAssertEqual(button.frame.width, first.width, accuracy: 1)
+                XCTAssertEqual(button.frame.midY, first.midY, accuracy: 1)
+            }
+        }
+        app.buttons["subagent-shortcut-interrupted"].tap()
+        XCTAssertTrue(app.buttons["subagent-row-ui-agent-stop"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["subagent-row-ui-agent-network"].exists)
+        waiting.tap()
+        XCTAssertTrue(app.buttons["subagent-row-ui-agent-network"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["subagent-row-ui-agent-stop"].exists)
+        let singleLine = app.buttons["subagent-row-ui-agent-network"]
+        let status = app.staticTexts["subagent-status-ui-agent-network"]
+        XCTAssertEqual(status.frame.midY, singleLine.frame.midY, accuracy: 3)
+        snapshot("subagents-waiting")
+    }
+
     func testSubagentStatusShortcutsFilterTheWholeTreeAndReset() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -2522,6 +2559,74 @@ final class CloudexUITests: XCTestCase {
         let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: latestCode)
         XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed)
         snapshot("markdown-after-scroll-to-latest")
+    }
+
+    private func openMarkdownTables(_ extra: [String] = []) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--ui-workspace-fixture", "--ui-tables-fixture",
+                               "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"] + extra
+        app.launch()
+        let parent = conversationRow("断线后恢复对话", in: app)
+        XCTAssertTrue(parent.waitForExistence(timeout: 10))
+        parent.tap()
+        XCTAssertTrue(app.staticTexts["对话名称"].waitForExistence(timeout: 7))
+        return app
+    }
+
+    func testMarkdownTablesFitTheMessageAndWideTablesScroll() {
+        let app = openMarkdownTables()
+        let chat = app.collectionViews["chat-history"]
+        let width = chat.frame.width - 32
+        let capacity = max(1, Int(width / 112))
+        snapshot("markdown-tables")
+        for titles in [["数据", "恢复方式"], ["项目名", "已缓存", "待同步"]] where titles.count <= capacity {
+            let start = app.staticTexts[titles[0]].frame.minX
+            let step = width / CGFloat(titles.count)
+            for (column, title) in titles.enumerated() {
+                let label = app.staticTexts[title]
+                XCTAssertTrue(label.isHittable)
+                XCTAssertEqual(label.frame.minX, start + CGFloat(column) * step, accuracy: 2)
+                XCTAssertLessThanOrEqual(label.frame.maxX, chat.frame.maxX - 16)
+            }
+        }
+        let wrapped = app.staticTexts["保留在这台手机上，重新打开对话后可以继续编辑。"]
+        if width < 440 { XCTAssertGreaterThan(wrapped.frame.height, 35) }
+        XCTAssertLessThan(wrapped.frame.maxY, app.staticTexts["阅读进度"].frame.minY)
+        let last = app.staticTexts["已恢复"].firstMatch
+        guard capacity < 4 else {
+            XCTAssertTrue(last.isHittable)
+            return
+        }
+        let wide = app.scrollViews.containing(.staticText, identifier: "对话名称").firstMatch
+        XCTAssertEqual(wide.identifier, "markdown-wide-table")
+        XCTAssertFalse(last.isHittable)
+        let head = app.staticTexts["对话名称"].frame
+        XCTAssertEqual(head.minX, app.staticTexts["数据"].frame.minX, accuracy: 1)
+        if capacity == 3 { XCTAssertTrue(app.staticTexts["重试次数"].isHittable) }
+        for _ in 0..<3 where !last.isHittable { wide.swipeLeft() }
+        XCTAssertTrue(last.isHittable)
+        if capacity == 3 {
+            XCTAssertEqual(app.staticTexts["连接线路"].frame.minX, head.minX, accuracy: 2)
+            XCTAssertEqual(app.staticTexts["最终状态"].frame.minX, app.staticTexts["待同步"].frame.minX, accuracy: 2)
+        }
+        snapshot("markdown-tables-scrolled")
+        for _ in 0..<3 where !app.staticTexts["对话名称"].isHittable { wide.swipeRight() }
+        XCTAssertEqual(app.staticTexts["对话名称"].frame.minX, head.minX, accuracy: 2)
+    }
+
+    func testMarkdownWideTableAtLargeType() {
+        let app = openMarkdownTables(["--ui-dark-fixture", "-UIPreferredContentSizeCategoryName",
+                                      "UICTContentSizeCategoryAccessibilityM"])
+        let wide = app.scrollViews.containing(.staticText, identifier: "对话名称").firstMatch
+        let last = app.staticTexts["已恢复"].firstMatch
+        if !last.isHittable {
+            XCTAssertTrue(wide.isHittable)
+            for _ in 0..<4 where !last.isHittable { wide.swipeLeft() }
+        }
+        XCTAssertTrue(last.isHittable)
+        XCTAssertGreaterThan(last.frame.height, 24)
+        snapshot("markdown-tables-large")
     }
 
     func testHomeScrollPerformance() {
