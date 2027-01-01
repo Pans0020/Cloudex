@@ -61,6 +61,16 @@ npm run cli -- pair
 - 在“设置 → 同步状态”中查看当前线路、最近的主机检查时间和耗时、全局与对话订阅、Codex 控制通道和历史来源。检查沿用前台连接的健康请求，耗时包括选路。能读取历史、已订阅事件和能下发控制指令是三个独立状态。
 - 主屏幕和锁屏小组件会显示主机和最近一次快照的时间。每个主会话只计一次，任何一层子任务需要处理时都归入待处理。点小组件中的任务或任务完成、失败通知，应用会在当前主机核对主会话后打开它。链接不含地址、凭据或会话 ID。切换主机、归档或链接过期后不会自动跳回。编辑窗口打开时，通知跳转会等到窗口关闭后再核对，避免丢失未提交的修改。小组件的刷新时机由 iOS 决定，应用暂停期间不会持续接收电脑事件。
 
+## 在 iPhone 上用 SideStore 续签
+
+如果已经装好 [SideStore](https://docs.sidestore.io/docs/intro)，把 `Cloudex-*-SideStore.ipa` 隔空投送到 iPhone，存到“文件”。连上 Wi‑Fi，打开 SideStore 要求的本机 VPN。在 SideStore 的 **My Apps → ＋** 选择这个 IPA，按提示完成签名和安装。打开 Cloudex，重新配对你的主机。
+
+- **第一次安装 SideStore**　先看[准备工作](https://docs.sidestore.io/docs/installation/prerequisites)和[安装步骤](https://docs.sidestore.io/docs/installation/install)。通常要用电脑和数据线完成信任及配对，通过 iloader 安装稳定版。按 iOS 提示信任开发者并启用开发者模式。使用 WireGuard 时按官方说明启用 EMProxy。用相同的 Apple 账户登录 SideStore，先点 SideStore 自己右边的剩余天数刷新一次，再导入 Cloudex。若提示撤销证书，先确认对其他开发签名应用的影响。不要把验证码或配对文件发给他人。
+- **之后续签**　免费账户的签名通常有效 7 天。连接 Wi‑Fi 和本机 VPN，打开 My Apps，点 Refresh All 或分别点 SideStore 和 Cloudex 旁的剩余天数，确认两者的到期时间都已延后。建议第 5 天检查一次。后台刷新受系统调度影响。正常刷新无需电脑，过期后打不开 SideStore，或系统升级导致[配对失效](https://docs.sidestore.io/docs/advanced/pairing-file)时，可能仍需电脑。连接 Cloudex 主机仍需要主机在线，用 Tailscale 时可在续签后切回原 VPN。
+- **版本和数据**　此包为 iOS 17 及以上的 arm64 iPhone 生成，使用独立的 `com.cloudex.phone` 标识，交给 SideStore 重签。它不包含分享扩展、主屏幕小组件及共享容器，仍可在应用内添加附件。请保留原版直到核对好会话和草稿。原版的本地设置、书签和草稿不会自动迁移。后续升级沿用同一 Apple 账户和此包的标识，直接导入新版，避免先删除应用。续签只延长现有版本的有效期。
+
+若要自行构建，在装有 Xcode、Node.js 与 Git 的 Mac 上从仓库根目录运行 `scripts/ios-sidestore.sh`。脚本把 IPA 和校验值输出到本机，不读取 Apple 账户，也不安装到设备。产物位于 `.cloudex-state/releases/`。普通 Xcode 开发签名安装仍使用下方流程。
+
 ## 安装到真机
 
 在 Xcode 的 Settings → Accounts 登录开发者账户。主 App、CloudexShare、CloudexWidget 要使用可签名的同一团队和 App Group。项目默认使用 `group.com.cloudex.native`。换用自己的标识时，同步修改三个目标的 Bundle ID、签名配置、entitlements 和共享容器常量。新标识会使用独立的应用数据。
